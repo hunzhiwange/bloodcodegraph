@@ -13,3 +13,4 @@
 /.toolchain/
 .bloodcodegraph/
 .rustcodegraph/
+/src/native/grammars/

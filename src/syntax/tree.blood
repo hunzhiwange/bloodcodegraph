@@ -1,0 +1,144 @@
+namespace bloodcodegraph.syntax
+
+@repr(C) @derive(Copy)
+priv struct RawNode { priv a: u64, priv b: u64, priv c: u64, priv d: u64 }
+
+/// Zero-based rows and UTF-8 byte columns, exclusive end.
+@repr(C) @derive(Copy)
+pub struct NodeRange {
+    pub start_byte: u32, pub end_byte: u32
+    pub start_row: u32, pub start_column: u32
+    pub end_row: u32, pub end_column: u32
+}
+
+pub shareable extern service TreeSitter {
+    priv fn create() -> u64 = "bcg_ts_new";
+    priv fn delete(h: u64) = "bcg_ts_delete";
+    priv fn reset(h: u64) = "bcg_ts_reset";
+    priv fn language(h: u64, key: [u8]) -> i32 = "bcg_ts_language";
+    priv fn parse(h: u64, source: [u8], timeout: u64, mut id: u64, mut cancelled: i32) -> u64 = "bcg_ts_parse";
+    priv fn live() -> u64 = "bcg_ts_live";
+    priv fn free(h: u64) = "bcg_ts_free";
+    priv fn root(h: u64) -> RawNode = "bcg_ts_root";
+    priv fn absent(n: RawNode) -> i32 = "bcg_ts_null";
+    priv fn kind(n: RawNode, mut buf: [u8]) -> u64 = "bcg_ts_kind";
+    priv fn range(n: RawNode) -> NodeRange = "bcg_ts_range";
+    priv fn field(n: RawNode, key: [u8]) -> RawNode = "bcg_ts_field";
+    priv fn parent(n: RawNode) -> RawNode = "bcg_ts_parent";
+    priv fn next_sibling(n: RawNode) -> RawNode = "bcg_ts_next_sibling";
+    priv fn prev_sibling(n: RawNode) -> RawNode = "bcg_ts_prev_sibling";
+    priv fn next_named_sibling(n: RawNode) -> RawNode = "bcg_ts_next_named_sibling";
+    priv fn prev_named_sibling(n: RawNode) -> RawNode = "bcg_ts_prev_named_sibling";
+    priv fn child(n: RawNode, index: u32) -> RawNode = "bcg_ts_child";
+    priv fn named_child(n: RawNode, index: u32) -> RawNode = "bcg_ts_named_child";
+    priv fn child_count(n: RawNode) -> u64 = "bcg_ts_child_count";
+    priv fn named_child_count(n: RawNode) -> u64 = "bcg_ts_named_child_count";
+    priv fn is_named(n: RawNode) -> u64 = "bcg_ts_is_named";
+    priv fn is_missing(n: RawNode) -> u64 = "bcg_ts_is_missing";
+    priv fn is_error(n: RawNode) -> u64 = "bcg_ts_is_error";
+    priv fn has_error(n: RawNode) -> u64 = "bcg_ts_has_error";
+}
+
+pub linear struct Tree { priv raw: u64, priv id: u64, priv source: str }
+
+/// Opaque token. Only its owning tree can dereference it, even after address reuse.
+@derive(Copy)
+pub struct Node { priv owner: u64, priv bits: RawNode }
+
+pub fn Tree.close(move tree: Tree) needs { TreeSitter } {
+    let Tree { raw, .. } = move tree
+    TreeSitter.free(raw)
+}
+
+pub fn Tree.root(tree: Tree) -> Node needs { TreeSitter } {
+    Node { owner: tree.id, bits: TreeSitter.root(tree.raw) }
+}
+
+pub fn Tree.owns(tree: Tree, node: Node) -> bool { tree.id == node.owner }
+
+priv fn checked(tree: Tree, node: Node) -> RawNode {
+    assert tree.owns(node)
+    node.bits
+}
+
+priv fn wrap(tree: Tree, bits: RawNode) -> Option<Node> needs { TreeSitter } {
+    if TreeSitter.absent(bits) != 0 { return .None }
+    .Some(Node { owner: tree.id, bits })
+}
+
+pub fn Tree.kind(tree: Tree, node: Node) -> str needs { TreeSitter } {
+    let empty: Vec<u8> = []
+    let bits = checked(tree, node)
+    let n = TreeSitter.kind(bits, mut empty.slice_mut(0, 0))
+    let buf = Vec.zeroed_u8(n)
+    let _ = TreeSitter.kind(bits, mut buf.slice_mut(0, n))
+    buf.into_str() ?? ""
+}
+
+pub fn Tree.range(tree: Tree, node: Node) -> NodeRange needs { TreeSitter } {
+    TreeSitter.range(checked(tree, node))
+}
+
+pub fn Tree.text(tree: Tree, node: Node) -> str needs { TreeSitter } {
+    let span = tree.range(node)
+    tree.source[span.start_byte.to_u64()..span.end_byte.to_u64()].clone()
+}
+
+pub fn Tree.field(tree: Tree, node: Node, key: str) -> Option<Node> needs { TreeSitter } {
+    if key.is_empty() || key.len() > 4294967295 { return .None }
+    wrap(tree, TreeSitter.field(checked(tree, node), key))
+}
+
+pub fn Tree.parent(tree: Tree, node: Node) -> Option<Node> needs { TreeSitter } {
+    wrap(tree, TreeSitter.parent(checked(tree, node)))
+}
+
+pub fn Tree.next_sibling(tree: Tree, node: Node) -> Option<Node> needs { TreeSitter } {
+    wrap(tree, TreeSitter.next_sibling(checked(tree, node)))
+}
+
+pub fn Tree.prev_sibling(tree: Tree, node: Node) -> Option<Node> needs { TreeSitter } {
+    wrap(tree, TreeSitter.prev_sibling(checked(tree, node)))
+}
+
+pub fn Tree.next_named_sibling(tree: Tree, node: Node) -> Option<Node> needs { TreeSitter } {
+    wrap(tree, TreeSitter.next_named_sibling(checked(tree, node)))
+}
+
+pub fn Tree.prev_named_sibling(tree: Tree, node: Node) -> Option<Node> needs { TreeSitter } {
+    wrap(tree, TreeSitter.prev_named_sibling(checked(tree, node)))
+}
+
+pub fn Tree.child(tree: Tree, node: Node, index: u64) -> Option<Node> needs { TreeSitter } {
+    if index > 4294967295 { return .None }
+    wrap(tree, TreeSitter.child(checked(tree, node), index.to_u32()))
+}
+
+pub fn Tree.named_child(tree: Tree, node: Node, index: u64) -> Option<Node> needs { TreeSitter } {
+    if index > 4294967295 { return .None }
+    wrap(tree, TreeSitter.named_child(checked(tree, node), index.to_u32()))
+}
+
+pub fn Tree.child_count(tree: Tree, node: Node) -> u64 needs { TreeSitter } {
+    TreeSitter.child_count(checked(tree, node))
+}
+
+pub fn Tree.named_child_count(tree: Tree, node: Node) -> u64 needs { TreeSitter } {
+    TreeSitter.named_child_count(checked(tree, node))
+}
+
+pub fn Tree.is_named(tree: Tree, node: Node) -> bool needs { TreeSitter } {
+    TreeSitter.is_named(checked(tree, node)) != 0
+}
+
+pub fn Tree.is_missing(tree: Tree, node: Node) -> bool needs { TreeSitter } {
+    TreeSitter.is_missing(checked(tree, node)) != 0
+}
+
+pub fn Tree.is_error(tree: Tree, node: Node) -> bool needs { TreeSitter } {
+    TreeSitter.is_error(checked(tree, node)) != 0
+}
+
+pub fn Tree.has_error(tree: Tree, node: Node) -> bool needs { TreeSitter } {
+    TreeSitter.has_error(checked(tree, node)) != 0
+}

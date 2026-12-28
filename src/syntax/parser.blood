@@ -1,0 +1,43 @@
+namespace bloodcodegraph.syntax
+
+pub linear struct Parser { priv raw: u64 }
+pub enum ParseError { UnknownGrammar(str), IncompatibleGrammar, TooLarge, Timeout, NativeFailure }
+
+pub fn new_parser() -> Parser needs { TreeSitter } fails { ParseError } {
+    let raw = TreeSitter.create()
+    if raw == 0 { fail .NativeFailure }
+    Parser { raw }
+}
+
+pub fn Parser.close(move parser: Parser) needs { TreeSitter } {
+    let Parser { raw } = move parser
+    TreeSitter.delete(raw)
+}
+
+pub fn Parser.reset(parser: Parser) needs { TreeSitter } {
+    TreeSitter.reset(parser.raw)
+}
+
+/// Accept model.Language.key(). Zero disables the cooperative deadline.
+pub fn Parser.parse(parser: Parser, key: str, source: str, timeout_us: u64) -> Tree needs { TreeSitter } fails { ParseError } {
+    errdefer parser.reset()
+    if source.len() > 4294967295 { fail .TooLarge }
+    let symbol = match key {
+        "jsx" => "javascript",
+        "csharp" => "c_sharp",
+        "cobol" => "COBOL",
+        "c_sharp" | "COBOL" => fail .UnknownGrammar(key.clone()),
+        _ => key.clone()
+    }
+    let rc = TreeSitter.language(parser.raw, symbol)
+    if rc == 0 { fail .UnknownGrammar(key.clone()) }
+    if rc < 0 { fail .IncompatibleGrammar }
+    let id: u64 = 0
+    let cancelled: i32 = 0
+    let raw = TreeSitter.parse(parser.raw, source, timeout_us, mut id, mut cancelled)
+    if raw == 0 {
+        if cancelled != 0 { fail .Timeout }
+        fail .NativeFailure
+    }
+    Tree { raw, id, source: source.clone() }
+}

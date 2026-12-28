@@ -12,6 +12,8 @@ cat "$dir/.prepared"
 ar t "$dir/libbcg_ts.a"
 ```
 
+Blood 清单的库搜索目录须位于包内。准备命令会将当前目标通过探测的头文件和静态库同步到 `src/native/grammars/`，供 `src/package.blood` 链接。此目录由工具维护，不提交。升级已有工作区或切换目标后重新运行上述 `grammars` 命令。
+
 ## 离线输入
 
 默认读取相邻基准的 `.grammar-build`、Cargo 注册表解包目录和固定的 Nix 检出目录。无需 Rust 可执行文件。独立构建按[原生输入](grammars.md)恢复源码、补丁及许可证，再指定路径。多个注册表共存时请明确选择包含全部锁定包的目录。

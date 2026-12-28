@@ -92,7 +92,13 @@ pub fn prepare_parsers() -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env
     let target = grammar_command(".", "cc", ["-dumpmachine"])?.trim()
     let out = "target/grammars/$target"
     let cache = std.sys.Env.var("BLOODCODEGRAPH_GRAMMAR_CACHE") ?? "../rustcodegraph/.grammar-build"
+    // Blood requires package-local library paths, independent of the host triple.
+    let link = "src/native/grammars"
+    std.sys.Fs.make_dir_all(link)?
+    if std.sys.Fs.exists("$link/libbcg_ts.a")? { std.sys.Fs.remove("$link/libbcg_ts.a")? }
     build_parsers(out, cache)?
+    std.sys.Fs.write_atomic("$link/api.h", std.sys.Fs.read("$out/include/tree_sitter/api.h")?.view_of())?
+    std.sys.Fs.write_atomic("$link/libbcg_ts.a", std.sys.Fs.read("$out/libbcg_ts.a")?.view_of())?
     out
 }
 

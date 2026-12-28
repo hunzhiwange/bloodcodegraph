@@ -4,9 +4,11 @@ Package {
     caps: [.Clock, .Env, .Fs, .Process, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
     ffi: Ffi {
-        symbols: ["bcg_sql_*"]
+        symbols: ["bcg_sql_*", "bcg_ts_*"]
         common: Link {
-            c_sources: ["native/sqlite.c"]
+            c_sources: ["native/sqlite.c", "native/syntax.c"]
+            lib_dirs: ["native/grammars"]
+            libs: ["bcg_ts"]
             c_flags: ["-DSQLITE_THREADSAFE=1", "-DSQLITE_ENABLE_FTS5"]
         }
     }

@@ -1,0 +1,154 @@
+namespace bloodcodegraph.syntax
+
+priv fn require_node(value: Option<Node>) -> Node fails { NotFound } {
+    let .Some(node) = value else { fail NotFound {} }
+    node
+}
+
+test "TSX fields and byte columns survive parser reuse" {
+    provide { TreeSitter } {
+        let parser = new_parser()?
+        defer parser.close()
+        let tree = parser.parse("tsx", "\nconst 标题 = <div/>;", 0)?
+        defer tree.close()
+        let python = parser.parse("python", "def f():\n    pass\n", 0)?
+        defer python.close()
+        let root = tree.root()
+        assert tree.kind(root) == "program"
+        assert !tree.has_error(root)
+        let decl = require_node(tree.named_child(root, 0))?
+        let item = require_node(tree.named_child(decl, 0))?
+        let name = require_node(tree.field(item, "name"))?
+        assert tree.text(name) == "标题"
+        let span = tree.range(name)
+        assert span.start_byte == 7 && span.end_byte == 13
+        assert span.start_row == 1 && span.start_column == 6
+        assert span.end_row == 1 && span.end_column == 12
+        assert tree.kind(require_node(tree.next_named_sibling(name))?) == "jsx_self_closing_element"
+        assert tree.text(require_node(tree.next_sibling(name))?) == "="
+        assert tree.kind(require_node(tree.parent(name))?) == "variable_declarator"
+        assert tree.field(item, "absent") is .None
+        assert tree.child(root, 1) is .None
+        assert python.kind(python.root()) == "module"
+        assert python.text(require_node(python.field(require_node(python.named_child(python.root(), 0))?, "name"))?) == "f"
+    }
+}
+
+test "malformed syntax exposes ERROR and missing nodes" {
+    provide { TreeSitter } {
+        let parser = new_parser()?
+        defer parser.close()
+        let tree = parser.parse("rust", "fn f() { let x = 1 }", 0)?
+        defer tree.close()
+        let root = tree.root()
+        assert tree.has_error(root)
+        let item = require_node(tree.named_child(root, 0))?
+        let body = require_node(tree.field(item, "body"))?
+        let decl = require_node(tree.named_child(body, 0))?
+        let semi = require_node(tree.child(decl, tree.child_count(decl) - 1))?
+        assert tree.is_missing(semi)
+        assert !tree.is_named(semi)
+        assert tree.text(semi) == ""
+        let bad = parser.parse("rust", "@@@", 0)?
+        defer bad.close()
+        assert bad.is_error(require_node(bad.child(bad.root(), 0))?)
+    }
+}
+
+test "unknown grammar and cooperative timeout reset before reuse" {
+    provide { TreeSitter } {
+        let parser = new_parser()?
+        defer parser.close()
+        let unknown = try {
+            let tree = parser.parse("cfscript", "", 0)?
+            tree.close()
+            false
+        } catch { ParseError.UnknownGrammar(key) => key == "cfscript", _ => ? }
+        assert unknown
+        let source = ""
+        for i in 0..4000 { source.push("fn f$i() {}\n") }
+        let timeout = try {
+            let tree = parser.parse("rust", source, 1)?
+            tree.close()
+            false
+        } catch { ParseError.Timeout => true, _ => ? }
+        assert timeout
+        let tree = parser.parse("rust", "fn ok() {}", 0)?
+        defer tree.close()
+        let root = tree.root()
+        assert !tree.has_error(root) && tree.named_child_count(root) == 1
+        assert tree.text(root) == "fn ok() {}"
+    }
+}
+
+test "tree survives parser deletion and stale tokens cannot match new owners" {
+    provide { TreeSitter } {
+        let before = TreeSitter.live()
+        for i in 0..64 {
+            let parser = new_parser()?
+            let tree = parser.parse("rust", "fn a() {} fn b() {}", 0) catch {
+                e => { parser.close(); fail e }
+            }
+            parser.close()
+            let first = {
+                defer tree.close()
+                let first = require_node(tree.child(tree.root(), 0))?
+                let second = require_node(tree.next_named_sibling(first))?
+                assert tree.text(require_node(tree.prev_named_sibling(second))?) == "fn a() {}"
+                assert tree.prev_sibling(first) is .None
+                first
+            }
+            let other = new_parser()?
+            defer other.close()
+            let empty = other.parse("python", "", 0)?
+            defer empty.close()
+            assert !empty.owns(first)
+            assert empty.child_count(empty.root()) == 0
+        }
+        assert TreeSitter.live() == before
+    }
+}
+
+test "all 30 public grammar keys parse their native fixtures" {
+    provide { std.sys.Host, TreeSitter } {
+        let samples = std.sys.Fs.read_text("tools/grammar_samples/native.tsv")?
+        let parser = new_parser()?
+        defer parser.close()
+        let count: u64 = 0
+        for line in samples.lines() {
+            let row = line.split("\t")
+            if row[0] == "cfscript" { continue }
+            let tree = parser.parse(row[0], row[4].replace("\\n", "\n"), 0)?
+            defer tree.close()
+            assert tree.kind(tree.root()) == row[2]
+            assert !tree.has_error(tree.root())
+            count += 1
+        }
+        assert count == 30
+    }
+}
+
+test "Rust router chain traverses without copying nested subtrees" {
+    provide { TreeSitter } {
+        let source = "fn router() { Router::new()"
+        for i in 0..24 { source.push(".route(\"/$i\", post(handle_$i))") }
+        source.push(" }\n")
+        for i in 0..24 { source.push("fn handle_$i() {}\n") }
+        let parser = new_parser()?
+        defer parser.close()
+        let tree = parser.parse("rust", source, 0)?
+        defer tree.close()
+        let root = tree.root()
+        assert !tree.has_error(root)
+        assert tree.named_child_count(root) == 25
+        let router = require_node(tree.named_child(root, 0))?
+        let body = require_node(tree.field(router, "body"))?
+        let call = require_node(tree.named_child(body, 0))?
+        for i in 0..24 {
+            let field = require_node(tree.field(call, "function"))?
+            assert tree.text(require_node(tree.field(field, "field"))?) == "route"
+            call = require_node(tree.field(field, "value"))?
+        }
+        assert tree.text(call) == "Router::new()"
+    }
+}
