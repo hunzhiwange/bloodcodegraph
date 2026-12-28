@@ -1,0 +1,106 @@
+namespace bloodcodegraph.extract
+
+pub fn extract_arkts(path: str, source: str) -> bloodcodegraph.model.ExtractionResult
+    needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    // State fields and their writes are inspected by reactive edge synthesis.
+    let rules = LanguageExtractor { declarations: [
+        SyntaxRule { kind: "struct_declaration", symbol: .Struct },
+        SyntaxRule { kind: "method_definition", symbol: .Method },
+        SyntaxRule { kind: "function_declaration", symbol: .Function }
+    ] }
+    extract_with_hook(path, source, .Arkts, rules) { ctx, tree, node, kind =>
+        match kind {
+            "import_statement" => {
+                // Bindings stay in the signature. Only the module is a pending import.
+                if tree.field(node, "source") is .Some(part) {
+                    let name = module_text(tree.text(part))
+                    if !name.is_empty() {
+                        collect_import(mut ctx, tree, node, name, true)
+                        ctx.pending(tree, node, name, .Imports)
+                    }
+                }
+                .Skip
+            },
+            "arkui_component_expression" => {
+                if tree.field(node, "function") is .Some(component) {
+                    ctx.pending(tree, node, tree.text(component), .Calls)
+                }
+                // A single component may carry multiple property/argument pairs.
+                for i in 0..tree.named_child_count(node) {
+                    let .Some(child) = tree.named_child(node, i) else { continue }
+                    if tree.kind(child) == "property_identifier" {
+                        let args = arkts_args(tree, tree.named_child(node, i + 1), "arguments")
+                        arkts_attribute(mut ctx, tree, child, args)
+                    }
+                }
+                .Children
+            },
+            "leading_dot_expression" => {
+                if tree.named_child(node, 0) is .Some(name) && tree.kind(name) == "identifier" {
+                    let args: Option<bloodcodegraph.syntax.Node> = .None
+                    if tree.parent(node) is .Some(parent) && tree.next_named_sibling(parent) is .Some(next) {
+                        args = arkts_args(tree, tree.named_child(next, 0), "parenthesized_expression")
+                    }
+                    arkts_attribute(mut ctx, tree, name, args)
+                }
+                .Children
+            },
+            "call_expression" => arkts_call(mut ctx, tree, node),
+            _ => .Delegate
+        }
+    }
+}
+
+priv fn arkts_args(tree: bloodcodegraph.syntax.Tree, candidate: Option<bloodcodegraph.syntax.Node>,
+    kind: str) -> Option<bloodcodegraph.syntax.Node> needs { bloodcodegraph.syntax.TreeSitter } {
+    if candidate is .Some(node) && tree.kind(node) == kind { return .Some(node) }
+    .None
+}
+
+priv fn arkts_call(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node) -> Visit needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(callee) = tree.field(node, "function") else { return .Delegate }
+    let kind = tree.kind(callee)
+    if kind == "member_expression" || kind == "arkui_dsl_decorator_member_expression" {
+        if kind == "member_expression" {
+            let .Some(obj) = tree.field(callee, "object") else { return .Delegate }
+            if tree.kind(obj) != "call_expression" && tree.kind(obj) != "arkui_component_expression" {
+                return .Delegate
+            }
+        }
+        if tree.field(callee, "property") is .Some(prop) {
+            arkts_attribute(mut ctx, tree, prop, tree.field(node, "arguments"))
+        }
+        return .Children
+    }
+    if kind == "identifier" {
+        let cursor = node
+        while tree.parent(cursor) is .Some(parent) {
+            let outer = tree.kind(parent)
+            if outer == "leading_dot_expression" {
+                arkts_attribute(mut ctx, tree, callee, tree.field(node, "arguments"))
+                return .Children
+            }
+            if outer != "member_expression" && outer != "call_expression" { break }
+            cursor = parent
+        }
+    }
+    .Delegate
+}
+
+priv fn arkts_attribute(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    property: bloodcodegraph.syntax.Node, arguments: Option<bloodcodegraph.syntax.Node>)
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    let name = tree.text(property)
+    ctx.pending(tree, property, ".$name", .Calls)
+    if !name.starts_with("on") || name.len() < 3 || name.byte(2) < 'A' || name.byte(2) > 'Z' { return }
+    let .Some(args) = arguments else { return }
+    for i in 0..tree.named_child_count(args) {
+        let .Some(arg) = tree.named_child(args, i) else { continue }
+        if tree.kind(arg) != "member_expression" { continue }
+        let .Some(obj) = tree.field(arg, "object") else { continue }
+        if tree.kind(obj) == "this" && tree.field(arg, "property") is .Some(handler) {
+            ctx.pending(tree, arg, tree.text(handler), .Calls)
+        }
+    }
+}

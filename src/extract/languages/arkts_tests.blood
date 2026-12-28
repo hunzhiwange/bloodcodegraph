@@ -1,0 +1,112 @@
+namespace bloodcodegraph.extract
+
+priv fn arkts_sample(source: str) -> bloodcodegraph.model.ExtractionResult
+    needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    let r = extract_arkts("Home.ets", source)
+    let again = extract_arkts("Home.ets", source)
+    assert r.errors.is_empty() && r.nodes[0].kind == .File && r.nodes[0].language == .Arkts
+    r.duration_ms = 0
+    again.duration_ms = 0
+    assert std.json.encode(r) == std.json.encode(again)
+    r
+}
+
+test "ArkTS component owns state writer and build with an imported alias" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = arkts_sample("import { Child as Card } from './Child';\n@Component\nstruct Home {\n @State count: number = 0;\n increment() { this.count++; }\n build() { Card() }\n}")
+        assert r.nodes.len() == 5
+        assert r.nodes[1].kind == .Import && r.nodes[1].name == "./Child"
+        assert r.nodes[1].signature == .Some("import { Child as Card } from './Child';")
+        assert r.nodes[2].kind == .Struct && r.nodes[2].qualified_name == "Home.ets::Home"
+        assert r.nodes[2].end_line == 7 && r.nodes[2].end_column == 1
+        assert r.nodes[3].kind == .Method && r.nodes[3].qualified_name == "Home.ets::Home::increment"
+        assert r.nodes[4].kind == .Method && r.nodes[4].qualified_name == "Home.ets::Home::build"
+        assert r.nodes[4].start_line == 6 && r.nodes[4].start_column == 1 && r.nodes[4].end_column == 19
+        assert r.edges.len() == 4
+        for i in 0..4 {
+            let owner: u64 = if i < 2 { 0 } else { 2 }
+            assert r.edges[i].kind == .Contains && r.edges[i].source == r.nodes[owner].id
+            assert r.edges[i].target == r.nodes[i + 1].id
+        }
+        expect_ref(r, 0, .Imports, "./Child", 1, 0)
+        expect_ref(r, 2, .Decorates, "Component", 2, 0)
+        expect_ref(r, 4, .Calls, "Card", 6, 11)
+        assert r.unresolved_references.len() == 3
+    }
+}
+
+test "ArkTS chained attributes only call this handlers on events" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = arkts_sample("export struct Home {\n tap() { this.count += refresh() }\n build() { Text('你好🌍').width(10).onClick(this.tap) }\n}")
+        assert r.nodes.len() == 4 && r.nodes[1].is_exported == .Some(true)
+        expect_ref(r, 2, .Calls, "refresh", 2, 23)
+        expect_ref(r, 3, .Calls, "Text", 3, 11)
+        expect_ref(r, 3, .Calls, ".width", 3, 30)
+        expect_ref(r, 3, .Calls, ".onClick", 3, 40)
+        expect_ref(r, 3, .Calls, "tap", 3, 48)
+        assert r.unresolved_references.len() == 5
+    }
+}
+
+test "ArkTS state reads and non-event properties do not become calls" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = arkts_sample("struct Home {\n @State count: number = 0;\n read() { return this.count }\n build() { /* Fake() */ let label = 'Ghost()';\n Text(label).width(this.size).onClick(other.handler).once(this.no) }\n}")
+        assert r.nodes.len() == 4 && r.nodes[2].name == "read"
+        expect_ref(r, 3, .Calls, "Text", 5, 1)
+        expect_ref(r, 3, .Calls, ".width", 5, 13)
+        expect_ref(r, 3, .Calls, ".onClick", 5, 30)
+        expect_ref(r, 3, .Calls, ".once", 5, 53)
+        assert r.unresolved_references.len() == 4
+    }
+}
+
+test "ArkTS nested components and detached attributes retain build scope" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = arkts_sample("struct Home {\n build() { Column() { Row() { Text('你好') }\n.onClick(this.tap)\n.width(20)\n } }\n tap() { work() }\n}")
+        assert r.nodes.len() == 4 && r.nodes[2].name == "build"
+        expect_ref(r, 2, .Calls, "Column", 2, 11)
+        expect_ref(r, 2, .Calls, "Row", 2, 22)
+        expect_ref(r, 2, .Calls, "Text", 2, 30)
+        expect_ref(r, 2, .Calls, ".onClick", 3, 1)
+        expect_ref(r, 2, .Calls, "tap", 3, 9)
+        expect_ref(r, 2, .Calls, ".width", 4, 1)
+        expect_ref(r, 3, .Calls, "work", 6, 9)
+        assert r.unresolved_references.len() == 7
+    }
+}
+
+test "ArkTS nested function scope ends before the next method call" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = arkts_sample("struct Home {\n build() { function nested() { ping() }\n this.load() }\n}")
+        assert r.nodes.len() == 4 && r.nodes[3].kind == .Function
+        assert r.nodes[3].qualified_name == "Home.ets::Home::build::nested"
+        expect_ref(r, 3, .Calls, "ping", 2, 31)
+        expect_ref(r, 2, .Calls, "load", 3, 1)
+        assert r.unresolved_references.len() == 2
+    }
+}
+
+test "ArkTS empty and damaged inputs keep the file without phantom calls" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        for source in ["", "struct Broken { build( {"] {
+            let r = arkts_sample(source)
+            assert r.nodes.len() == 1 && r.edges.is_empty() && r.unresolved_references.is_empty()
+        }
+    }
+}
+
+test "ArkTS builder owns repeated attributes on a component body" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = arkts_sample("struct Home {\n @Builder\n panel() { Column() { Text('ok') }.width(10).onClick(this.tap) }\n build() { this.panel() }\n}")
+        assert r.nodes.len() == 4 && r.nodes[2].kind == .Method
+        assert r.nodes[2].qualified_name == "Home.ets::Home::panel"
+        expect_ref(r, 2, .Decorates, "Builder", 2, 1)
+        expect_ref(r, 2, .Calls, "Column", 3, 11)
+        expect_ref(r, 2, .Calls, "Text", 3, 22)
+        expect_ref(r, 2, .Calls, ".width", 3, 35)
+        expect_ref(r, 2, .Calls, ".onClick", 3, 45)
+        expect_ref(r, 2, .Calls, "tap", 3, 53)
+        expect_ref(r, 3, .Calls, "panel", 4, 11)
+        assert r.unresolved_references.len() == 7
+    }
+}
