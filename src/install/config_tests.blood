@@ -1,0 +1,192 @@
+namespace bloodcodegraph.install
+
+test "JSONC install preserves sibling, comments and CRLF through reinstall and removal" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${tmp.path()}/.mcp.json"
+        let old = r#""rustcodegraph": {"command":"rustcodegraph","args":["serve","--mcp"]}"#
+        let before = "{\r\n    // keep\r\n    \"mcpServers\": {$old, /* keep */},\r\n}\r\n"
+        std.sys.write_text(path, before)?
+        assert !has_mcp_server(path, "mcpServers")?
+        assert upsert_mcp_server(path)?.action == .Updated
+        let after = std.sys.Fs.read_text(path)?
+        assert after.contains(old) && after.contains("/* keep */") && after.contains("// keep\r\n")
+        assert !after.replace("\r\n", "").contains("\n")
+        assert has_mcp_server(path, "mcpServers")?
+        assert upsert_mcp_server(path)?.action == .Unchanged
+        assert std.sys.Fs.read_text(path)? == after
+        assert remove_mcp_server(path, "mcpServers")?.action == .Removed
+        assert !has_mcp_server(path, "mcpServers")?
+        assert std.sys.Fs.read_text(path)?.contains(old)
+        assert remove_mcp_server(path, "mcpServers")?.action == .NotFound
+    }
+}
+
+test "invalid syntax and incompatible or ambiguous objects are never overwritten" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file = "${tmp.path()}/broken"
+        for bad in ["{broken", "[]", "{,}", "{/*", "{\"a\":1,,}", "{\"a\":1/*x*/2}",
+            r#"{"mcpServers":[]}"#, r#"{"mcpServers":{"bloodcodegraph":false}}"#,
+            r#"{"mcpServers":{},"mcp\u0053ervers":{}}"#] {
+            std.sys.write_text(file, bad)?
+            assert (try upsert_mcp_server(file)).is_err()
+            assert (try remove_mcp_server(file, "mcpServers")).is_err()
+            assert std.sys.Fs.read_text(file)? == bad
+        }
+        let link = "$file.link"
+        std.sys.Fs.symlink(file, link)?
+        assert (try upsert_mcp_server(link)).is_err()
+        assert std.sys.Fs.stat(link)?.kind == .Symlink
+    }
+}
+
+test "defaults fill only missing keys and explicit replacement preserves unknown fields" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file = "${tmp.path()}/config"
+        let pinned = r#"{"mcpServers":{"bloodcodegraph":{"command": "pinned", /* 中文 */ "disabled":true}}}"#
+        std.sys.write_text(file, pinned)?
+        assert upsert_mcp_server(file)?.action == .Updated
+        let after = std.sys.Fs.read_text(file)?
+        assert after.contains(r#""command": "pinned""#)
+        assert after.contains(r#""args": ["serve","--mcp"]"#)
+        assert upsert_mcp_server_under(file, "mcpServers", mcp_server_value(), true)?.action == .Updated
+        let updated = std.sys.Fs.read_text(file)?
+        assert updated.contains(r#""command": "bloodcodegraph""#)
+        assert updated.contains(r#"/* 中文 */ "disabled":true"#)
+        assert upsert_mcp_server_under(file, "mcpServers", mcp_server_value(), true)?.action == .Unchanged
+        assert std.sys.Fs.read_text(file)? == updated
+    }
+}
+
+test "new server round trips nested values, escaped strings and control characters" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file = "${tmp.path()}/agent/settings.json"
+        let entry = std.json.Value.parse(r#"{"command":"C:\\agent\\\"quoted\"","args":["//中文","\n\r\t\u0000"],"env":{"x\\\"":"/* */"},"n":42,"b":true,"optional":null}"#)?
+        assert remove_mcp_server(file, "servers")?.action == .NotFound
+        assert upsert_mcp_server_under(file, "servers", entry, true)?.action == .Created
+        let installed = std.sys.Fs.read_text(file)?
+        assert std.json.Value.parse(installed)?.get("servers")?.get(SERVER_KEY)? == entry
+        assert upsert_mcp_server_under(file, "servers", entry, true)?.action == .Unchanged
+        assert std.sys.Fs.read_text(file)? == installed
+        assert remove_mcp_server(file, "servers")?.action == .Removed
+        assert !has_mcp_server(file, "servers")?
+    }
+}
+
+test "target ids and location support stay distinct from CLI write selection" {
+    let local: u64 = 0
+    let cli: Vec<str> = []
+    for id in TARGET_IDS {
+        assert TargetId.parse(id.key()) == .Some(id)
+        assert id.supports_location(.Global)
+        if id.supports_location(.Local) { local += 1 }
+        if id.cli_writable() { cli.push(id.key()) }
+    }
+    assert local == 13
+    assert cli == ["cursor", "codex", "opencode"]
+    assert TargetId.parse("copilot-vscode") == .Some(.CopilotVscode)
+    assert TargetId.parse("auto") == .None
+    assert Location.parse("local") == .Some(.Local)
+    assert Location.parse("project") == .None
+    assert std.json.encode(WriteAction.NotFound) == "\"not-found\""
+    assert std.json.encode(McpServerConfig {}) == r#"{"type":"stdio","command":"bloodcodegraph","args":["serve","--mcp"]}"#
+    assert code_graph_permissions().len() == 8
+}
+
+test "only complete standalone BloodCodeGraph sections are managed" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file = "${tmp.path()}/AGENTS.md"
+        let old = "<!-- RUSTCODEGRAPH_START -->\r\nkeep  \r\n<!-- RUSTCODEGRAPH_END -->\r\n"
+        std.sys.write_text(file, old)?
+        assert upsert_instructions(file)?.action == .Updated
+        let after = std.sys.Fs.read_text(file)?
+        assert after.starts_with(old) && after.contains("bloodcodegraph_explore")
+        assert !after.replace("\r\n", "").contains("\n")
+        assert upsert_instructions(file)?.action == .Unchanged
+        assert std.sys.Fs.read_text(file)? == after
+        assert remove_instructions(file)?.action == .Removed
+        assert std.sys.Fs.read_text(file)? == old
+        assert remove_instructions(file)?.action == .NotFound
+        let broken = "$old$SECTION_START\nuser content"
+        std.sys.write_text(file, broken)?
+        assert (try upsert_instructions(file)).is_err()
+        assert (try remove_instructions(file)).is_err()
+        assert std.sys.Fs.read_text(file)? == broken
+        std.sys.write_text(file, "$old$SECTION_START\nold\n$SECTION_END\nend  ")?
+        assert upsert_instructions(file)?.action == .Updated
+        assert remove_instructions(file)?.action == .Removed
+        assert std.sys.Fs.read_text(file)? == "${old}end  "
+        let fresh = "$file.new"
+        assert upsert_instructions(fresh)?.action == .Created
+        assert remove_instructions(fresh)?.action == .Removed
+        assert !std.sys.Fs.exists(fresh)?
+    }
+}
+
+test "atomic replacement keeps configuration private and strict JSON siblings valid" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file = "${tmp.path()}/settings.json"
+        let snippet = mcp_json_snippet("servers", mcp_server_value())
+        assert !std.sys.Fs.exists(file)?
+        atomic_write_config(file, snippet)?
+        if !(std.os.target() is .Windows) {
+            assert (std.sys.Fs.stat(file)?.mode & 0o077u16) == 0
+        }
+        assert has_mcp_server(file, "servers")?
+        let expected = std.json.Value.parse(r#"{"servers":{"other":{}}}"#)?
+        for raw in [r#"{"servers":{"bloodcodegraph":{},"other":{}}}"#,
+            r#"{"servers":{"other":{},"bloodcodegraph":{}}}"#] {
+            atomic_write_config(file, raw)?
+            assert remove_mcp_server(file, "servers")?.action == .Removed
+            assert std.json.Value.parse(std.sys.Fs.read_text(file)?)? == expected
+        }
+    }
+}
+
+test "wire results distinguish installed from configured and omit absent notes" {
+    let detection = DetectionResult { installed: true }
+    assert std.json.encode(detection) == r#"{"installed":true,"alreadyConfigured":false}"#
+    let result = WriteResult { files: [FileWrite { path: "test", action: .Created }] }
+    assert std.json.encode(result) == r#"{"files":[{"path":"test","action":"created"}]}"#
+    assert InstallOptions {}.auto_allow
+}
+
+test "failed rename leaves no staged file and preserves the destination directory" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file = "${tmp.path()}/settings"
+        std.sys.Fs.make_dir_all(file)?
+        std.sys.write_text("$file/user", "keep")?
+        let staged = std.sys.AtomicFile.create(file, 0o600u32)?
+        assert (try finish_config_write(move staged, "{}")).is_err()
+        assert std.sys.Fs.read_text("$file/user")? == "keep"
+        assert std.sys.Fs.list(tmp.path())?.len() == 1
+    }
+}
+
+test "adding a wrapper respects four-space indentation and a trailing comma" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file = "${tmp.path()}/settings"
+        let before = "{\n    // sibling\n    \"custom\": 42,\n}\n"
+        std.sys.write_text(file, before)?
+        assert upsert_mcp_server(file)?.action == .Updated
+        let text = std.sys.Fs.read_text(file)?
+        assert text.starts_with("{\n    // sibling\n    \"custom\": 42,\n    \"mcpServers\":")
+        assert upsert_mcp_server(file)?.action == .Unchanged
+        assert std.sys.Fs.read_text(file)? == text
+    }
+}

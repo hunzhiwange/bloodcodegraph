@@ -1,0 +1,136 @@
+namespace bloodcodegraph.install
+
+// Only a missing file is an empty starting point. Never follow a final link
+// on read and then silently replace that link on write.
+pub fn read_config(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return .None }
+    if std.sys.Fs.stat(path)?.kind != .File { fail std.sys.io(.Invalid, path) }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => fail std.sys.io(.Invalid, path),
+        _ => ?,
+    }
+    .Some(move text)
+}
+
+pub fn atomic_write_config(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? && std.sys.Fs.stat(path)?.kind != .File { fail std.sys.io(.Invalid, path) }
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    // The default write_atomic mode (0644) can expose private agent settings.
+    let staged = std.sys.AtomicFile.create(path, 0o600u32)?
+    finish_config_write(move staged, text)?
+}
+
+priv fn finish_config_write(move staged: std.sys.AtomicFile, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let error: Option<std.sys.IoError> = try {
+        std.sys.AtomicFile.write_all(staged, text)?
+        .None
+    } catch { e => .Some(e) }
+    match error {
+        .Some(e) => {
+            std.sys.AtomicFile.abort(move staged)
+            fail e
+        },
+        .None => std.sys.AtomicFile.commit(move staged)?,
+    }
+}
+
+priv fn save_change(path: str, before: Option<str>, after: str, removing: bool) -> FileWrite needs { std.sys.Fs } fails { std.sys.IoError } {
+    let action = if before is .Some(old) && old == after {
+        if removing { WriteAction.NotFound } else { WriteAction.Unchanged }
+    } else {
+        atomic_write_config(path, after)?
+        if removing { WriteAction.Removed } else if before is .None { WriteAction.Created } else { WriteAction.Updated }
+    }
+    FileWrite { path: path.clone(), action }
+}
+
+pub fn has_mcp_server(path: str, wrapper: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = read_config(path)? ?? ""
+    if std.json.skip_ws(raw, 0) == raw.len() { return false }
+    let root = parse_jsonc(raw)?
+    let servers = root.get(wrapper) catch { std.NotFound {} => return false }
+    let server = servers.get(SERVER_KEY) catch { std.NotFound {} => return false }
+    server.is_object()
+}
+
+pub fn upsert_mcp_server_under(path: str, wrapper: str, entry: std.json.Value, replace: bool) -> FileWrite needs { std.sys.Fs } fails { std.sys.IoError } {
+    let before = read_config(path)?
+    let raw = before.clone() ?? ""
+    let source = if std.json.skip_ws(raw, 0) == raw.len() { "{\n}\n" } else { raw.clone() }
+    let after = edit_server(source, wrapper, .Some(entry.clone()), replace)?
+    let _ = validated_object(after)?
+    save_change(path, before, after, false)?
+}
+
+pub fn upsert_mcp_server(path: str) -> FileWrite needs { std.sys.Fs } fails { std.sys.IoError } {
+    upsert_mcp_server_under(path, "mcpServers", mcp_server_value(), false)?
+}
+
+pub fn remove_mcp_server(path: str, wrapper: str) -> FileWrite needs { std.sys.Fs } fails { std.sys.IoError } {
+    let before = read_config(path)?
+    let raw = before.clone() ?? ""
+    if std.json.skip_ws(raw, 0) == raw.len() { return FileWrite { path: path.clone(), action: .NotFound } }
+    let after = edit_server(raw, wrapper, .None, false)?
+    let _ = validated_object(after)?
+    save_change(path, before, after, true)?
+}
+
+pub const SECTION_START: str = "<!-- BLOODCODEGRAPH_START -->"
+pub const SECTION_END: str = "<!-- BLOODCODEGRAPH_END -->"
+pub const INSTRUCTIONS_BLOCK: str = r#"<!-- BLOODCODEGRAPH_START -->
+## BloodCodeGraph
+
+In repositories indexed by BloodCodeGraph (a `.bloodcodegraph/` directory exists at the repo root), reach for it BEFORE grep/find or reading files when you need to understand or locate code:
+
+- **MCP tools** (when available): `bloodcodegraph_explore` answers most code questions in one call - the relevant symbols' verbatim source plus the call paths between them. `bloodcodegraph_node` returns one symbol's source + callers, or reads a whole file with line numbers. If the tools are listed but deferred, load them by name via tool search.
+- **Shell** (always works): `bloodcodegraph explore "<symbol names or question>"` and `bloodcodegraph node <symbol-or-file>` print the same output.
+
+If there is no `.bloodcodegraph/` directory, skip BloodCodeGraph entirely - indexing is the user's decision.
+<!-- BLOODCODEGRAPH_END -->"#
+
+// Match whole lines only. A duplicate or unmatched marker is ambiguous and
+// must never make removal consume the user's intervening text.
+priv fn edit_instructions(path: str, removing: bool) -> FileWrite needs { std.sys.Fs } fails { std.sys.IoError } {
+    let before = read_config(path)?
+    if removing && before is .None { return FileWrite { path: path.clone(), action: .Kept } }
+    let raw = before.clone() ?? ""
+    let newline = if raw.contains("\r\n") { "\r\n" } else { "\n" }
+    let block = INSTRUCTIONS_BLOCK.replace("\n", newline)
+    let start = raw.len()
+    let end: u64 = 0
+    let pos: u64 = 0
+    for line in raw.split("\n") {
+        if line == SECTION_START || line == "${SECTION_START}\r" {
+            if start != raw.len() { fail std.sys.io(.Invalid, path) }
+            start = pos
+        }
+        if line == SECTION_END || line == "${SECTION_END}\r" {
+            if start == raw.len() || end != 0 { fail std.sys.io(.Invalid, path) }
+            end = pos + SECTION_END.len()
+        }
+        pos += line.len() + 1
+    }
+    if start == raw.len() {
+        if removing { return FileWrite { path: path.clone(), action: .NotFound } }
+        let sep = if raw.is_empty() || raw.ends_with("\n") { "" } else { newline.clone() }
+        return save_change(path, before, "$raw$sep$block$newline", false)?
+    }
+    if end == 0 { fail std.sys.io(.Invalid, path) }
+    if !removing { return save_change(path, before, splice(raw, start, end, block), false)? }
+    if end < raw.len() && raw.byte(end) == '\r' { end += 1 }
+    if end < raw.len() && raw.byte(end) == '\n' { end += 1 }
+    let after = splice(raw, start, end, "")
+    if after.is_empty() {
+        std.sys.Fs.remove(path)?
+        return FileWrite { path: path.clone(), action: .Removed }
+    }
+    save_change(path, before, after, true)?
+}
+
+pub fn upsert_instructions(path: str) -> FileWrite needs { std.sys.Fs } fails { std.sys.IoError } {
+    edit_instructions(path, false)?
+}
+
+pub fn remove_instructions(path: str) -> FileWrite needs { std.sys.Fs } fails { std.sys.IoError } {
+    edit_instructions(path, true)?
+}

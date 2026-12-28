@@ -1,0 +1,99 @@
+namespace bloodcodegraph.install
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum Location { Global, Local }
+
+@derive(Copy, Eq, Hash, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum TargetId {
+    Kimi, Qoder, Pi, Grok, Dsh, Qwen, Bob, Droid, Windsurf, Claude,
+    Cursor, Codex, Opencode, Hermes, Gemini, Antigravity, Kiro,
+    CopilotVscode, CopilotCli, CopilotJetbrains,
+}
+
+pub const TARGET_IDS: [TargetId; 20] = [
+    .Kimi, .Qoder, .Pi, .Grok, .Dsh, .Qwen, .Bob, .Droid, .Windsurf, .Claude,
+    .Cursor, .Codex, .Opencode, .Hermes, .Gemini, .Antigravity, .Kiro,
+    .CopilotVscode, .CopilotCli, .CopilotJetbrains,
+]
+
+pub fn Location.parse(raw: str) -> Option<Location> {
+    match raw {
+        "local" => .Some(.Local),
+        "global" => .Some(.Global),
+        _ => .None,
+    }
+}
+
+pub fn TargetId.parse(raw: str) -> Option<TargetId> {
+    let id = std.json.decode<TargetId>(std.json.encode(raw)) catch { std.json.Bad {} => return .None }
+    .Some(id)
+}
+
+pub fn TargetId.key(id: TargetId) -> str {
+    let encoded = std.json.encode(id)
+    encoded[1..encoded.len() - 1].clone()
+}
+
+pub fn TargetId.supports_location(id: TargetId, loc: Location) -> bool {
+    match id {
+        .Dsh | .Windsurf | .Codex | .Hermes | .Antigravity | .CopilotCli | .CopilotJetbrains => loc == .Global,
+        _ => true,
+    }
+}
+
+pub fn TargetId.cli_writable(id: TargetId) -> bool {
+    id == .Codex || id == .Cursor || id == .Opencode
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct DetectionResult {
+    pub installed: bool = false
+    pub already_configured: bool = false
+    @std.Json(omit_empty) pub config_path: Option<str> = .None
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum WriteAction { Created, Updated, Unchanged, Removed, NotFound, Kept }
+
+@derive(std.Json)
+pub struct FileWrite {
+    pub path: str
+    pub action: WriteAction
+}
+
+@derive(std.Json)
+pub struct WriteResult {
+    pub files: Vec<FileWrite> = []
+    @std.Json(omit_empty) pub notes: Option<Vec<str>> = .None
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct InstallOptions {
+    pub auto_allow: bool = true
+}
+
+@derive(std.Json)
+pub struct McpServerConfig {
+    @std.Json(rename: "type") pub type_name: str = "stdio"
+    pub command: str = "bloodcodegraph"
+    pub args: Vec<str> = ["serve", "--mcp"]
+}
+
+pub const SERVER_KEY: str = "bloodcodegraph"
+
+pub fn mcp_server_value() -> std.json.Value {
+    std.json.Value.parse(std.json.encode(McpServerConfig {})) ?? .Null
+}
+
+pub fn code_graph_permissions() -> Vec<str> {
+    let out: Vec<str> = []
+    for name in ["explore", "search", "node", "callers", "callees", "impact", "files", "status"] {
+        out.push("mcp__bloodcodegraph__bloodcodegraph_$name")
+    }
+    out
+}
