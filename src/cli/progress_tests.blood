@@ -1,0 +1,133 @@
+namespace bloodcodegraph.cli
+
+priv fn sample(n: u64) -> bloodcodegraph.model.IndexProgress {
+    bloodcodegraph.model.IndexProgress {
+        phase: "Parse", step: .Some("Read"), current: n, total: 4, current_file: .Some("图.ts")
+    }
+}
+
+test "redirected progress throttles updates but preserves completion and stdout" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Env.Test } {
+        let p = IndexProgressRenderer.new(.Normal)
+        defer IndexProgressRenderer.close(move p)
+        p.on_progress(sample(1))
+        p.on_progress(sample(2))
+        std.sys.Clock.Test.advance(std.time.millis(80))
+        p.on_progress(sample(3))
+        p.on_progress(sample(4))
+        p.finish()
+        p.finish()
+        p.step("late", "ignore")
+        assert std.sys.Stdio.Capture.stderr_text()? == "Parse  Read  1/4  25%  图.ts\nParse  Read  3/4  75%  图.ts\nParse  Read  4/4  100%  图.ts\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
+
+test "TTY completes each phase once with elapsed seconds" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Env.Test } {
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Env.Test.set("BLOODCODEGRAPH_ASCII", "1")
+        let p = IndexProgressRenderer.new(.Normal)
+        defer IndexProgressRenderer.close(move p)
+        p.step("Future", "SQL")
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        p.on_progress(sample(3))
+        p.finish()
+        p.finish()
+        assert std.sys.Stdio.Capture.stderr_text()? == "\r\x1b[2K|  * Future  0s  SQL  -#----\r\x1b[2K|  * Future  2s\n\r\x1b[2K|  + Parse  0s  Read  ######--  3/4  75%  图.ts\r\x1b[2K|  * Parse  0s\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
+
+test "idle TTY redraws until scoped worker joins" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Env.Test, std.tasks.PoolTasks } {
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Env.Test.set("BLOODCODEGRAPH_UNICODE", "1")
+        let n = with_progress(.Normal, |p: IndexProgressRenderer| -> std.Result<u64, str> {
+            p.step("Wait", "SQL")
+            std.sys.Clock.sleep(std.time.millis(400))
+            .Ok(7)
+        })
+        assert n == .Ok(7)
+        let output = std.sys.Stdio.Capture.stderr_text()?
+        assert output.contains("│  ✳ Wait")
+        assert output.contains("│  ◆ Wait")
+        std.sys.Clock.sleep(std.time.millis(180))
+        assert std.sys.Stdio.Capture.stderr_text()? == output
+    }
+}
+
+test "failure clears the live line before reporting exit 1 and stops the timer" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Env.Test, std.tasks.PoolTasks } {
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Env.Test.set("TERM", "linux")
+        let result = with_progress(.Normal, |p: IndexProgressRenderer| -> std.Result<u8, str> {
+            p.step("Open", "DB")
+            .Err("open failed")
+        })
+        assert result == .Err("open failed")
+        let code = match result { .Err(message) => cli_error(message), .Ok(status) => status }
+        assert code == 1
+        std.sys.Clock.sleep(std.time.millis(180))
+        assert std.sys.Stdio.Capture.stderr_text()? == "\r\x1b[2K|  * Open  0s  DB  -#----\r\x1b[2Kerror: open failed\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
+
+test "quiet and JSON suppress progress but retain diagnostics" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Env.Test } {
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Stdio.write_out("{}\n")?
+        for mode in [ProgressMode.Quiet, ProgressMode.Json] {
+            let p = IndexProgressRenderer.new(mode)
+            defer IndexProgressRenderer.close(move p)
+            p.on_progress(sample(1))
+            p.abort()
+            p.abort()
+            p.finish()
+            assert cli_error("failed") == 1
+        }
+        assert std.sys.Stdio.Capture.stdout_text()? == "{}\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "error: failed\nerror: failed\n"
+    }
+}
+
+test "verbose shows changed steps and totals immediately without a fabricated percentage" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Env.Test } {
+        let p = IndexProgressRenderer.new(.Verbose)
+        defer IndexProgressRenderer.close(move p)
+        p.step("Scan", "Start")
+        p.step("Scan", "Next")
+        p.on_progress(bloodcodegraph.model.IndexProgress { phase: "Scan", step: .Some("Next"), current: 2, total: 3 })
+        p.abort()
+        assert std.sys.Stdio.Capture.stderr_text()? == "Scan  Start\nScan  Next\nScan  Next  2/3  66%\n"
+    }
+}
+
+test "glyph selection prioritizes ASCII then Unicode over console defaults" {
+    provide { std.sys.Env.Test } {
+        assert supports_unicode(false) && !supports_unicode(true)
+        std.sys.Env.Test.set("TERM", "linux")
+        assert !supports_unicode(false)
+        std.sys.Env.Test.set("BLOODCODEGRAPH_UNICODE", "1")
+        assert supports_unicode(true)
+        assert get_glyphs().tree_branch == "├── "
+        std.sys.Env.Test.set("BLOODCODEGRAPH_ASCII", "1")
+        assert !supports_unicode(false)
+        assert get_glyphs().tree_last == "`-- "
+    }
+}
+
+test "large counts saturate before division and only the bar is capped" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Env.Test } {
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Env.Test.set("BLOODCODEGRAPH_UNICODE", "1")
+        let p = IndexProgressRenderer.new(.Normal)
+        defer IndexProgressRenderer.close(move p)
+        p.on_progress(bloodcodegraph.model.IndexProgress { phase: "Count", current: std.u64.MAX, total: 1 })
+        p.abort()
+        p.abort()
+        p.finish()
+        assert std.sys.Stdio.Capture.stderr_text()? == "\r\x1b[2K│  ✢ Count  0s  ████████  18446744073709551615/1  18446744073709551615%\r\x1b[2K"
+    }
+}

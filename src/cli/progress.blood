@@ -1,0 +1,213 @@
+namespace bloodcodegraph.cli
+
+pub enum ProgressMode { Normal, Quiet, Verbose, Json }
+
+pub struct Glyphs {
+    pub ok: str
+    pub err: str
+    pub info: str
+    pub warn: str
+    pub spinner: Vec<str>
+    pub bar_filled: str
+    pub bar_empty: str
+    pub rail: str
+    pub phase_done: str
+    pub dash: str
+    pub h_line: str
+    pub tree_branch: str
+    pub tree_last: str
+    pub tree_pipe: str
+}
+
+pub fn supports_unicode(windows: bool) -> bool needs { std.sys.Env } {
+    if (std.sys.Env.var("BLOODCODEGRAPH_ASCII") ?? "") == "1" { return false }
+    if (std.sys.Env.var("BLOODCODEGRAPH_UNICODE") ?? "") == "1" { return true }
+    !windows && (std.sys.Env.var("TERM") ?? "") != "linux"
+}
+
+pub fn get_glyphs() -> Glyphs needs { std.sys.Env } {
+    if supports_unicode(std.os.target_os() == 2) {
+        return Glyphs {
+            ok: "✓", err: "✗", info: "ℹ", warn: "⚠", spinner: ["·", "✢", "✳", "✶", "✻", "✽"],
+            bar_filled: "█", bar_empty: "░", rail: "│", phase_done: "◆", dash: "—",
+            h_line: "─", tree_branch: "├── ", tree_last: "└── ", tree_pipe: "│   "
+        }
+    }
+    Glyphs {
+        ok: "[OK]", err: "[ERR]", info: "[i]", warn: "[!]", spinner: [".", "*", "+", "x", "o", "O"],
+        bar_filled: "#", bar_empty: "-", rail: "|", phase_done: "*", dash: "-",
+        h_line: "-", tree_branch: "|-- ", tree_last: "`-- ", tree_pipe: "|   "
+    }
+}
+
+priv const REFRESH_NS: u64 = 150_000_000
+priv const CLEAR_LINE: str = "\r\x1b[2K"
+
+priv fn diagnostic(text: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_err_bytes_no_sigpipe(text)
+}
+
+pub fn cli_error(message: str) -> u8 needs { std.sys.Stdio } {
+    diagnostic("error: $message\n")
+    1
+}
+
+priv struct Display {
+    priv glyphs: Glyphs
+    priv tty: bool
+    priv closed: bool
+    priv latest: bloodcodegraph.model.IndexProgress
+    priv started: u64 = 0
+    priv last_event: u64 = 0
+    priv frame: u64 = 0
+}
+
+pub struct IndexProgressRenderer {
+    priv state: std.sync.Shared<std.sync.Mutex<Display>>
+    priv live: bool
+}
+
+pub fn IndexProgressRenderer.new(mode: ProgressMode) -> IndexProgressRenderer needs { std.sys.Stdio, std.sys.Env } {
+    let enabled = mode is .Normal || mode is .Verbose
+    let tty = enabled && std.sys.Stdio.is_tty(2)
+    let display = Display {
+        glyphs: get_glyphs(), tty, closed: !enabled,
+        latest: bloodcodegraph.model.IndexProgress { phase: "", current: 0, total: 0 }
+    }
+    IndexProgressRenderer { state: std.sync.Shared.new_mutex(move display), live: tty }
+}
+
+priv fn detail(e: bloodcodegraph.model.IndexProgress, g: Glyphs, tty: bool, frame: u64) -> str {
+    let text = e.step.clone() ?? ""
+    if e.total > 0 {
+        let percent = e.current.saturating_mul(100) / e.total
+        if tty {
+            let filled = (if percent > 100 { 100 } else { percent }) * 8 / 100
+            text.push("  ")
+            text.push(std.text.repeat(g.bar_filled, filled))
+            text.push(std.text.repeat(g.bar_empty, 8 - filled))
+        }
+        text.push("  ${e.current}/${e.total}  $percent%")
+    }
+    if e.current_file is .Some(file) { text.push("  $file") }
+    let status = text.trim_start()
+    if tty && e.total == 0 {
+        status.push("  ")
+        status.push(std.text.repeat(g.bar_empty, frame))
+        status.push(g.bar_filled)
+        status.push(std.text.repeat(g.bar_empty, g.spinner.len() - frame - 1))
+    }
+    status
+}
+
+priv fn complete_phase(d: Display, now: u64) needs { std.sys.Stdio } {
+    if d.tty && !d.latest.phase.is_empty() {
+        let seconds = (now - d.started) / 1_000_000_000
+        diagnostic("$CLEAR_LINE${d.glyphs.rail}  ${d.glyphs.phase_done} ${d.latest.phase}  ${seconds}s\n")
+    }
+}
+
+priv fn draw(mut d: Display, now: u64) needs { std.sys.Stdio } {
+    if d.closed || d.latest.phase.is_empty() { return }
+    d.frame = (d.frame + 1) % d.glyphs.spinner.len()
+    let status = detail(d.latest, d.glyphs, d.tty, d.frame)
+    if d.tty {
+        let seconds = (now - d.started) / 1_000_000_000
+        diagnostic("$CLEAR_LINE${d.glyphs.rail}  ${d.glyphs.spinner[d.frame]} ${d.latest.phase}  ${seconds}s  $status")
+    } else {
+        diagnostic("${d.latest.phase}  $status\n")
+    }
+}
+
+pub fn IndexProgressRenderer.on_progress(p: IndexProgressRenderer, event: bloodcodegraph.model.IndexProgress)
+    needs { std.sys.Clock, std.sys.Stdio } {
+    p.state.with_mutex(|mut d: Display| {
+        if d.closed || event.phase.is_empty() { return }
+        let now = std.sys.Clock.now()
+        if d.latest.phase != event.phase {
+            complete_phase(d, now)
+            d.started = now
+        } else if d.latest.step == event.step && d.latest.total == event.total &&
+            (event.total == 0 || event.current != event.total) && now - d.last_event < 80_000_000 {
+            return
+        }
+        d.latest = event.clone()
+        d.last_event = now
+        draw(mut d, now)
+    })
+}
+
+pub fn IndexProgressRenderer.step(p: IndexProgressRenderer, phase: str, step: str)
+    needs { std.sys.Clock, std.sys.Stdio } {
+    p.on_progress(bloodcodegraph.model.IndexProgress { phase: phase.clone(), step: .Some(step.clone()), current: 0, total: 0 })
+}
+
+priv fn close_display(p: IndexProgressRenderer, success: bool) needs { std.sys.Clock, std.sys.Stdio } {
+    p.state.with_mutex(|mut d: Display| {
+        if d.closed { return }
+        d.closed = true
+        if success { complete_phase(d, std.sys.Clock.now()) }
+        else if d.tty { diagnostic(CLEAR_LINE) }
+    })
+}
+
+pub fn IndexProgressRenderer.finish(p: IndexProgressRenderer) needs { std.sys.Clock, std.sys.Stdio } {
+    close_display(p, true)
+}
+
+pub fn IndexProgressRenderer.abort(p: IndexProgressRenderer) needs { std.sys.Clock, std.sys.Stdio } {
+    close_display(p, false)
+}
+
+pub fn IndexProgressRenderer.close(move p: IndexProgressRenderer) needs { std.sys.Clock, std.sys.Stdio } {
+    p.abort()
+    std.sync.Shared.release_mutex(move p.state)
+}
+
+// The foreground owns all event writes. A timer only redraws the last accepted
+// event while a long operation blocks. Both paths serialize through the display.
+priv fn refresh_loop(p: IndexProgressRenderer, stop: std.sync.Channel<u8>, owner: u64)
+    needs { std.sys.Clock, std.sys.Stdio } {
+    // The scheduler can fall back to inline execution under resource pressure.
+    if std.perf.thread_id() == owner { return }
+    let delay = REFRESH_NS
+    loop {
+        match stop.recv_timeout(delay) {
+            .Err(.Timeout) => {
+                delay = p.state.with_mutex(|mut d: Display| -> u64 {
+                    if d.closed { return 0 }
+                    let now = std.sys.Clock.now()
+                    let idle = now - d.last_event
+                    if idle < REFRESH_NS { return REFRESH_NS - idle }
+                    draw(mut d, now)
+                    REFRESH_NS
+                })
+                if delay == 0 { return }
+            },
+            _ => return
+        }
+    }
+}
+
+/// Give a foreground operation a renderer and join its timer on every exit.
+/// Supply PoolTasks at the CLI boundary for independent TTY refresh.
+pub fn with_progress<T, E>(mode: ProgressMode, body: |IndexProgressRenderer| -> std.Result<T, E>)
+    -> std.Result<T, E>
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    let p = IndexProgressRenderer.new(mode)
+    defer IndexProgressRenderer.close(move p)
+    if !p.live {
+        return body(p)
+    }
+    let stop = std.sync.Channel.new<u8>(1)
+    defer std.sync.Channel.release(move stop)
+    let owner = std.perf.thread_id()
+    scope(max_concurrency = 1) {
+        let timer = fork { refresh_loop(p, stop, owner) }
+        defer std.tasks.Task.join_ok(move timer)
+        defer stop.close()
+        let value = body(p)
+        if value is .Ok(_) { p.finish() }
+        value
+    }
+}
