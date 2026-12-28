@@ -1,0 +1,36 @@
+namespace bloodcodegraph.extract
+
+/// The caller selects the language once. Embedded scripts may have a host
+/// extension, and shared extractors still need the original grammar key.
+pub fn extract_native(path: str, source: str, language: bloodcodegraph.model.Language)
+    -> bloodcodegraph.model.ExtractionResult needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    match language {
+        .TypeScript | .Tsx => extract_ts(path, source, language),
+        .JavaScript | .Jsx => extract_js(path, source, language),
+        .Python => extract_python(path, source),
+        .Go => extract_go(path, source),
+        .Rust => extract_rust(path, source),
+        .Java | .Kotlin => extract_jvm(path, source, language),
+        .C | .Cpp => extract_cxx(path, source, language),
+        .CSharp => extract_csharp(path, source),
+        .Php => extract_php(path, source),
+        .Ruby => extract_ruby(path, source),
+        .Swift => extract_swift(path, source),
+        .Dart => extract_dart(path, source),
+        .Pascal => extract_pascal(path, source),
+        .Scala => extract_scala(path, source),
+        .Lua | .Luau => extract_lua(path, source, language),
+        .R => extract_r(path, source),
+        .ObjC => extract_objc(path, source),
+        .Nix => extract_nix(path, source),
+        .Terraform => extract_terraform(path, source),
+        .Solidity => extract_solidity(path, source),
+        .Erlang => extract_erlang(path, source),
+        .Vbnet => extract_vbnet(path, source),
+        .Cobol => extract_cobol(path, source),
+        .Cfml => extract_cfml(path, source),
+        .Arkts => extract_arkts(path, source),
+        .Unknown | .Razor | .Svelte | .Vue | .Astro | .Liquid | .Yaml | .Twig | .Xml | .Properties =>
+            extraction_failure(path, "unsupported_language", "Unsupported language: ${language.key()}"),
+    }
+}

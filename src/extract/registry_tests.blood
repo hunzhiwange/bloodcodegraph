@@ -1,0 +1,295 @@
+namespace bloodcodegraph.extract
+
+priv fn check_native(path: str, source: str, key: str, grammar: str, symbol: str,
+    move direct: bloodcodegraph.model.ExtractionResult)
+    needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    let language = detect_language(path, .Some(source.clone()))
+    assert language.key() == key && content_action(path, .Some(source.clone())) == .Native
+    assert native_grammar_id(language) == .Some(grammar.clone())
+    let matches: u64 = 0
+    for entry in NATIVE_LANGUAGES {
+        if entry.key() == key { matches += 1 }
+    }
+    assert matches == 1
+    let result = extract_native(path, source, language)
+    result.duration_ms = 0
+    direct.duration_ms = 0
+    assert std.json.encode(result) == std.json.encode(direct)
+    assert result.errors.is_empty() && result.nodes[0].language == language
+    let found = false
+    for node in result.nodes {
+        if node.kind != .File && node.name == symbol && node.language == language { found = true }
+    }
+    assert found
+}
+
+test "native registry dispatches typescript" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let path = "sample.ts"
+        let source = "interface Box { name: string }"
+        check_native(path, source, "typescript", "typescript", "Box", extract_ts(path, source, .TypeScript))
+    }
+}
+
+test "native registry dispatches tsx" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let path = "sample.tsx"
+        let source = "const view = (x: string) => <b>{x}</b>;"
+        check_native(path, source, "tsx", "tsx", "view", extract_ts(path, source, .Tsx))
+    }
+}
+
+test "native registry dispatches javascript" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let path = "sample.js"
+        let source = "class Box { f = () => run(); }"
+        check_native(path, source, "javascript", "javascript", "f", extract_js(path, source, .JavaScript))
+    }
+}
+
+test "native registry dispatches jsx" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let path = "sample.jsx"
+        let source = "class Card { view = () => <Box />; }"
+        check_native(path, source, "jsx", "javascript", "view", extract_js(path, source, .Jsx))
+    }
+}
+
+test "native registry dispatches python" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let path = "sample.py"
+        let source = "def f():\n    return 42\n"
+        check_native(path, source, "python", "python", "f", extract_python(path, source))
+    }
+}
+
+test "native registry dispatches go" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let path = "sample.go"
+        let source = "package p\nfunc f() {}\n"
+        check_native(path, source, "go", "go", "f", extract_go(path, source))
+    }
+}
+
+test "native registry dispatches rust" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let path = "sample.rs"
+        let source = "fn f() {}"
+        check_native(path, source, "rust", "rust", "f", extract_rust(path, source))
+    }
+}
+
+test "native registry dispatches java" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let path = "sample.java"
+        let source = "class Box {}"
+        check_native(path, source, "java", "java", "Box", extract_jvm(path, source, .Java))
+    }
+}
+
+test "native registry dispatches c" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let path = "sample.c"
+        let source = "int f(void) { return 1; }"
+        check_native(path, source, "c", "c", "f", extract_cxx(path, source, .C))
+    }
+}
+
+test "native registry dispatches cpp" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let path = "sample.cpp"
+        let source = "class Box {};"
+        check_native(path, source, "cpp", "cpp", "Box", extract_cxx(path, source, .Cpp))
+    }
+}
+
+test "native registry dispatches csharp" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let path = "sample.cs"
+        let source = "class Box {}"
+        check_native(path, source, "csharp", "csharp", "Box", extract_csharp(path, source))
+    }
+}
+
+test "native registry dispatches php" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let path = "sample.php"
+        let source = "<?php function f() { return 1; }"
+        check_native(path, source, "php", "php", "f", extract_php(path, source))
+    }
+}
+
+test "native registry dispatches ruby" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let path = "sample.rb"
+        let source = "def f\n  42\nend\n"
+        check_native(path, source, "ruby", "ruby", "f", extract_ruby(path, source))
+    }
+}
+
+test "native registry dispatches swift" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let path = "sample.swift"
+        let source = "func f() -> Int { return 1 }\n"
+        check_native(path, source, "swift", "swift", "f", extract_swift(path, source))
+    }
+}
+
+test "native registry dispatches kotlin" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let path = "sample.kt"
+        let source = "fun f() = 1\n"
+        check_native(path, source, "kotlin", "kotlin", "f", extract_jvm(path, source, .Kotlin))
+    }
+}
+
+test "native registry dispatches dart" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let path = "sample.dart"
+        let source = "int f() => 1;"
+        check_native(path, source, "dart", "dart", "f", extract_dart(path, source))
+    }
+}
+
+test "native registry dispatches pascal" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let path = "sample.dpr"
+        let source = "program Demo;\nprocedure Work;\nbegin end;\nbegin end."
+        check_native(path, source, "pascal", "pascal", "Work", extract_pascal(path, source))
+    }
+}
+
+test "native registry dispatches scala" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let path = "sample.scala"
+        let source = "object Box { def f = 1 }\n"
+        check_native(path, source, "scala", "scala", "Box", extract_scala(path, source))
+    }
+}
+
+test "native registry dispatches lua" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let path = "sample.lua"
+        let source = "function f() return 1 end"
+        check_native(path, source, "lua", "lua", "f", extract_lua(path, source, .Lua))
+    }
+}
+
+test "native registry dispatches r" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let path = "sample.r"
+        let source = "f <- function() 1"
+        check_native(path, source, "r", "r", "f", extract_r(path, source))
+    }
+}
+
+test "native registry dispatches luau" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let path = "sample.luau"
+        let source = "function f(): number return 1 end"
+        check_native(path, source, "luau", "luau", "f", extract_lua(path, source, .Luau))
+    }
+}
+
+test "native registry dispatches objc" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let path = "sample.m"
+        let source = "@interface Box\n@end\n"
+        check_native(path, source, "objc", "objc", "Box", extract_objc(path, source))
+    }
+}
+
+test "native registry dispatches nix" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let path = "sample.nix"
+        let source = "let f = x: x; in f"
+        check_native(path, source, "nix", "nix", "f", extract_nix(path, source))
+    }
+}
+
+test "native registry dispatches terraform" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let path = "sample.tf"
+        let source = "resource \"a\" \"b\" {\n  key = \"value\"\n}\n"
+        check_native(path, source, "terraform", "terraform", "a.b", extract_terraform(path, source))
+    }
+}
+
+test "native registry dispatches solidity" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let path = "sample.sol"
+        let source = "contract Box {}"
+        check_native(path, source, "solidity", "solidity", "Box", extract_solidity(path, source))
+    }
+}
+
+test "native registry dispatches erlang" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let path = "sample.erl"
+        let source = "-module(demo).\nf() -> ok.\n"
+        check_native(path, source, "erlang", "erlang", "f", extract_erlang(path, source))
+    }
+}
+
+test "native registry dispatches vbnet" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let path = "sample.vb"
+        let source = "Module Demo\nEnd Module\n"
+        check_native(path, source, "vbnet", "vbnet", "Demo", extract_vbnet(path, source))
+    }
+}
+
+test "native registry dispatches cobol" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let path = "sample.cbl"
+        let source = "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. DEMO.\n       PROCEDURE DIVISION.\n           STOP RUN.\n"
+        check_native(path, source, "cobol", "cobol", "DEMO", extract_cobol(path, source))
+    }
+}
+
+test "native registry dispatches cfml" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let path = "sample.cfc"
+        let source = "<cfcomponent name=\"Box\"><cffunction name=\"f\"></cffunction></cfcomponent>"
+        check_native(path, source, "cfml", "cfml", "f", extract_cfml(path, source))
+    }
+}
+
+test "native registry dispatches arkts" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let path = "sample.ets"
+        let source = "@Component\nstruct Box { build() {} }"
+        check_native(path, source, "arkts", "arkts", "Box", extract_arkts(path, source))
+    }
+}
+
+test "native registry rejects unknown and non-native languages even on a JS path" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        assert detect_language("sample.zzz", .None) == .Unknown
+        assert bloodcodegraph.model.Language.from_storage("unregistered") == .Unknown
+        for language in bloodcodegraph.model.LANGUAGES {
+            if extraction_action(language) == .Native { continue }
+            assert native_grammar_id(language) is .None
+            let r = extract_native("sample.js", "function f() {}", language)
+            assert r.nodes.is_empty() && r.edges.is_empty() && r.unresolved_references.is_empty()
+            assert r.errors.len() == 1 && r.errors[0].code == .Some("unsupported_language")
+            assert r.errors[0].file_path == .Some("sample.js")
+        }
+    }
+}
+
+test "typed JSX needs TSX grammar even when the host extension is JS" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let source = "const view = (x: string) => <b>{x}</b>;"
+        let parser = bloodcodegraph.syntax.new_parser()?
+        defer parser.close()
+        for language in [bloodcodegraph.model.Language.Tsx, .TypeScript, .Jsx, .JavaScript] {
+            let tree = parser.parse(language.key(), source, 0)?
+            defer tree.close()
+            assert tree.has_error(tree.root()) == (language != .Tsx)
+        }
+        let r = extract_native("host.js", source, .Tsx)
+        assert r.errors.is_empty() && r.nodes.len() == 2
+        assert r.nodes[1].language == .Tsx && r.nodes[1].name == "view"
+    }
+}
