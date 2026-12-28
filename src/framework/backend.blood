@@ -1,0 +1,314 @@
+namespace bloodcodegraph.framework
+
+pub fn register_backend(mut rules: FrameworkRegistry) {
+    rules.register("go", "go", .Some([.Go]))
+    rules.register("rust", "rust", .Some([.Rust]))
+    rules.register("aspnet", "aspnet", .Some([.CSharp]))
+}
+
+pub layer BackendHooks: FrameworkHooks needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite } {
+    fn detect(key: str, mut ctx: bloodcodegraph.resolve.ResolutionContext) -> bool fails { bloodcodegraph.db.SqlError } {
+        if key == "rust" { return ctx.file_exists("Cargo.toml") }
+        if key == "go" {
+            if ctx.read_file("go.mod") is .Some(_) { return true }
+            for path in ctx.get_all_files()? {
+                if path.ends_with(".go") { return true }
+            }
+            return false
+        }
+        if key != "aspnet" { return false }
+        if ctx.file_exists("Startup.cs") { return true }
+        let program = bloodcodegraph.extract.strip_comments_for_regex(ctx.read_file("Program.cs") ?? "", .CSharp)
+        if program.contains("WebApplication") || program.contains("CreateHostBuilder") || program.contains("UseStartup") { return true }
+        for path in ctx.get_all_files()? {
+            if path.ends_with(".csproj") {
+                let xml = ctx.read_file(path) ?? continue
+                for part in xml.split("-->") {
+                    let end = part.find("<!--") ?? part.len()
+                    let content = part[0..end].clone()
+                    if content.contains("Microsoft.AspNetCore") || content.contains("Microsoft.NET.Sdk.Web") ||
+                        content.contains("System.Web.Mvc") { return true }
+                }
+            } else if path.ends_with("Controller.cs") || path.ends_with("Program.cs") || path.ends_with("Startup.cs") {
+                let code = bloodcodegraph.extract.strip_comments_for_regex(ctx.read_file(path) ?? "", .CSharp)
+                for marker in ["[ApiController", "[Route", "[HttpGet", "[HttpPost", "[HttpPut", "[HttpPatch", "[HttpDelete",
+                    "ControllerBase", ": Controller", "MapControllers", "WebApplication", "Microsoft.AspNetCore"] {
+                    if code.contains(marker) { return true }
+                }
+            }
+        }
+        false
+    }
+
+    fn extract(key: str, path: str, source: str, language: bloodcodegraph.model.Language,
+        nodes: Vec<bloodcodegraph.model.Node>) -> bloodcodegraph.resolve.FrameworkExtractionResult {
+        let result = bloodcodegraph.resolve.FrameworkExtractionResult { nodes: [], references: [] }
+        if key == "go" && language == .Go && path.ends_with(".go") {
+            go_routes(path, bloodcodegraph.extract.strip_comments_for_regex(source, language), mut result)
+        } else if key == "rust" && language == .Rust && path.ends_with(".rs") && (source.contains("#[") ||
+            source.contains(".route") || source.contains("web::resource")) {
+            rust_routes(path, bloodcodegraph.extract.strip_comments_for_regex(source, language), mut result)
+        } else if key == "aspnet" && language == .CSharp && path.ends_with(".cs") {
+            aspnet_routes(path, bloodcodegraph.extract.strip_comments_for_regex(source, language), mut result)
+        }
+        move result
+    }
+
+    fn claims_reference(key: str, name: str) -> bool { false }
+
+    fn resolve(key: str, reference: bloodcodegraph.resolve.UnresolvedRef, mut ctx: bloodcodegraph.resolve.ResolutionContext)
+        -> Option<bloodcodegraph.resolve.ResolvedRef> fails { bloodcodegraph.db.SqlError } {
+        let name = reference.reference_name.clone()
+        let target: Option<str> = .None
+        let confidence: f64 = 0.8
+        if key == "go" {
+            if name.ends_with("Handler") || name.starts_with("Handle") {
+                target = ctx.resolve_by_name_and_kind(name, [.Function], ["/handler/", "/handlers/", "/api/", "/routes/", "/controller/", "/controllers/"])?
+            }
+            if target is .None && (name.ends_with("Service") || name.ends_with("Repository") || name.ends_with("Store")) {
+                target = ctx.resolve_by_name_and_kind(name, [.Struct, .Interface], ["/service/", "/services/", "/repository/", "/store/", "/pkg/"])?
+            }
+            if target is .None && (name.ends_with("Middleware") || name.starts_with("Auth") || name.starts_with("Log")) {
+                confidence = 0.75
+                target = ctx.resolve_by_name_and_kind(name, [.Function], ["/middleware/", "/middlewares/"])?
+            }
+            if target is .None && backend_pascal(name) {
+                confidence = 0.7
+                target = ctx.resolve_by_name_and_kind(name, [.Struct], ["/model/", "/models/", "/entity/", "/entities/", "/domain/", "/pkg/"])?
+            }
+        } else if key == "rust" {
+            if name.ends_with("_handler") || name.starts_with("handle_") {
+                target = ctx.resolve_by_name_and_kind(name, [.Function], ["/handlers/", "/handler/", "/api/", "/routes/", "/controllers/"])?
+            }
+            if target is .None && (name.ends_with("Service") || name.ends_with("Repository")) {
+                target = ctx.resolve_by_name_and_kind(name, [.Struct, .Trait], ["/services/", "/service/", "/repository/", "/domain/"])?
+            }
+            if target is .None && backend_pascal(name) {
+                confidence = 0.7
+                target = ctx.resolve_by_name_and_kind(name, [.Struct], ["/models/", "/model/", "/entities/", "/entity/", "/domain/", "/types/"])?
+            }
+            if target is .None && rust_module_name(name) {
+                confidence = 0.6
+                target = backend_module(["src/$name.rs", "src/$name/mod.rs"], mut ctx)?
+                if target is .None && (ctx.read_file("Cargo.toml") ?? "").contains("[workspace]") {
+                    let maps = bloodcodegraph.resolve.load_module_maps(mut ctx)?
+                    if maps.crates.get_view(name) is .Some(member) {
+                        confidence = 0.95
+                        target = backend_module(["${member.dir}/src/lib.rs", "${member.dir}/src/main.rs"], mut ctx)?
+                    }
+                }
+            }
+        } else if key == "aspnet" {
+            confidence = 0.85
+            if name.ends_with("Controller") {
+                target = ctx.resolve_by_name_and_kind(name, [.Class], ["/Controllers/"])?
+            }
+            if target is .None && (name.ends_with("Service") || (name.starts_with("I") && name.len() > 1)) {
+                target = ctx.resolve_by_name_and_kind(name, [.Class, .Interface], ["/Services/", "/Service/", "/Application/"])?
+            }
+            if target is .None && name.ends_with("Repository") {
+                target = ctx.resolve_by_name_and_kind(name, [.Class, .Interface], ["/Repositories/", "/Repository/", "/Data/", "/Infrastructure/"])?
+            }
+            if target is .None && backend_pascal(name) {
+                confidence = 0.7
+                target = ctx.resolve_by_name_and_kind(name, [.Class], ["/Models/", "/Model/", "/Entities/", "/Entity/", "/Domain/"])?
+            }
+            if target is .None && (name.ends_with("ViewModel") || name.ends_with("Dto")) {
+                confidence = 0.8
+                target = ctx.resolve_by_name_and_kind(name, [.Class], ["/ViewModels/", "/ViewModel/", "/DTOs/", "/Dto/"])?
+            }
+        }
+        let id = target ?? return .None
+        .Some(bloodcodegraph.resolve.ResolvedRef { original: reference.clone(), target_node_id: id.clone(), confidence, resolved_by: .Framework })
+    }
+
+    fn post_extract(key: str, mut ctx: bloodcodegraph.resolve.ResolutionContext)
+        -> Vec<bloodcodegraph.model.Node> fails { bloodcodegraph.db.SqlError } { [] }
+}
+
+priv fn backend_pascal(name: str) -> bool {
+    if name.is_empty() || name.byte(0) < 'A' || name.byte(0) > 'Z' { return false }
+    for i in 1..name.len() {
+        if !std.text.is_ascii_alpha(name.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn rust_module_name(name: str) -> bool {
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b != '_' && (b < 'a' || b > 'z') { return false }
+    }
+    !name.is_empty()
+}
+
+priv fn backend_module(paths: Vec<str>, mut ctx: bloodcodegraph.resolve.ResolutionContext) -> Option<str>
+    needs { std.sys.Fs, bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    for path in paths {
+        if !ctx.file_exists(path) { continue }
+        let nodes = ctx.get_nodes_in_file(path)?
+        for node in nodes {
+            if node.kind == .Module { return .Some(node.id.clone()) }
+        }
+        if !nodes.is_empty() { return .Some(nodes[0].id.clone()) }
+    }
+    .None
+}
+
+priv fn backend_matches(pattern: str, code: str) -> Vec<regex.Captures> {
+    let matcher = regex.Matcher.compile(pattern, regex.CompileOptions { ucp: true, budget: .Runtime }) catch { _ => return [] }
+    matcher.captures_all(code)
+}
+
+priv fn backend_route(mut result: bloodcodegraph.resolve.FrameworkExtractionResult, path: str,
+    lang: bloodcodegraph.model.Language, line: u64, verb: str, route: str, handler: str) needs { std.sys.Clock } {
+    let node = route_node(path, lang, line, verb.ascii_upper_str(), route, std.sys.Clock.wall().ns / 1000000)
+    node.qualified_name = "$path::route:$route"
+    if !handler.is_empty() {
+        result.references.push(bloodcodegraph.resolve.UnresolvedRef { from_node_id: node.id.clone(),
+            reference_name: handler.clone(), reference_kind: .References, line, column: 0, file_path: path.clone(), language: lang })
+    }
+    result.nodes.push(move node)
+}
+
+priv fn backend_tail(expr: str, cs: bool) -> str {
+    let clean = expr.replace(" ", "").replace("\n", "").replace("\t", "").replace("\r", "")
+    if cs { clean = clean.replace("(", ".").replace(")", ".") }
+    let parts = clean.split(".")
+    let end = parts.len()
+    while end > 0 {
+        end -= 1
+        let part = parts[end].clone()
+        let valid = !part.is_empty() && !std.text.is_ascii_digit(part.byte(0))
+        for i in 0..part.len() {
+            if !std.text.is_ascii_alnum(part.byte(i)) && part.byte(i) != '_' { valid = false }
+        }
+        if valid { return move part }
+        if !cs { break }
+    }
+    ""
+}
+
+priv fn go_routes(path: str, code: str, mut result: bloodcodegraph.resolve.FrameworkExtractionResult) needs { std.sys.Clock } {
+    let index = bloodcodegraph.model.LineIndex.new(code)
+    let pattern = r#"\b\w+\.(GET|POST|PUT|PATCH|DELETE|OPTIONS|HEAD|Get|Post|Put|Patch|Delete|Handle|HandleFunc)\s*\(\s*"([^"]+)"\s*,\s*([^)]+)\)"#
+    for cap in backend_matches(pattern, code) {
+        let span = cap.get(0) ?? continue
+        let verb = cap.text(code, 1) ?? continue
+        if verb == "Handle" || verb == "HandleFunc" { verb = "ANY" }
+        backend_route(mut result, path, .Go, index.position(span.lo).line, verb, cap.text(code, 2) ?? continue,
+            backend_tail(cap.text(code, 3) ?? "", false))
+    }
+}
+
+priv fn rust_handler(raw: str) -> str {
+    let parts = raw.split("::")
+    if parts.is_empty() { return "" }
+    parts[parts.len() - 1].clone()
+}
+
+priv fn rust_routes(path: str, code: str, mut result: bloodcodegraph.resolve.FrameworkExtractionResult) needs { std.sys.Clock } {
+    let index = bloodcodegraph.model.LineIndex.new(code)
+    let attr = r#"#\[(get|post|put|patch|delete|head|options)\s*\(\s*["']([^"']+)["'][^\]]*\)\]"#
+    let functions = backend_matches(r#"\n\s*(?:pub\s+)?(?:async\s+)?fn\s+(\w+)"#, code)
+    let cursor: u64 = 0
+    for cap in backend_matches(attr, code) {
+        let span = cap.get(0) ?? continue
+        let handler = ""
+        while cursor < functions.len() {
+            let pos = functions[cursor].get(0) ?? break
+            if pos.lo >= span.hi {
+                handler = functions[cursor].text(code, 1) ?? ""
+                break
+            }
+            cursor += 1
+        }
+        backend_route(mut result, path, .Rust, index.position(span.lo).line, cap.text(code, 1) ?? continue,
+            cap.text(code, 2) ?? continue, handler)
+    }
+
+    // Limit the method scan to this route's balanced arguments, including nested builders.
+    let methods = r#"\b(get|post|put|patch|delete|head|options|trace)\s*\(\s*([A-Za-z_][\w:]*)"#
+    for cap in backend_matches(r#"\.route\s*\(\s*"([^"]*)""#, code) {
+        let span = cap.get(0) ?? continue
+        let depth: u64 = 1
+        let end = span.hi
+        while end < code.len() {
+            if code.byte(end) == '(' { depth += 1 }
+            if code.byte(end) == ')' {
+                depth -= 1
+                if depth == 0 { break }
+            }
+            end += 1
+        }
+        if depth != 0 { continue }
+        let body = code[span.hi..end].clone()
+        for item in backend_matches(methods, body) {
+            let handler = rust_handler(item.text(body, 2) ?? continue)
+            if handler.is_empty() { continue }
+            backend_route(mut result, path, .Rust, index.position(span.lo).line, item.text(body, 1) ?? continue,
+                cap.text(code, 1) ?? continue, handler)
+        }
+    }
+
+    let method_to = r#"web::(get|post|put|patch|delete|head)\s*\(\s*\)\s*\.to\s*\(\s*([A-Za-z_][\w:]*)"#
+    for cap in backend_matches(r#"web::resource\s*\(\s*"([^"]+)"\s*\)"#, code) {
+        let span = cap.get(0) ?? continue
+        let route = cap.text(code, 1) ?? continue
+        let window = bloodcodegraph.model.utf8_byte_window(code, span.hi, 500)
+        let limit = window.find("web::resource") ?? window.len()
+        let chain = window[0..limit].clone()
+        let calls = backend_matches(method_to, chain)
+        for item in calls {
+            let pos = item.get(0) ?? continue
+            let handler = rust_handler(item.text(chain, 2) ?? continue)
+            if handler.is_empty() { continue }
+            backend_route(mut result, path, .Rust, index.position(span.hi + pos.lo).line,
+                item.text(chain, 1) ?? continue, route, handler)
+        }
+        if calls.is_empty() {
+            for item in backend_matches(r#"^\s*\.to\s*\(\s*([A-Za-z_][\w:]*)"#, chain) {
+                let handler = rust_handler(item.text(chain, 1) ?? continue)
+                if !handler.is_empty() { backend_route(mut result, path, .Rust, index.position(span.lo).line, "ANY", route, handler) }
+            }
+        }
+    }
+    let direct = r#"\.route\s*\(\s*"([^"]+)"\s*,\s*"#.clone()
+    direct.push(method_to)
+    for cap in backend_matches(direct, code) {
+        let span = cap.get(0) ?? continue
+        let handler = rust_handler(cap.text(code, 3) ?? continue)
+        if handler.is_empty() { continue }
+        backend_route(mut result, path, .Rust, index.position(span.lo).line, cap.text(code, 2) ?? continue,
+            cap.text(code, 1) ?? continue, handler)
+    }
+}
+
+priv fn aspnet_routes(path: str, code: str, mut result: bloodcodegraph.resolve.FrameworkExtractionResult) needs { std.sys.Clock } {
+    let index = bloodcodegraph.model.LineIndex.new(code)
+    let prefix = ""
+    for cap in backend_matches(r#"\[Route\s*\(\s*"([^"]+)""#, code) {
+        prefix = std.text.trim_matches(cap.text(code, 1) ?? "", "/")
+        break
+    }
+    let attr = r#"\[Http(Get|Post|Put|Patch|Delete)(?:\s*\(\s*"([^"]+)"[^)]*\))?\s*\]"#
+    let declaration = r#"(?:public|private|protected|internal)\s+[\w<>,\s\[\]?.]+?\s+(\w+)\s*\("#
+    for cap in backend_matches(attr, code) {
+        let span = cap.get(0) ?? continue
+        let sub = std.text.trim_matches(cap.text(code, 2) ?? "", "/")
+        let route = if prefix.is_empty() { "/$sub" } else if sub.is_empty() { "/$prefix" } else { "/$prefix/$sub" }
+        let tail = bloodcodegraph.model.utf8_byte_window(code, span.hi, 600)
+        let handler = ""
+        for item in backend_matches(declaration, tail) {
+            handler = item.text(tail, 1) ?? ""
+            break
+        }
+        backend_route(mut result, path, .CSharp, index.position(span.lo).line, cap.text(code, 1) ?? continue, route, handler)
+    }
+    let minimal = r#"\.Map(Get|Post|Put|Patch|Delete)\s*\(\s*"([^"]+)"\s*,\s*([^,)]+)"#
+    for cap in backend_matches(minimal, code) {
+        let span = cap.get(0) ?? continue
+        backend_route(mut result, path, .CSharp, index.position(span.lo).line, cap.text(code, 1) ?? continue,
+            cap.text(code, 2) ?? continue, backend_tail(cap.text(code, 3) ?? "", true))
+    }
+}

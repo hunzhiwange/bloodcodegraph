@@ -1,0 +1,192 @@
+namespace bloodcodegraph.framework
+
+priv fn backend_fixture(db: bloodcodegraph.db.Connection, root: str, path: str, source: str)
+    needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { std.sys.IoError, bloodcodegraph.db.SqlError } {
+    if (try std.path.parent(path)) is .Ok(dir) { std.sys.Fs.make_dir_all("$root/$dir")? }
+    std.sys.write_text("$root/$path", source)?
+    let lang = bloodcodegraph.extract.detect_language(path, .None)
+    let result = if lang == .Go { bloodcodegraph.extract.extract_go(path, source) }
+        else if lang == .Rust { bloodcodegraph.extract.extract_rust(path, source) }
+        else { bloodcodegraph.extract.extract_csharp(path, source) }
+    assert result.errors.is_empty()
+    db.upsert_file(bloodcodegraph.model.FileRecord { path: path.clone(), content_hash: "x",
+        language: lang, size: source.len(), modified_at: 1, indexed_at: 1, node_count: result.nodes.len() })?
+    for node in result.nodes { db.insert_node(node)? }
+}
+
+priv fn backends() -> FrameworkRegistry {
+    let rules = FrameworkRegistry.new()
+    register_backend(mut rules)
+    move rules
+}
+
+test "Go subrouters retain local paths and bind handler functions over methods" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, BackendHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let code = "package main\nfunc setup() {\n// r.GET(\"/bad\", bad)\ns := r.Group(\"/api\")\ns.HandleFunc(\"/users/{id}\", api.UserHandler).Methods(\"GET\")\ns.Post(\"/new\", create)\ns.Get(key)\n}"
+        backend_fixture(db, root, "main.go", code)?
+        backend_fixture(db, root, "src/handlers/api.go", "package api\nfunc UserHandler() {}")?
+        backend_fixture(db, root, "other.go", "package main\ntype X struct{}\nfunc (x X) UserHandler() {}")?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let active = backends().detect(mut ctx)
+        assert active.applicable(.Go) == ["go"]
+        let nodes: Vec<bloodcodegraph.model.Node> = []
+        let refs = active.extract("main.go", code, .Go, mut nodes)
+        assert nodes.len() == 2 && refs.len() == 2
+        assert nodes[0].id == "route:main.go:5:ANY:/users/{id}" && nodes[0].qualified_name == "main.go::route:/users/{id}"
+        assert refs[0].reference_name == "UserHandler" && refs[0].from_node_id == nodes[0].id
+        assert refs[0].line == 5 && refs[0].column == 0 && refs[0].reference_kind == .References
+        assert nodes[1].name == "POST /new" && refs[1].reference_name == "create"
+        let hit = active.resolve(refs[0], mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
+        assert hit.confidence == 0.8 && hit.resolved_by == .Framework
+        let matched = false
+        for node in ctx.get_nodes_by_name("UserHandler")? {
+            if node.id == hit.target_node_id { matched = node.file_path == "src/handlers/api.go" && node.kind == .Function }
+        }
+        assert matched
+        assert active.resolve(refs[1], mut ctx)? is .None
+    }
+}
+
+test "Rust attributes Axum chains Actix resources and workspace bindings" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, BackendHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        std.sys.write_text("$root/Cargo.toml", "[workspace]\nmembers = ['crates/*']")?
+        backend_fixture(db, root, "crates/api/src/main.rs", "pub mod api {}")?
+        std.sys.write_text("$root/crates/api/Cargo.toml", "[package]\nname='web-api'")?
+        backend_fixture(db, root, "src/handlers/users.rs", "pub fn list_handler() {}")?
+        backend_fixture(db, root, "src/config/mod.rs", "pub fn read() {}")?
+        backend_fixture(db, root, "crates/core/src/lib.rs", "pub fn run() {}")?
+        std.sys.write_text("$root/crates/core/Cargo.toml", "[package]\nname='app-core'")?
+        let code = "#[get(\"/me\")]\npub async fn me() {}\nfn setup() {\n/* .route(\"/bad\", get(no)) */\napp.route(\n\"/users\", get(api::list_handler).put(update));\napp.route(\"/ok\", web::head().to(api::ok));\nweb::resource(\"/\").to(index);\nweb::resource(\"/user/{id}\")\n.route(web::get().to(api::one));\ncache.get(key);\n}"
+        backend_fixture(db, root, "main.rs", code)?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let active = backends().detect(mut ctx)
+        assert active.applicable(.Rust) == ["rust"]
+        let nodes: Vec<bloodcodegraph.model.Node> = []
+        let refs = active.extract("main.rs", code, .Rust, mut nodes)
+        let names = ["GET /me", "GET /users", "PUT /users", "ANY /", "GET /user/{id}", "HEAD /ok"]
+        let handlers = ["me", "list_handler", "update", "index", "one", "ok"]
+        let lines: Vec<u64> = [1, 5, 5, 8, 10, 7]
+        assert nodes.len() == 6 && refs.len() == 6
+        for i in 0..names.len() {
+            assert nodes[i].name == names[i] && nodes[i].start_line == lines[i]
+            assert refs[i].reference_name == handlers[i] && refs[i].from_node_id == nodes[i].id && refs[i].line == lines[i]
+        }
+        assert nodes[1].qualified_name == "main.rs::route:/users"
+        let hit = active.resolve(refs[1], mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
+        assert hit.target_node_id == ctx.get_nodes_by_name("list_handler")?[0].id && hit.confidence == 0.8
+        let module = refs[1].clone()
+        module.reference_name = "web_api"
+        let member = active.resolve(module, mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
+        // Rust mod_item is transparent. Without a module node the first node is the file.
+        assert member.confidence == 0.95 && member.target_node_id == bloodcodegraph.model.file_node_id("crates/api/src/main.rs")
+        module.reference_name = "app_core"
+        let lib = active.resolve(module, mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
+        assert lib.confidence == 0.95 && lib.target_node_id == bloodcodegraph.model.file_node_id("crates/core/src/lib.rs")
+        module.reference_name = "config"
+        let local = active.resolve(module, mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
+        assert local.confidence == 0.6 && local.target_node_id == bloodcodegraph.model.file_node_id("src/config/mod.rs")
+    }
+}
+
+test "ASP.NET joins controller paths and keeps Minimal API lambdas anonymous" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, BackendHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let code = "[Route(\"/api/users/\")]\npublic class UserController {\n// [HttpGet(\"bad\")]\n[HttpGet(\"/{id}/\")] [Authorize]\npublic Task<User> Show(int id) { return null; }\n[HttpPost] public void Create() {}\n}"
+        backend_fixture(db, root, "app/Controllers/UserController.cs", code)?
+        backend_fixture(db, root, "Program.cs", "app.MapGet(\"/live\", Check.Live);")?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let active = backends().detect(mut ctx)
+        assert active.applicable(.CSharp) == ["aspnet"]
+        let nodes: Vec<bloodcodegraph.model.Node> = []
+        let refs = active.extract("app/Controllers/UserController.cs", code, .CSharp, mut nodes)
+        assert nodes.len() == 2 && refs.len() == 2
+        assert nodes[0].name == "GET /api/users/{id}" && refs[0].reference_name == "Show" && refs[0].line == 4
+        assert nodes[1].name == "POST /api/users" && refs[1].reference_name == "Create"
+        let minimal = active.extract("Program.cs", "app.MapGet(\"/live\", Check.Live); app.MapPost(\"/x\", () => Ok()); cache.MapGet(key);", .CSharp, mut nodes)
+        assert nodes.len() == 4 && minimal.len() == 1 && minimal[0].reference_name == "Live"
+        assert nodes[2].qualified_name == "Program.cs::route:/live" && nodes[3].name == "POST /x"
+        assert active.resolve(refs[0], mut ctx)? is .None
+        let ref = refs[0].clone()
+        ref.reference_name = "UserController"
+        let hit = active.resolve(ref, mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
+        assert hit.confidence == 0.85 && hit.target_node_id == ctx.get_nodes_by_name("UserController")?[0].id
+    }
+}
+
+test "No markers or only commented ASP.NET markers leave backend hooks inactive" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, BackendHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.write_text("$root/Program.cs", "// WebApplication.CreateBuilder()")?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_graph(root, "")?)
+        defer ctx.close()
+        let active = backends().detect(mut ctx)
+        assert active.applicable(.Rust).is_empty() && active.applicable(.Go).is_empty() && active.applicable(.CSharp).is_empty()
+        let nodes: Vec<bloodcodegraph.model.Node> = []
+        assert active.extract("main.rs", "app.route(\"/\", get(x))", .Rust, mut nodes).is_empty() && nodes.is_empty()
+    }
+}
+
+test "Byte windows clip UTF-8 safely and language and filename filters both apply" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, BackendHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        for file in ["Cargo.toml", "Startup.cs", "go.mod"] { std.sys.write_text("$root/$file", "")? }
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_graph(root, "")?)
+        defer ctx.close()
+        let active = backends().detect(mut ctx)
+        assert active.applicable(.Go) == ["go"] && active.applicable(.Rust) == ["rust"] && active.applicable(.CSharp) == ["aspnet"]
+        let nodes: Vec<bloodcodegraph.model.Node> = []
+        let chain = ".route(web::get().to(get_user))"
+        let rust = "web::resource(\"/user/{id}\")$chain${std.text.repeat("a", 499 - chain.len())}中tail"
+        let decl = "\npublic IActionResult ListUsers() {}"
+        let cs = "[HttpGet(\"/users\")]$decl${std.text.repeat("a", 599 - decl.len())}中tail"
+        assert active.extract("bad.cs", rust, .Rust, mut nodes).is_empty()
+        assert active.extract("bad.rs", rust, .Go, mut nodes).is_empty()
+        assert nodes.is_empty()
+        let rs_refs = active.extract("main.rs", rust, .Rust, mut nodes)
+        let cs_refs = active.extract("UserController.cs", cs, .CSharp, mut nodes)
+        assert nodes.len() == 2 && nodes[0].name == "GET /user/{id}" && nodes[1].name == "GET /users"
+        assert rs_refs.len() == 1 && rs_refs[0].reference_name == "get_user"
+        assert cs_refs.len() == 1 && cs_refs[0].reference_name == "ListUsers"
+    }
+}
+
+test "ASP.NET project metadata ignores commented package references" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, BackendHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        db.upsert_file(bloodcodegraph.model.FileRecord { path: "Api.csproj", content_hash: "x",
+            language: .Xml, size: 0, modified_at: 1, indexed_at: 1, node_count: 0 })?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        std.sys.write_text("$root/Api.csproj", "<Project><!--\n<PackageReference Include=\"Microsoft.AspNetCore\"/>\n--></Project>")?
+        assert backends().detect(mut ctx).applicable(.CSharp).is_empty()
+        std.sys.write_text("$root/Api.csproj", "<Project Sdk=\"Microsoft.NET.Sdk.Web\"/>")?
+        ctx.clear_caches()
+        assert backends().detect(mut ctx).applicable(.CSharp) == ["aspnet"]
+    }
+}
