@@ -1,0 +1,190 @@
+namespace bloodcodegraph.resolve
+
+priv struct Resolver {
+    priv imports: ScriptIndex
+    priv frameworks: bloodcodegraph.framework.DetectedFrameworks
+}
+
+priv fn new_resolver(mut ctx: ResolutionContext) -> Resolver
+    needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let imports = ScriptIndex.new(load_module_maps(mut ctx)?)
+    Resolver { imports: move imports, frameworks: bloodcodegraph.framework.detect_frameworks(mut ctx) }
+}
+
+priv fn hydrate(ref: bloodcodegraph.model.UnresolvedReference, ctx: ResolutionContext)
+    -> UnresolvedRef needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let path = (ref.file_path ?? "").clone()
+    let lang = ref.language ?? .Unknown
+    if path.is_empty() || lang == .Unknown {
+        if ctx.get_node_by_id(ref.from_node_id)? is .Some(n) {
+            if path.is_empty() { path = n.file_path.clone() }
+            if lang == .Unknown { lang = n.language }
+        }
+    }
+    UnresolvedRef { from_node_id: ref.from_node_id.clone(), reference_name: ref.reference_name.clone(),
+        reference_kind: ref.reference_kind, line: ref.line, column: ref.column, candidates: ref.candidates.clone(),
+        file_path: move path, language: lang }
+}
+
+priv fn razor_using(r: UnresolvedRef, mut ctx: ResolutionContext) -> Option<ResolvedRef>
+    needs { std.sys.Fs, bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    if r.reference_name.contains(".") || r.reference_name.contains("::") { return .None }
+    let file = r.file_path.clone()
+    let found: Option<ResolvedRef> = .None
+    while true {
+        for line in (ctx.read_file(file) ?? "").split("\n") {
+            let text = line.trim()
+            if !text.starts_with("@using ") { continue }
+            let ns = text[7..text.len()].trim()
+            if ns.starts_with("static ") { ns = ns[7..ns.len()].trim() }
+            ns = ns.split(";")[0].split(" ")[0].clone()
+            for n in ctx.get_nodes_by_qualified_name("${ns}::${r.reference_name}")? {
+                if found is .Some(h) && h.target_node_id != n.id { return .None }
+                found = name_hit(r, n.id, 0.9, .Import)
+            }
+        }
+        if file == "_Imports.razor" { break }
+        let dir = std.path.parent(file) ?? ""
+        if file.ends_with("/_Imports.razor") { dir = std.path.parent(dir) ?? "" }
+        if dir == "/" || dir == "." || dir.is_empty() { file = "_Imports.razor" }
+        else { file = "$dir/_Imports.razor" }
+    }
+    move found
+}
+
+priv fn gated(move hit: Option<ResolvedRef>, ctx: ResolutionContext) -> Option<ResolvedRef>
+    needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let .Some(h) = hit else { return .None }
+    let target = ctx.get_node_by_id(h.target_node_id)? ?? return .None
+    let r = h.original
+    if r.reference_kind == .FunctionRef && target.kind != .Function && target.kind != .Method { return .None }
+    if target.language != .Unknown {
+        let cross = crosses_known_family(target.language, r.language)
+        if h.resolved_by == .Framework {
+            if cross && (r.reference_kind == .References || r.reference_kind == .Imports) { return .None }
+        } else {
+            match r.reference_kind {
+                .Imports => if cross { return .None }
+                .References | .FunctionRef | .TypeOf | .Returns | .Extends | .Implements =>
+                    if !same_language_family(target.language, r.language) { return .None }
+                _ => ()
+            }
+        }
+    }
+    move hit
+}
+
+priv fn member_call(r: UnresolvedRef) -> bool {
+    if r.reference_kind == .FunctionRef { return r.reference_name.starts_with("this.") }
+    if r.reference_kind != .Calls { return false }
+    match r.language {
+        .Java | .Kotlin | .CSharp | .Swift | .Rust | .Go | .Scala | .Dart | .ObjC | .Pascal | .Cpp =>
+            r.reference_name.contains(".") || r.reference_name.contains("->") || r.reference_name.contains("::")
+        _ => false
+    }
+}
+
+priv enum Outcome {
+    Retry
+    Terminal(Option<ResolvedRef>)
+}
+
+priv fn primary(mut resolver: Resolver, r: UnresolvedRef, mut ctx: ResolutionContext) -> Outcome
+    needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { bloodcodegraph.db.SqlError } {
+    let imp = resolver.imports.resolve_import(mut ctx, r)?
+    // A missing export or shadowed binding cannot be repaired by a global name.
+    // Rust uses :: for both module paths and associated functions.
+    let associated = r.language == .Rust && imp.reason == .MissingFile && imp.binding is .None && member_call(r)
+    if imp.reason != .Unbound && !associated { return .Terminal(gated(imp.resolved.clone(), ctx)?) }
+    if is_php_include_path_ref(r) || is_built_in_or_external(r, mut ctx)? { return .Terminal(.None) }
+    if r.language == .Razor {
+        if move razor_using(r, mut ctx)? is .Some(h) { return .Terminal(.Some(move h)) }
+    }
+    if r.reference_kind != .FunctionRef {
+        let fw = provide { bloodcodegraph.framework.DefaultHooks } { resolver.frameworks.resolve(r, mut ctx)? }
+        if move gated(move fw, ctx)? is .Some(h) { return .Terminal(.Some(move h)) }
+    }
+    if member_call(r) {
+        let member = match_chain(r, mut ctx)?
+        if member is .None { return .Retry }
+        return .Terminal(gated(move member, ctx)?)
+    }
+    let hit = match_names(r, mut ctx, .Open)?
+    if hit is .Some(h) && h.resolved_by == .QualifiedName {
+        let target = ctx.get_node_by_id(h.target_node_id)? ?? return .Terminal(.None)
+        if target.qualified_name == r.reference_name {
+            if ctx.get_nodes_by_qualified_name(r.reference_name)?.len() != 1 { return .Terminal(.None) }
+        } else {
+            for n in ctx.get_nodes_by_name(target.name)? {
+                if n.id != target.id && n.qualified_name.ends_with(r.reference_name) { return .Terminal(.None) }
+            }
+        }
+    }
+    if hit is .Some(h) && h.resolved_by == .ExactMatch {
+        let target = ctx.get_node_by_id(h.target_node_id)? ?? return .Terminal(.None)
+        let score = exact_score(r, target, compute_path_proximity(r.file_path, target.file_path))
+        for n in ctx.get_nodes_by_name(r.reference_name)? {
+            if n.id != target.id && language_allowed(n, r) &&
+                exact_score(r, n, compute_path_proximity(r.file_path, n.file_path)) == score { return .Terminal(.None) }
+        }
+    }
+    .Terminal(gated(move hit, ctx)?)
+}
+
+priv fn method_key(by: ResolvedBy) -> str {
+    match by {
+        .ExactMatch => "exact-match", .Import => "import", .QualifiedName => "qualified-name",
+        .Framework => "framework", .Fuzzy => "fuzzy", .InstanceMethod => "instance-method",
+        .FilePath => "file-path", .FunctionRef => "function-ref"
+    }
+}
+
+priv fn resolved_edge(h: ResolvedRef, ctx: ResolutionContext) -> bloodcodegraph.model.Edge
+    needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let r = h.original
+    let kind: bloodcodegraph.model.EdgeKind = match r.reference_kind {
+        .Contains => .Contains, .Calls => .Calls, .Imports => .Imports, .Exports => .Exports,
+        .Extends => .Extends, .Implements => .Implements, .References | .FunctionRef => .References,
+        .TypeOf => .TypeOf, .Returns => .Returns, .Instantiates => .Instantiates,
+        .Overrides => .Overrides, .Decorates => .Decorates
+    }
+    if kind == .Calls || kind == .Extends {
+        if ctx.get_node_by_id(h.target_node_id)? is .Some(n) {
+            if kind == .Calls && (n.kind == .Class || n.kind == .Struct) { kind = .Instantiates }
+            if kind == .Extends && (n.kind == .Interface || n.kind == .Protocol) {
+                if ctx.get_node_by_id(r.from_node_id)? is .Some(s) && s.kind != .Interface && s.kind != .Protocol {
+                    kind = .Implements
+                }
+            }
+        }
+    }
+    let meta = Map.new<str, std.json.Value>()
+    meta.insert("confidence", .Number(std.json.Number { text: "${h.confidence}" }))
+    meta.insert("resolvedBy", .Str(method_key(h.resolved_by)))
+    if r.reference_kind == .FunctionRef { meta.insert("fnRef", .Bool(true)) }
+    bloodcodegraph.model.Edge { source: r.from_node_id.clone(), target: h.target_node_id.clone(),
+        kind, line: .Some(r.line), column: .Some(r.column), metadata: .Some(move meta) }
+}
+
+// The caller has indexed the snapshot's nodes. Seed direct edges before
+// resolving, then let facade enrichment fill only missing sites.
+pub fn resolve_snapshot(mut ctx: ResolutionContext, mut graph: bloodcodegraph.model.ExtractionResult,
+    sources: Map<str, str>, value_refs: bool) -> ResolutionResult
+    needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { bloodcodegraph.db.SqlError } {
+    ctx.db.persist_resolution_batch(graph.edges, [])?
+    let result = resolve_and_persist(mut ctx, graph.unresolved_references)?
+    let seen = Set.new<str>()
+    for edge in graph.edges { seen.insert(facade_key(edge)) }
+    for hit in result.resolved {
+        let edge = resolved_edge(hit, ctx)?
+        if seen.insert(facade_key(edge)) { graph.edges.push(move edge) }
+    }
+    let before = graph.edges.len()
+    enrich_facade(mut graph, sources, value_refs)
+    let extra: Vec<bloodcodegraph.model.Edge> = []
+    for i in before..graph.edges.len() { extra.push(graph.edges[i].clone()) }
+    if !extra.is_empty() { ctx.db.persist_resolution_batch(extra, [])? }
+    move result
+}

@@ -1,0 +1,222 @@
+namespace bloodcodegraph.resolve
+
+priv fn queue_ref(id: str, name: str, kind: bloodcodegraph.model.ReferenceKind, col: u64) -> bloodcodegraph.model.UnresolvedReference {
+    bloodcodegraph.model.UnresolvedReference { from_node_id: id.clone(), reference_name: name.clone(),
+        reference_kind: kind, line: 1, column: col }
+}
+
+priv fn queue_fixture(db: bloodcodegraph.db.Connection) -> Vec<bloodcodegraph.model.UnresolvedReference>
+    needs { bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, std.sys.Clock } fails { bloodcodegraph.db.SqlError } {
+    let app = bloodcodegraph.extract.extract_jvm("App.java", "class App { static App make() {} void go() {} }", .Java)
+    let base = bloodcodegraph.extract.extract_jvm("Base.java", "interface Base { default void run() {} }", .Java)
+    let other = bloodcodegraph.extract.extract_jvm("Other.java", "class Other { void run() {} void wrong() {} }", .Java)
+    for graph in [app.clone(), base, other] {
+        for n in graph.nodes { db.insert_node(n)? }
+    }
+    let caller = app.nodes[3].id
+    let refs: Vec<bloodcodegraph.model.UnresolvedReference> = [queue_ref(caller, "App.make().run", .Calls, 2),
+        queue_ref(caller, "this.run", .FunctionRef, 3),
+        queue_ref(caller, "App.make().wrong", .Calls, 4),
+        queue_ref(caller, "missing", .Calls, 5),
+        queue_ref(app.nodes[1].id, "Base", .Extends, 6)]
+    db.insert_unresolved_refs_batch(refs)?
+    move refs
+}
+
+test "memory and single-row batches resolve later conformance without consuming unrelated IDs" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let ctx = ResolutionContext.new(tmp.path(), bloodcodegraph.db.open_graph(tmp.path(), "")?)
+        defer ctx.close()
+        let refs = queue_fixture(ctx.db)?
+        let memory = resolve_and_persist(mut ctx, refs)?
+        assert memory.resolved.len() == 3 && memory.unresolved.len() == 2
+        assert ctx.db.get_unresolved_references_count()? == 5
+        let caller = refs[0].from_node_id
+        let expected = ctx.db.get_outgoing_edges(caller, .None, .None)?
+        assert expected.len() == 2
+        ctx.db.exec("DELETE FROM edges")?
+        let events: Vec<bloodcodegraph.model.IndexProgress> = []
+        let stats = resolve_batches(mut ctx, 1) { event => events.push(event.clone()) }?
+        assert stats.total == 5 && stats.resolved == 3 && stats.unresolved == 2
+        assert stats.by_method == memory.stats.by_method
+        assert ctx.db.get_unresolved_references_count()? == 0
+        let actual = ctx.db.get_outgoing_edges(caller, .None, .None)?
+        assert std.json.encode(actual) == std.json.encode(expected)
+        assert actual[0].kind == .Calls && actual[0].column == .Some(2)
+        assert actual[1].kind == .References && actual[1].column == .Some(3)
+        assert actual[1].metadata is .Some(m) && m.get("fnRef")? == .Bool(true)
+        assert ctx.get_node_by_id(actual[0].target)? is .Some(n) && n.file_path == "Base.java"
+        assert actual[1].target == actual[0].target
+        assert ctx.db.get_outgoing_edges(refs[4].from_node_id, .Some([.Implements]), .None)?.len() == 1
+        assert events[5].current == 5 && events[5].total == 5
+        let last = events.len() - 1
+        assert events[last].step is .Some(label) && label == "Inherited members"
+    }
+}
+
+test "failed acknowledgement rolls back its edge and reopen retries only the deferred site" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let refs = {
+            let ctx = ResolutionContext.new(tmp.path(), bloodcodegraph.db.open_graph(tmp.path(), "")?)
+            defer ctx.close()
+            let items = queue_fixture(ctx.db)?
+            ctx.db.exec("CREATE TRIGGER stop BEFORE DELETE ON unresolved_refs WHEN OLD.reference_name='this.run' BEGIN SELECT RAISE(ABORT,'stop'); END")?
+            assert (try resolve_batches(mut ctx, 2) { _ => }) is .Err(_)
+            move items
+        }
+        let retry = ResolutionContext.new(tmp.path(), bloodcodegraph.db.open_graph(tmp.path(), "")?)
+        defer retry.close()
+        let left = retry.db.get_unresolved_references()?
+        assert left.len() == 1 && left[0].reference_name == "this.run"
+        assert retry.db.get_outgoing_edges(refs[0].from_node_id, .None, .None)?.len() == 1
+        retry.db.exec("DROP TRIGGER stop")?
+        let stats = resolve_batches(mut retry, 2) { _ => }?
+        assert stats.total == 1 && stats.resolved == 1
+        assert retry.db.get_unresolved_references_count()? == 0
+        assert retry.db.get_outgoing_edges(refs[0].from_node_id, .None, .None)?.len() == 2
+    }
+}
+
+test "a later returns edge supplies the missing receiver and replay preserves one call" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let ctx = ResolutionContext.new(tmp.path(), bloodcodegraph.db.open_graph(tmp.path(), "")?)
+        defer ctx.close()
+        let app = bloodcodegraph.extract.extract_jvm("App.java", "class App { static Item make() {} void go() {} }", .Java)
+        let item = bloodcodegraph.extract.extract_jvm("Item.java", "class Item { void work() {} }", .Java)
+        for n in app.nodes {
+            let stripped = n.clone()
+            stripped.return_type = .None
+            ctx.db.insert_node(stripped)?
+        }
+        for n in item.nodes { ctx.db.insert_node(n)? }
+        let call = queue_ref(app.nodes[3].id, "App.make().work", .Calls, 17)
+        ctx.db.insert_unresolved_refs_batch([call.clone(), queue_ref(app.nodes[2].id, "Item", .Returns, 4)])?
+        let stats = resolve_batches(mut ctx, 1) { _ => }?
+        assert stats.total == 2 && stats.resolved == 2
+        let replay = resolve_and_persist(mut ctx, [call.clone()])?
+        assert replay.resolved.len() == 1 && replay.resolved[0].target_node_id == item.nodes[2].id
+        let edges = ctx.db.get_outgoing_edges(call.from_node_id, .Some([.Calls]), .None)?
+        assert edges.len() == 1 && edges[0].target == item.nodes[2].id
+    }
+}
+
+test "lexical imports block wrong exports and framework handlers precede generic names" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let ctx = ResolutionContext.new(root, bloodcodegraph.db.open_graph(root, "")?)
+        defer ctx.close()
+        dispatch_fixture(ctx.db, root, "routes.js", "import { helper as run, absent } from './api';\napp.get('/x', auth)")?
+        dispatch_fixture(ctx.db, root, "api.js", "export function helper() {}")?
+        dispatch_fixture(ctx.db, root, "other.js", "export function absent() {}\nexport function auth() {}\nexport function run() {}")?
+        let id = bloodcodegraph.model.file_node_id("routes.js")
+        let result = resolve_and_persist(mut ctx, [queue_ref(id, "run", .Calls, 1),
+            queue_ref(id, "absent", .Calls, 2), queue_ref(id, "auth", .Calls, 3)])?
+        assert result.resolved.len() == 2 && result.unresolved.len() == 1
+        assert result.unresolved[0].reference_name == "absent"
+        assert result.resolved[0].resolved_by == .Import && result.resolved[0].target_node_id == ctx.get_nodes_by_name("helper")?[0].id
+        assert result.resolved[1].resolved_by == .Framework && result.resolved[1].target_node_id == ctx.get_nodes_by_name("auth")?[0].id
+    }
+}
+
+test "another writer between pages invalidates a cached name miss" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let ctx = ResolutionContext.new(root, bloodcodegraph.db.open_graph(root, "")?)
+        defer ctx.close()
+        let writer = bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", false)?
+        defer writer.close()
+        ctx.db.insert_node(name_node("start", .Function, "main", "main", "app.py", .Python, 1))?
+        ctx.db.insert_unresolved_refs_batch([queue_ref("start", "late", .Calls, 2), queue_ref("start", "late", .Calls, 7)])?
+        let stats = resolve_batches(mut ctx, 1) { event =>
+            if event.current == 1 && event.total == 2 {
+                assert (try writer.insert_node(name_node("end", .Function, "late", "late", "lib.py", .Python, 1))) is .Ok(_)
+            }
+        }?
+        assert stats.resolved == 1 && stats.unresolved == 1
+        let edges = ctx.db.get_outgoing_edges("start", .None, .None)?
+        assert edges.len() == 1 && edges[0].target == "end" && edges[0].column == .Some(7)
+    }
+}
+
+test "TypeScript this callback waits for imported base despite a competing method" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let ctx = ResolutionContext.new(root, bloodcodegraph.db.open_graph(root, "")?)
+        defer ctx.close()
+        dispatch_fixture(ctx.db, root, "base.ts", "export class FormBase { handleSubmit(): void {} }")?
+        dispatch_fixture(ctx.db, root, "main.ts", "import {FormBase} from './base';\nexport class LoginForm extends FormBase { wire(): void {} }")?
+        dispatch_fixture(ctx.db, root, "other.ts", "export class Other { handleSubmit(): void {} }")?
+        let caller = ctx.get_nodes_by_name("wire")?[0].id.clone()
+        let child = ctx.get_nodes_by_name("LoginForm")?[0].id.clone()
+        ctx.db.insert_unresolved_refs_batch([queue_ref(caller, "this.handleSubmit", .FunctionRef, 25),
+            queue_ref(child, "FormBase", .Extends, 2)])?
+        let stats = resolve_batches(mut ctx, 1) { _ => }?
+        assert stats.resolved == 2 && stats.by_method.get("import")? == 1
+        let edges = ctx.db.get_outgoing_edges(caller, .Some([.References]), .None)?
+        assert edges.len() == 1 && ctx.get_node_by_id(edges[0].target)? is .Some(n) && n.file_path == "base.ts"
+    }
+}
+
+test "in-memory snapshot enriches distinct call sites without consuming extraction references" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let ctx = ResolutionContext.new(tmp.path(), bloodcodegraph.db.open_sqlite(":memory:", false)?)
+        defer ctx.close()
+        ctx.db.initialize_schema()?
+        let source = "class Service {\n static run() {}\n}\nfunction call() {\n Service.run(); Service.run();\n}"
+        let graph = bloodcodegraph.extract.extract_native("n.ts", source, .TypeScript)
+        ctx.db.insert_nodes(graph.nodes)?
+        let sources = Map.new<str, str>()
+        sources.insert("n.ts", source.clone())
+        let original = std.json.encode(graph.unresolved_references)
+        let _ = resolve_snapshot(mut ctx, mut graph, sources, true)?
+        assert std.json.encode(graph.unresolved_references) == original
+        let calls = ctx.db.get_outgoing_edges(graph.nodes[3].id, .Some([.Calls]), .None)?
+        assert calls.len() == 2 && calls[0].column == .Some(1) && calls[1].column == .Some(16)
+        assert calls[0].target == graph.nodes[2].id && calls[1].target == graph.nodes[2].id
+    }
+}
+
+test "equal name scores and duplicate qualified suffixes are terminal misses" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let ctx = ResolutionContext.new(tmp.path(), bloodcodegraph.db.open_graph(tmp.path(), "")?)
+        defer ctx.close()
+        ctx.db.insert_nodes([name_node("start", .Function, "main", "main", "main.py", .Python, 1),
+            name_node("a", .Function, "save", "a.Store.save", "a.py", .Python, 2),
+            name_node("b", .Function, "save", "b.Store.save", "b.py", .Python, 2)])?
+        let result = resolve_and_persist(mut ctx, [queue_ref("start", "save", .Calls, 1),
+            queue_ref("start", "Store.save", .Calls, 3), queue_ref("start", "a.Store.save", .Calls, 7)])?
+        assert result.unresolved.len() == 2 && result.resolved.len() == 1
+        let edges = ctx.db.get_outgoing_edges("start", .None, .None)?
+        assert edges.len() == 1 && edges[0].target == "a" && edges[0].column == .Some(7)
+    }
+}
+
+test "Rust scoped factory uses the impl when no module import owns the receiver" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let ctx = ResolutionContext.new(tmp.path(), bloodcodegraph.db.open_graph(tmp.path(), "")?)
+        defer ctx.close()
+        dispatch_fixture(ctx.db, tmp.path(), "main.rs", "impl Other { fn run(&self) {} }\nimpl Unit { fn new() -> Self {} fn run(&self) {} }")?
+        let caller = bloodcodegraph.model.file_node_id("main.rs")
+        let result = resolve_and_persist(mut ctx, [queue_ref(caller, "Unit::new().run", .Calls, 1)])?
+        assert result.resolved.len() == 1
+        assert ctx.get_node_by_id(result.resolved[0].target_node_id)? is .Some(n) && n.name == "run" && n.start_line == 2
+    }
+}

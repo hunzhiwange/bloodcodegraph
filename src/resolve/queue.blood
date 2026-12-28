@@ -1,0 +1,148 @@
+namespace bloodcodegraph.resolve
+
+priv struct PendingSite {
+    priv id: Option<i64>
+    priv ref: UnresolvedRef
+}
+
+priv struct ReferenceQueue {
+    priv result: ResolutionResult
+    priv chains: Vec<PendingSite> = []
+    priv members: Vec<PendingSite> = []
+}
+
+priv fn ReferenceQueue.new() -> ReferenceQueue {
+    ReferenceQueue { result: ResolutionResult { resolved: [], unresolved: [],
+        stats: ResolutionStats { total: 0, resolved: 0, unresolved: 0, by_method: Map.new<str, u64>() } } }
+}
+
+priv struct Writes {
+    priv edges: Vec<bloodcodegraph.model.Edge> = []
+    priv ids: Vec<i64> = []
+}
+
+priv fn Writes.flush(mut writes: Writes, ctx: ResolutionContext)
+    needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    if writes.edges.is_empty() && writes.ids.is_empty() { return }
+    ctx.db.persist_resolution_batch(writes.edges, writes.ids)?
+    writes.edges = []
+    writes.ids = []
+}
+
+// Only terminal outcomes acknowledge a row. Memory references never carry
+// a database ID, even if the same source location is also queued on disk.
+priv fn ReferenceQueue.finish_site(mut queue: ReferenceQueue, ctx: ResolutionContext, mut writes: Writes,
+    site: PendingSite, hit: Option<ResolvedRef>) needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    if site.id is .Some(id) { writes.ids.push(id) }
+    queue.result.stats.total += 1
+    if hit is .Some(h) {
+        writes.edges.push(resolved_edge(h, ctx)?)
+        queue.result.stats.resolved += 1
+        let key = method_key(h.resolved_by)
+        let count = queue.result.stats.by_method.get(key) ?? 0
+        queue.result.stats.by_method.insert(key.clone(), count + 1)
+        if site.id is .None { queue.result.resolved.push(h.clone()) }
+    } else {
+        queue.result.stats.unresolved += 1
+        if site.id is .None { queue.result.unresolved.push(site.ref.clone()) }
+    }
+}
+
+priv fn ReferenceQueue.visit(mut queue: ReferenceQueue, mut resolver: Resolver, mut ctx: ResolutionContext,
+    mut writes: Writes, id: Option<i64>, ref: bloodcodegraph.model.UnresolvedReference)
+    needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { bloodcodegraph.db.SqlError } {
+    let site = PendingSite { id, ref: hydrate(ref, ctx)? }
+    let outcome = primary(mut resolver, site.ref, mut ctx)?
+    if outcome is .Retry {
+        if site.ref.reference_kind == .FunctionRef { queue.members.push(move site) }
+        else { queue.chains.push(move site) }
+        return
+    }
+    if outcome is .Terminal(hit) { queue.finish_site(ctx, mut writes, site, hit)? }
+}
+
+priv fn ReferenceQueue.retry(mut queue: ReferenceQueue, mut ctx: ResolutionContext, batch_size: u64,
+    progress: |bloodcodegraph.model.IndexProgress| -> () from { progress })
+    needs { std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } fails { bloodcodegraph.db.SqlError } {
+    for step in ["Chained calls", "Inherited members"] {
+        ctx.clear_caches()
+        let pending = if step == "Chained calls" { std.mem.take(mut queue.chains) } else { std.mem.take(mut queue.members) }
+        let event = bloodcodegraph.model.IndexProgress { phase: "Synthesizing graph", step: .Some(step.clone()),
+            current: 0, total: pending.len() }
+        progress(event)
+        let writes = Writes {}
+        for i in 0..pending.len() {
+            let site = pending[i]
+            let hit = gated(match_chain(site.ref, mut ctx)?, ctx)?
+            queue.finish_site(ctx, mut writes, site, hit)?
+            if (i + 1) % batch_size == 0 || i + 1 == pending.len() {
+                writes.flush(ctx)?
+                event.current = i + 1
+                progress(event)
+            }
+        }
+    }
+    ctx.clear_caches()
+}
+
+pub fn resolve_and_persist(mut ctx: ResolutionContext, refs: Vec<bloodcodegraph.model.UnresolvedReference>)
+    -> ResolutionResult needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { bloodcodegraph.db.SqlError } {
+    let resolver = new_resolver(mut ctx)?
+    let queue = ReferenceQueue.new()
+    let writes = Writes {}
+    for ref in refs { queue.visit(mut resolver, mut ctx, mut writes, .None, ref)? }
+    writes.flush(ctx)?
+    queue.retry(mut ctx, 1000) { _ => }?
+    let ReferenceQueue { result, .. } = move queue
+    move result
+}
+
+// SQLite changes data_version only for commits by other connections.
+// Our own edge writes therefore don't force a project-wide rescan.
+priv fn queue_version(ctx: ResolutionContext) -> i64 needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let query = ctx.db.prepare("PRAGMA data_version")?
+    defer query.finalize()
+    let _ = query.step()?
+    let .Integer(version) = query.column(0)? else { fail bloodcodegraph.db.bad_column(0) }
+    version
+}
+
+pub fn resolve_batches(mut ctx: ResolutionContext, batch_size: u64,
+    progress: |bloodcodegraph.model.IndexProgress| -> () from { progress }) -> ResolutionStats
+    needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { bloodcodegraph.db.SqlError } {
+    if batch_size == 0 || batch_size > std.i64.MAX.to_u64() {
+        fail bloodcodegraph.db.SqlError { code: 21, message: "invalid resolution batch size" }
+    }
+    let event = bloodcodegraph.model.IndexProgress { phase: "Synthesizing graph", step: .Some("Queued references"),
+        current: 0, total: ctx.db.get_unresolved_references_count()?.to_u64() }
+    progress(event)
+    let version = queue_version(ctx)?
+    let resolver = new_resolver(mut ctx)?
+    let queue = ReferenceQueue.new()
+    let after: i64 = 0
+    // Advance past deferred IDs without deleting them. A failed later
+    // savepoint leaves exactly its outstanding work available after reopen.
+    while event.current < event.total {
+        let current = queue_version(ctx)?
+        if current != version {
+            resolver = new_resolver(mut ctx)?
+            version = current
+        }
+        let limit = std.num.min(batch_size, event.total - event.current)
+        let batch = ctx.db.get_unresolved_references_batch_after(after, limit.to_i64())?
+        if batch.is_empty() { break }
+        let writes = Writes {}
+        for row in batch {
+            queue.visit(mut resolver, mut ctx, mut writes, .Some(row.id), row.reference)?
+            after = row.id
+        }
+        writes.flush(ctx)?
+        event.current += batch.len()
+        progress(event)
+    }
+    queue.retry(mut ctx, batch_size) { e => progress(e) }?
+    queue.result.stats.clone()
+}

@@ -253,12 +253,25 @@ priv fn chain_enclosing(r: UnresolvedRef, mut ctx: ResolutionContext) -> str nee
     }
 }
 
-priv fn chain_result(n: bloodcodegraph.model.Node, owner: str) -> str {
+priv fn chain_result(n: bloodcodegraph.model.Node, owner: str, ctx: ResolutionContext) -> str
+    needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
     if n.return_type is .Some(ty) {
         if ty == "self" || ty == "Self" { return owner.clone() }
         return ty.clone()
     }
-    if n.kind != .Field && n.kind != .Property { return "" }
+    // A later queue batch may supply the only return type. Keep the
+    // qualified owner so a same-named class cannot steal the next hop.
+    if n.kind != .Field && n.kind != .Property {
+        let id = ""
+        for edge in ctx.db.get_outgoing_edges(n.id, .Some([.Returns]), .None)? {
+            if !id.is_empty() && id != edge.target { return "" }
+            id = edge.target.clone()
+        }
+        if id.is_empty() { return "" }
+        let target = ctx.get_node_by_id(id)? ?? return ""
+        if !same_language_family(target.language, n.language) { return "" }
+        return target.qualified_name.clone()
+    }
     let sig = n.signature ?? return ""
     let pos = std.text.rfind(sig, n.name) ?? return ""
     let words = chain_parts(sig[0..pos].trim(), ' ')
@@ -370,7 +383,7 @@ priv fn chain_factory(expr: str, r: UnresolvedRef, mut ctx: ResolutionContext) -
         if owner.is_empty() { return "" }
     }
     if chain_member(owner, method, chain_arguments(expr), .Scoped, r, mut ctx)? is .Some(n) {
-        return chain_result(n, owner)
+        return chain_result(n, owner, ctx)?
     }
     match r.language {
         .Cpp | .Kotlin | .Swift | .Scala | .Dart | .Pascal => {
@@ -429,7 +442,7 @@ priv fn chain_receiver(first: str, r: UnresolvedRef, mut ctx: ResolutionContext)
     if r.language == .Java || r.language == .Kotlin {
         let owner = chain_enclosing(r, mut ctx)?
         if !owner.is_empty() {
-            if chain_member(owner, first, .None, .Field, r, mut ctx)? is .Some(field) { return chain_result(field, owner) }
+            if chain_member(owner, first, .None, .Field, r, mut ctx)? is .Some(field) { return chain_result(field, owner, ctx)? }
         }
     }
     first.clone()
@@ -466,7 +479,7 @@ pub fn match_chain(r: UnresolvedRef, mut ctx: ResolutionContext) -> Option<Resol
             return .Some(ResolvedRef { original: r.clone(), target_node_id: n.id.clone(), confidence: confidence,
                 resolved_by: if callback { .FunctionRef } else { .InstanceMethod } })
         }
-        owner = chain_result(n, owner)
+        owner = chain_result(n, owner, ctx)?
     }
     .None
 }
