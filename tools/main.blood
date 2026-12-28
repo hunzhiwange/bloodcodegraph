@@ -37,11 +37,20 @@ pub fn main() -> u8 {
             return 1
         }
         let args = std.os.args()
+        if args.len() == 1 && args[0] == "packages" {
+            packages() catch {
+                std.sys.IoError { path, .. } => {
+                    std.sys.Stdio.eprintln("bcgprep packages: $path")
+                    return 1
+                }
+            }
+            return 0
+        }
         if !args.is_empty() && (args.len() != 1 || args[0] != "check") {
-            std.sys.Stdio.eprintln("bcgprep: expected 'check'")
+            std.sys.Stdio.eprintln("bcgprep: expected check or packages")
             return 1
         }
-        std.sys.Stdio.write_out("bloodcodegraph workspace OK\nUsage: bcgprep check    Validate workspace and dependency directory\n") catch {
+        std.sys.Stdio.write_out("bloodcodegraph workspace OK\nUsage: bcgprep check    Validate workspace and dependency directory\n       bcgprep packages Restore locked Blood packages\n") catch {
             std.sys.IoError { .. } => return 1
         }
         0

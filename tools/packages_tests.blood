@@ -1,0 +1,51 @@
+namespace bcgprep.tests
+
+priv fn rejected(root: str, archive: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    bcgprep.restore_packages(root, archive) catch {
+        std.sys.IoError { kind, .. } => return kind == .Invalid
+    }
+    false
+}
+
+test "restore from the pinned archive twice and reject damage without changing installed files" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bcgprep-packages")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let archive = std.path.join(root, "offline.tar")
+        bcgprep.export_packages(archive)?
+        bcgprep.restore_packages(root, archive)?
+        assert std.sys.Fs.read_text(std.path.join(root, "pkg/LICENSE"))?.contains("Copyright (c) 2026 Anomaly")
+        assert std.sys.Fs.read_text(std.path.join(root, "pkg/UNICODE-LICENSE.txt"))?.contains("UNICODE LICENSE V3")
+        let file = std.path.join(root, "pkg/walk/package.blood")
+        let original = std.sys.Fs.read_text(file)?
+        assert original.contains("name: \"walk\"")
+        bcgprep.restore_packages(root, archive)?
+        assert std.sys.Fs.read_text(file)? == original
+        let edited = std.path.join(root, "pkg/regex/package.blood")
+        std.sys.write_text(edited, "manual edit")?
+        assert rejected(root, archive)
+        assert std.sys.Fs.read_text(edited)? == "manual edit"
+        std.sys.Fs.remove_tree(std.path.join(root, "pkg/regex"))?
+        std.sys.write_text(archive, "broken")?
+        assert rejected(root, archive)
+        assert std.sys.Fs.read_text(file)? == original
+    }
+}
+
+test "preserve a manual package and do not publish other packages on conflict" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bcgprep-conflict")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let archive = std.path.join(root, "offline.tar")
+        bcgprep.export_packages(archive)?
+        let pkg = std.path.join(root, "pkg")
+        std.sys.Fs.make_dir_all(pkg)?
+        let manual = std.path.join(pkg, "jsonrpc")
+        std.sys.write_text(manual, "mine")?
+        assert rejected(root, archive)
+        assert std.sys.Fs.read_text(manual)? == "mine"
+        assert std.sys.Fs.list(pkg)?.len() == 1
+    }
+}

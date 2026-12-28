@@ -1,0 +1,26 @@
+namespace bloodcodegraph.tests
+
+test "JSON-RPC encodes a numeric request id" {
+    let request = jsonrpc.Request.new(jsonrpc.Id.int(7), "tools/list")
+    assert jsonrpc.encode_request(request)? == r#"{"jsonrpc":"2.0","method":"tools/list","id":7}"#
+}
+
+test "regex matches source filenames only" {
+    let matcher = regex.Matcher.compile("[a-z]+[.]rs", regex.CompileOptions {})?
+    assert matcher.matches("lib.rs")
+    assert !matcher.matches("lib.rs.bak")
+}
+
+test "TOML resolves a server command" {
+    let doc = toml.parse("[mcp_servers.bloodcodegraph]\ncommand = \"bcg\"\n")?
+    let .Some(server) = doc.get_table("mcp_servers") else { assert false; return }
+    let .Some(config) = server.get_table("bloodcodegraph") else { assert false; return }
+    assert config.get_str("command") == .Some("bcg")
+}
+
+test "walk globs and watch defaults load together" {
+    let glob = walk.Glob.parse("*.rs")
+    assert glob.matches("main.rs", .File)
+    assert !glob.matches("main.js", .File)
+    assert watch.Config.new().coalesce_ms == 50
+}

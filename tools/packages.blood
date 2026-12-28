@@ -1,0 +1,89 @@
+namespace bcgprep
+
+priv const REV: str = "6397dbfa7800c6ea624bf0cdf3f4ba4e861b9e18"
+
+priv fn run_tool(program: str, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    let out = std.sys.Process.run_status(cmd)?
+    if out.status is .Code { code: 0 } { return }
+    fail std.sys.io(.Invalid, "$program failed: ${out.stderr}")
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return false }
+            fail std.sys.io(kind, path)
+        }
+    }
+    true
+}
+
+pub fn export_packages(archive: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let offline = "target/blood-$REV.tar"
+    if exists(offline)? {
+        std.sys.Fs.write(archive, std.sys.Fs.read(offline)?)?
+        return
+    }
+    run_tool("git", ["-C", "../blood", "archive", "--format=tar", "--output=$archive", REV,
+        "LICENSE", "UNICODE-LICENSE.txt", "pkg/walk", "pkg/watch", "pkg/regex", "pkg/toml", "pkg/jsonrpc"])?
+}
+
+priv fn identical(src: str, dst: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let kind = std.sys.Fs.stat(src)?.kind
+    if std.sys.Fs.stat(dst)?.kind != kind { return false }
+    if kind == .File {
+        return std.bytes.eq(std.sys.Fs.read(src)?.view_of(), std.sys.Fs.read(dst)?.view_of())
+    }
+    if kind != .Dir { return false }
+    let entries = std.sys.Fs.list(src)?
+    if entries.len() != std.sys.Fs.list(dst)?.len() { return false }
+    for entry in entries {
+        if !identical(std.path.join(src, entry.name), std.path.join(dst, entry.name))? { return false }
+    }
+    true
+}
+
+pub fn restore_packages(root: str, archive: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(archive)?
+    let digest = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+    if (std.sys.Fs.read_text("tools/packages.lock") ?? "") != "$digest  blood-$REV.tar\n" {
+        fail std.sys.io(.Invalid, "Blood archive checksum or revision mismatch")
+    }
+    let dir = std.r#test.TempDir.new_in(root, "bcgprep-stage")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let stage = std.r#test.TempDir.path(dir)
+    let copy = std.path.join(stage, "verified.tar")
+    std.sys.Fs.write(copy, bytes)?
+    run_tool("tar", ["-xf", copy, "-C", stage.clone()])?
+    let src = std.path.join(stage, "pkg")
+    for license in ["LICENSE", "UNICODE-LICENSE.txt"] {
+        std.sys.Fs.rename(std.path.join(stage, license), std.path.join(src, license))?
+    }
+    let dst = std.path.join(root, "pkg")
+    if !exists(dst)? {
+        std.sys.Fs.rename(src, dst)?
+        return
+    }
+    if std.sys.Fs.stat(dst)?.kind != .Dir { fail std.sys.io(.Invalid, dst) }
+    // Check every collision before publishing even one missing member.
+    let missing: Vec<str> = []
+    for name in ["walk", "watch", "regex", "toml", "jsonrpc", "LICENSE", "UNICODE-LICENSE.txt"] {
+        let path = std.path.join(dst, name)
+        if !exists(path)? { missing.push(name.clone()) }
+        else if !identical(std.path.join(src, name), path)? { fail std.sys.io(.Invalid, "conflict at $path") }
+    }
+    for name in missing {
+        std.sys.Fs.rename(std.path.join(src, name), std.path.join(dst, name))?
+    }
+}
+
+pub fn packages() needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let root = std.sys.Fs.resolve(".")?
+    let dir = std.r#test.TempDir.new_in(root, "bcgprep-input")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let archive = std.path.join(std.r#test.TempDir.path(dir), "blood.tar")
+    export_packages(archive)?
+    restore_packages(root, archive)?
+}

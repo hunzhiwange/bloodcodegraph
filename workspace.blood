@@ -1,4 +1,4 @@
 Workspace {
     toolchain: "0.0.23"
-    members: ["src", "tools"]
+    members: ["src", "tools", "pkg/walk", "pkg/watch", "pkg/regex", "pkg/toml", "pkg/jsonrpc"]
 }
