@@ -1,0 +1,58 @@
+namespace bloodcodegraph.model
+
+/// Use the project-relative path verbatim and the one-based declaration line.
+pub fn generate_node_id(file_path: str, kind: NodeKind, name: str, line: u64) -> str {
+    let key = kind.key()
+    let bytes = std.bytes.of_str("$file_path:$key:$name:$line")
+    let hex = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+    return "$key:${hex[0..32]}"
+}
+
+pub fn file_node_id(file_path: str) -> str {
+    return "file:$file_path"
+}
+
+/// Only an explicit Erlang function name carries the overload arity.
+pub fn syntax_node_id(file_path: str, language: Language, kind: NodeKind, name: str, line: u64, qualified_name: Option<str>) -> str {
+    if language == .Erlang && kind == .Function {
+        if qualified_name is .Some(full) {
+            return generate_node_id(file_path, kind, full, line)
+        }
+    }
+    return generate_node_id(file_path, kind, name, line)
+}
+
+pub fn facade_node_id(file_path: str, kind: NodeKind, name: str, line: u64) -> str {
+    let id = "$file_path:$line:${kind.key()}:"
+    for c in name.chars() {
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$' {
+            std.text.push_scalar(mut id, c)
+        } else {
+            id.push("_")
+        }
+    }
+    return id
+}
+
+/// Scope names are ordered from the outermost semantic node to the parent.
+pub fn build_qualified_name(scopes: Vec<str>, name: str) -> str {
+    let result = ""
+    for scope in scopes {
+        if !scope.is_empty() {
+            result.push(scope)
+            result.push("::")
+        }
+    }
+    result.push(name)
+    return result
+}
+
+pub fn facade_qualified_name(file_path: str, name: str, package_prefix: Option<str>, class_name: Option<str>) -> str {
+    let prefix = file_path.clone()
+    if package_prefix is .Some(package_name) {
+        let trimmed = package_name.trim()
+        if !trimmed.is_empty() { prefix = trimmed }
+    }
+    if class_name is .Some(container) { return "$prefix::$container::$name" }
+    return "$prefix::$name"
+}

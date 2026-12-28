@@ -1,0 +1,93 @@
+namespace bloodcodegraph.model
+
+/// Syntax ranges are [start, end). Invalid bounds reject the whole slice.
+pub fn node_text(source: str, start: u64, end: u64) -> str {
+    if start > end || end > source.len() || !source.is_char_boundary(start) || !source.is_char_boundary(end) {
+        return ""
+    }
+    return source[start..end].clone()
+}
+
+/// Clip both ends inward, keeping the budget anchored at the requested byte.
+pub fn utf8_byte_window(source: str, start: u64, max_bytes: u64) -> str {
+    if start >= source.len() { return "" }
+    let limit = if max_bytes >= source.len() - start { source.len() } else { start + max_bytes }
+    let end = source.floor_char_boundary(limit)
+    let first = start
+    while first < end && !source.is_char_boundary(first) { first += 1 }
+    if first >= end { return "" }
+    return source[first..end].clone()
+}
+
+pub fn truncate_utf8_bytes(source: str, max_bytes: u64) -> str {
+    return utf8_byte_window(source, 0, max_bytes)
+}
+
+pub fn line_number_at_byte(source: str, offset: u64) -> u64 {
+    let line: u64 = 1
+    let end = if offset < source.len() { offset } else { source.len() }
+    for i in 0..end {
+        if source.byte(i) == '\n' { line += 1 }
+    }
+    return line
+}
+
+/// One-based line and zero-based byte column, including for exclusive endpoints.
+@derive(Copy, std.Eq)
+pub struct SourcePosition {
+    pub line: u64
+    pub column: u64
+}
+
+pub struct LineIndex {
+    priv starts: Vec<u64>
+    priv length: u64
+}
+
+pub fn LineIndex.new(source: str) -> LineIndex {
+    let starts: Vec<u64> = [0]
+    for i in 0..source.len() {
+        if source.byte(i) == '\n' { starts.push(i + 1) }
+    }
+    return LineIndex { starts, length: source.len() }
+}
+
+/// LF alone advances the row. The CR in CRLF still occupies a byte column.
+pub fn LineIndex.position(index: LineIndex, offset: u64) -> SourcePosition {
+    let at = if offset < index.length { offset } else { index.length }
+    let lo: u64 = 0
+    let hi = index.starts.len()
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if index.starts[mid] <= at { lo = mid } else { hi = mid }
+    }
+    return SourcePosition { line: lo + 1, column: at - index.starts[lo] }
+}
+
+/// Raw byte positions may fall inside a scalar. Validate again when slicing.
+pub fn LineIndex.offset(index: LineIndex, line: u64, column: u64) -> Option<u64> {
+    if line == 0 || line > index.starts.len() { return .None }
+    let start = index.starts[line - 1]
+    let last = if line < index.starts.len() { index.starts[line] - 1 } else { index.length }
+    if column > last - start { return .None }
+    return .Some(start + column)
+}
+
+/// File nodes use Rust lines().count().max(1), excluding a trailing empty row.
+pub fn LineIndex.file_line_count(index: LineIndex) -> u64 {
+    let count = index.starts.len()
+    if count > 1 && index.starts[count - 1] == index.length { return count - 1 }
+    return count
+}
+
+@derive(Copy, std.Eq)
+pub struct SourceSpan {
+    pub start: SourcePosition
+    pub end: SourcePosition
+}
+
+/// Map [start, end) without moving an exclusive end at column zero back a row.
+pub fn LineIndex.span(index: LineIndex, start: u64, end: u64) -> Option<SourceSpan> {
+    if start > end || end > index.length { return .None }
+    return .Some(SourceSpan { start: index.position(start), end: index.position(end) })
+}

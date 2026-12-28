@@ -1,0 +1,95 @@
+namespace bloodcodegraph.model
+
+test "stable SHA-256 prefixes distinguish paths, kinds and declaration lines" {
+    let id = generate_node_id("src/a.rs", .Function, "跑", 2)
+    assert id == "function:fb30ff8772a0416a21cc773e9fe5eb42"
+    assert generate_node_id("src/a.rs", .Function, "跑", 2) == id
+    assert generate_node_id("src/a.rs", .Function, "跑", 3) == "function:1e7acddf98496d0c5c13a5e3b369f2d9"
+    assert generate_node_id("src/b.rs", .Function, "跑", 2) == "function:3ccfd57900b2c1d9deef5e63189f6e30"
+    assert generate_node_id("x", .TypeAlias, "T", 1) == "type_alias:76fcde53738ef21ca6c841950d3a4576"
+}
+
+test "file and facade identities use readable keys and sanitize once per scalar" {
+    assert file_node_id("目录/a.ts") == "file:目录/a.ts"
+    assert facade_node_id("a.ts", .EnumMember, "A_9-中😀", 4) == "a.ts:4:enum_member:A_9___"
+    assert facade_node_id("x", .Variable, "$", 1) == "x:1:variable:$"
+}
+
+test "only Erlang functions hash explicit qualified names" {
+    let first = syntax_node_id("a.erl", .Erlang, .Function, "f", 5, .Some("a:f/1"))
+    assert first == generate_node_id("a.erl", .Function, "a:f/1", 5)
+    assert first != syntax_node_id("a.erl", .Erlang, .Function, "f", 5, .Some("a:f/2"))
+    let bare = generate_node_id("a.erl", .Function, "f", 5)
+    assert syntax_node_id("a.erl", .Erlang, .Function, "f", 5, .None) == bare
+    assert syntax_node_id("a.erl", .Rust, .Function, "f", 5, .Some("a::f")) == bare
+    assert syntax_node_id("a.erl", .Erlang, .Method, "f", 5, .Some("a::f")) == generate_node_id("a.erl", .Method, "f", 5)
+}
+
+test "semantic scopes skip empty parents but retain an empty leaf" {
+    let scopes: Vec<str> = ["a.ts", "", "A"]
+    assert build_qualified_name(scopes, "f") == "a.ts::A::f"
+    assert build_qualified_name(scopes, "") == "a.ts::A::"
+    assert facade_qualified_name("a.ts", "f", .Some(" p "), .Some("A")) == "p::A::f"
+    assert facade_qualified_name("a.ts", "f", .Some(" "), .None) == "a.ts::f"
+}
+
+test "strict half-open node text rejects malformed ranges without clipping" {
+    let s = "中😀x"
+    assert node_text(s, 3, 7) == "😀"
+    assert node_text(s, 1, 7) == ""
+    assert node_text(s, 0, 6) == ""
+    assert node_text(s, 7, 3) == ""
+    assert node_text(s, 0, 9) == ""
+}
+
+test "byte windows spend budget from the original unaligned offset" {
+    let s = "中😀x"
+    assert utf8_byte_window(s, 1, 5) == ""
+    assert utf8_byte_window(s, 1, 6) == "😀"
+    assert utf8_byte_window(s, 4, std.u64.MAX) == "x"
+    assert utf8_byte_window(s, std.u64.MAX, 4) == ""
+    assert truncate_utf8_bytes(s, 6) == "中"
+}
+
+test "CRLF counts one LF and columns count bytes through the unterminated final line" {
+    let s = "中\r\n😀x"
+    let index = LineIndex.new(s)
+    assert index.position(4) == SourcePosition { line: 1, column: 4 }
+    assert index.position(5) == SourcePosition { line: 2, column: 0 }
+    assert index.position(9) == SourcePosition { line: 2, column: 4 }
+    assert index.position(99) == SourcePosition { line: 2, column: 5 }
+    assert index.offset(2, 5) == .Some(10)
+    assert index.offset(1, 5) == .None
+    assert index.offset(0, 0) == .None
+    assert index.offset(2, std.u64.MAX) == .None
+    assert index.file_line_count() == 2
+    for i in 0..=s.len() {
+        let pos = index.position(i)
+        assert line_number_at_byte(s, i) == pos.line
+        assert index.offset(pos.line, pos.column) == .Some(i)
+    }
+}
+
+test "EOF after LF starts a position but adds no file line" {
+    let index = LineIndex.new("a\n\n")
+    assert index.position(3) == SourcePosition { line: 3, column: 0 }
+    assert index.file_line_count() == 2
+    assert LineIndex.new("").file_line_count() == 1
+    assert line_number_at_byte("a\n", std.u64.MAX) == 2
+}
+
+test "byte spans keep exclusive endpoints at the next row and EOF" {
+    let s = "中\r\n😀x"
+    let index = LineIndex.new(s)
+    let .Some(first) = index.span(0, 5) else { fail NotFound {} }
+    assert first.start == SourcePosition { line: 1, column: 0 }
+    assert first.end == SourcePosition { line: 2, column: 0 }
+    assert node_text(s, 0, 5) == "中\r\n"
+    let .Some(last) = index.span(5, 10) else { fail NotFound {} }
+    assert last.start == first.end
+    assert last.end == SourcePosition { line: 2, column: 5 }
+    assert node_text(s, 5, 10) == "😀x"
+    assert index.span(10, 10) is .Some(_)
+    assert index.span(10, 11) is .None
+    assert index.span(10, 9) is .None
+}
