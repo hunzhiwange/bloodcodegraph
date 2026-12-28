@@ -112,13 +112,14 @@ priv fn inspect_sample(raw: str, path: str, iterations: u64, options: Option<Ast
         return usage_error("No native tree-sitter grammar registered for $token. Add the native tree-sitter crate and registry wiring before running add-lang helpers.")
     }
     let failure = "failed to parse sample with native grammar '$token'"
-    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return usage_error(failure) }
+    let parser = bloodcodegraph.syntax.new_parser() ?? return usage_error(failure)
     defer parser.close()
     let clean: u64 = 0
     let abi: u32 = 0
     for _ in 0..iterations {
         let tree = parser.parse(key, source, 0) catch {
-            _ => {
+            bloodcodegraph.syntax.ParseError.UnknownGrammar(_) | bloodcodegraph.syntax.ParseError.IncompatibleGrammar |
+            bloodcodegraph.syntax.ParseError.TooLarge | bloodcodegraph.syntax.ParseError.Timeout | bloodcodegraph.syntax.ParseError.NativeFailure => {
                 if options is .Some(_) { return usage_error(failure) }
                 continue
             }
@@ -281,7 +282,7 @@ priv fn verify_extraction(root: str, lang: str, dir: str) -> AddLangOutput needs
     let .Ready(path) = bloodcodegraph.project.database_path(root, dir) else { return usage_error("${prefix}invalid database path") }
     let flavor = std.path.host_flavor()
     let display = std.path.join_in(flavor, std.path.join_in(flavor, root, dir), bloodcodegraph.project.DATABASE)
-    let exists = std.sys.Fs.exists(path) catch { _ => false }
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
     if !exists { return usage_error("$prefix$display does not exist") }
     let db = bloodcodegraph.db.open_sqlite(path, true) catch {
         bloodcodegraph.db.SqlError { message, .. } => return usage_error("$prefix$message")

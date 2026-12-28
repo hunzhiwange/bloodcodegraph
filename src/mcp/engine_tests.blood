@@ -34,6 +34,24 @@ test "list and missing project leave no files, status skips catch-up and lock fa
     }
 }
 
+priv fn wait_for_update(g: bloodcodegraph.api.CodeGraph)
+    needs { std.sys.Clock, bloodcodegraph.db.Sqlite }
+    fails { bloodcodegraph.api.ProjectError, bloodcodegraph.db.SqlError } {
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < 6000000000 {
+        if g.connection()?.graph_strings("SELECT name FROM nodes WHERE kind='function'")? == ["updated"] { break }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+priv fn wait_for_release(mut pool: WatchRegistry) needs { std.sys.Clock } {
+    let end = std.sys.Clock.now()
+    while pool.slots[0].runtime.is_some() && std.sys.Clock.now() - end < 3000000000 {
+        std.sys.Clock.sleep(std.time.millis(10))
+        pool.reap()
+    }
+}
+
 test "canonical leases share one native worker until last disconnect" {
     provide { std.sys.Host, std.os.Libc, std.sys.Threads.Live, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
         let tmp = std.r#test.TempDir.new()?
@@ -57,19 +75,11 @@ test "canonical leases share one native worker until last disconnect" {
         a.close(mut pool)
         assert pool.count() == 1 && a.list_tools().is_empty()
         std.sys.write_text("$root/new.ts", "function updated() {}")?
-        let start = std.sys.Clock.now()
-        while std.sys.Clock.now() - start < 6000000000 {
-            if g.connection()?.graph_strings("SELECT name FROM nodes WHERE kind='function'")? == ["updated"] { break }
-            std.sys.Clock.sleep(std.time.millis(20))
-        }
+        wait_for_update(g)?
         assert g.connection()?.graph_strings("SELECT name FROM nodes WHERE kind='function'")? == ["updated"]
         b.close(mut pool)
         assert pool.count() == 0
-        let end = std.sys.Clock.now()
-        while pool.slots[0].runtime.is_some() && std.sys.Clock.now() - end < 3000000000 {
-            std.sys.Clock.sleep(std.time.millis(10))
-            pool.reap()
-        }
+        wait_for_release(mut pool)
         assert pool.slots[0].runtime.is_none()
     }
 }

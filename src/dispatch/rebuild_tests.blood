@@ -65,7 +65,7 @@ test "socket evidence wins over an independent emitter with matching endpoints" 
             bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
         defer ctx.close()
         let merging: Vec<u64> = []
-        let count = rebuild_dispatch(db, mut ctx) { step, done, total =>
+        let count = rebuild_dispatch(db, mut ctx) { step, done, _total =>
             if step == "Merging dynamic edges" { merging.push(done) }
         }?
         assert count == 2 && merging == [0, 3]
@@ -111,7 +111,7 @@ test "second batch failure rolls back registration sweep, normalized route and G
               (SELECT count(*) FROM edges WHERE json_extract(metadata,'$.synthesizedBy')='event-emitter')=512
             BEGIN SELECT RAISE(ABORT,'dispatch failed'); END"#)?
         let saved: Vec<u64> = []
-        let failed = rebuild_dispatch(db, mut ctx) { step, done, total =>
+        let failed = rebuild_dispatch(db, mut ctx) { step, done, _total =>
             if step == "Saving dynamic edges" { saved.push(done) }
         } catch {
             bloodcodegraph.db.SqlError { message, .. } => {
@@ -130,7 +130,7 @@ test "second batch failure rolls back registration sweep, normalized route and G
         assert ctx.read_file("wire.ts") == .Some("\n\n$wire")
         db.exec("DROP TRIGGER fail_dispatch")?
         let merged: Vec<u64> = []
-        let count = rebuild_dispatch(db, mut ctx) { step, done, total =>
+        let count = rebuild_dispatch(db, mut ctx) { step, done, _total =>
             if step == "Merging dynamic edges" { merged.push(done) }
         }?
         assert merged == [0, 256, 512, 515] && count == 517

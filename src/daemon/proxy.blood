@@ -79,7 +79,7 @@ pub fn proxy_or_direct(root: str, home: str, data: str)
     for attempt in 0..241 {
         let peer = proxy_connect(paths) catch {
             _ => {
-                if attempt == 0 { pid = launch_daemon(root, paths) catch { _ => break } }
+                if attempt == 0 { pid = launch_daemon(root, paths) catch { std.sys.IoError { .. } => break } }
                 reap_launcher(mut pid)
                 std.sys.Clock.sleep(std.time.millis(25))
                 continue
@@ -87,7 +87,7 @@ pub fn proxy_or_direct(root: str, home: str, data: str)
         }
         defer peer.close()
         // Once connected, a slow or incompatible owner gets exactly one hello.
-        handshake(peer, paths, tools) catch { _ => break }
+        handshake(peer, paths, tools) catch { std.sys.IoError { .. } => break }
         return relay(peer, pid, root, home, data, tools)?
     }
     std.sys.Stdio.eprintln("[BloodCodeGraph MCP] Shared daemon unavailable or incompatible; serving this session in-process.")
@@ -122,7 +122,7 @@ priv fn Proxy.read_peer(mut p: Proxy, peer: Stream, mut buf: std.bytes.Bytes) ->
     buf.clear()
     let n = peer.receive(mut buf, 65536) catch {
         std.sys.IoError { kind: .WouldBlock, .. } => return false,
-        _ => 0
+        std.sys.IoError { .. } => 0
     }
     if n == 0 { p.disconnect()?; return false }
     for event in p.replies.feed(buf.view_of()) {

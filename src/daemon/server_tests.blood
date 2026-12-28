@@ -58,7 +58,7 @@ test "two sockets isolate identical IDs and catalogs, share a watcher and surviv
             }
             assert server_tick(mut server)?
             assert server.pool.count() == 0
-            std.sys.Clock.sleep(std.time.millis(20))
+            server.last = std.sys.Clock.now() - 20_000_000
             assert !server_tick(mut server)?
         }
         assert list_daemons(dir, false).is_empty() && !std.sys.Fs.exists(paths.pid)?
@@ -110,13 +110,13 @@ test "a delayed roots reply survives max idle and only resumes its own request" 
         let answer = r#"{"jsonrpc":"2.0","id":"roots/list:1","result":{"roots":[]}}"#
         b.send("$answer\n", 500)?
         assert read_batch(mut server, b, 1)?[0].contains(r#""id":8"#)
-        std.sys.Clock.sleep(std.time.millis(70))
+        server.last = std.sys.Clock.now() - 70_000_000
         assert server_tick(mut server)?
         assert server.clients[0].session.has_pending() && !server.clients[1].session.has_pending()
         a.send("$answer\n", 500)?
         let reply = read_batch(mut server, a, 1)?[0].clone()
         assert reply.contains(r#""id":8"#) && reply.contains("bloodcodegraph init -i")
-        std.sys.Clock.sleep(std.time.millis(70))
+        server.last = std.sys.Clock.now() - 70_000_000
         assert !server_tick(mut server)?
     }
 }

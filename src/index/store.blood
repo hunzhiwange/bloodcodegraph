@@ -109,7 +109,7 @@ pub fn store_file(db: bloodcodegraph.db.Connection, root: str, path: str)
         return disk_failure(path, "file_error", "Unable to resolve file within project")
     }
     let info = std.sys.Fs.stat(target) catch {
-        _ => return disk_failure(path, "file_error", "Unable to stat file")
+        std.sys.IoError { .. } => return disk_failure(path, "file_error", "Unable to stat file")
     }
     if info.len > bloodcodegraph.extract.MAX_FILE_SIZE {
         return disk_failure(path, "file_too_large", "File exceeds maximum indexable size")

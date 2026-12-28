@@ -127,9 +127,9 @@ test "C++ dependency keeps the header and resolves the call in its matching sour
         let db = bloodcodegraph.db.open_graph(root, "")?
         defer db.close()
         let source = "#include \"../include/net/api.hpp\"\nint main() { return run(); }"
-        for path in ["src/main.cpp", "include/net/api.hpp", "src/net/api.cpp", "other/api.cpp"] {
+        for (path, code) in [("src/main.cpp", source.clone()), ("include/net/api.hpp", "int run();"),
+            ("src/net/api.cpp", "int run() { return 1; }"), ("other/api.cpp", "int run() { return 1; }")] {
             std.sys.Fs.make_dir_all("$root/${std.path.parent(path) ?? ""}")?
-            let code = if path == "src/main.cpp" { source.clone() } else if path.ends_with(".hpp") { "int run();" } else { "int run() { return 1; }" }
             std.sys.write_text("$root/$path", code)?
             let result = bloodcodegraph.extract.extract_cxx(path, code, .Cpp)
             db.upsert_file(bloodcodegraph.model.FileRecord { path: path.clone(), content_hash: "x", language: .Cpp,

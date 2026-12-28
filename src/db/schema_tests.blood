@@ -93,7 +93,7 @@ test "foreign keys cascade across graph, unresolved and pending rows" {
 }
 
 priv fn can_open_graph(root: str) -> bool needs { Sqlite, std.sys.Fs } {
-    let db = open_graph(root, "") catch { _ => return false }
+    let db = open_graph(root, "") catch { bloodcodegraph.db.SqlError { .. } | std.sys.IoError { .. } => return false }
     db.close()
     true
 }

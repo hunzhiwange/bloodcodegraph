@@ -126,7 +126,7 @@ priv fn swift_type(mut ctx: bloodcodegraph.resolve.ResolutionContext, name: str,
 }
 
 priv fn apple_matches(pattern: str, code: str) -> Vec<regex.Captures> {
-    let matcher = regex.Matcher.compile(pattern, regex.CompileOptions { ucp: true, budget: .Runtime }) catch { _ => return [] }
+    let matcher = regex.Matcher.compile(pattern, regex.CompileOptions { ucp: true, budget: .Runtime }) catch { regex.Refused { .. } => return [] }
     matcher.captures_all(code)
 }
 

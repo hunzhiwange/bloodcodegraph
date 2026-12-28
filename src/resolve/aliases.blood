@@ -47,7 +47,7 @@ pub fn load_module_maps(mut ctx: ResolutionContext) -> ModuleMaps
 priv fn load_aliases(mut ctx: ResolutionContext, mut maps: ModuleMaps) needs { std.sys.Fs } {
     for name in ["tsconfig.json", "jsconfig.json"] {
         let .Some(raw) = ctx.read_file(name) else { continue }
-        let doc = bloodcodegraph.install.parse_jsonc(raw) catch { _ => continue }
+        let doc = bloodcodegraph.install.parse_jsonc(raw) catch { std.sys.IoError { .. } => continue }
         maps.alias_source = name.clone()
         let options = doc.get("compilerOptions") ?? return
         maps.base_url = (options.get("baseUrl") ?? std.json.Value.Null).as_str() ?? "."

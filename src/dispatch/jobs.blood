@@ -277,7 +277,7 @@ priv fn job_caller(nodes: Vec<bloodcodegraph.model.Node>, line: u64, python: boo
 priv fn job_edges(mut ctx: bloodcodegraph.resolve.ResolutionContext, python: bool)
     -> Vec<bloodcodegraph.model.Edge> needs { std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
     fails { bloodcodegraph.db.SqlError } {
-    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return [] }
+    let parser = bloodcodegraph.syntax.new_parser() ?? return []
     defer parser.close()
     let grammar = if python { "python" } else { "ruby" }
     let suffix = if python { ".py" } else { ".rb" }
@@ -296,7 +296,7 @@ priv fn job_edges(mut ctx: bloodcodegraph.resolve.ResolutionContext, python: boo
             if source.contains("perform_") { dispatch.push(file.clone()) }
             if !source.contains("Sidekiq") { continue }
         }
-        let tree = parser.parse(grammar, source, 0) catch { _ => continue }
+        let tree = parser.parse(grammar, source, 0) ?? continue
         defer tree.close()
         let nodes = ctx.get_nodes_in_file(file)?
         if python { celery_register(tree, file, nodes, mut registry) }
@@ -307,7 +307,7 @@ priv fn job_edges(mut ctx: bloodcodegraph.resolve.ResolutionContext, python: boo
     for file in dispatch {
         let source = ctx.read_file(file) ?? continue
         if !lines.load(mut ctx, file) { continue }
-        let tree = parser.parse(grammar, source, 0) catch { _ => continue }
+        let tree = parser.parse(grammar, source, 0) ?? continue
         defer tree.close()
         let nodes = ctx.get_nodes_in_file(file)?
         let imports: Vec<JobBinding> = if python { celery_imports(tree) } else { [] }

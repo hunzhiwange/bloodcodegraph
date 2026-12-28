@@ -175,8 +175,8 @@ priv fn edit_hermes(raw: str, removing: bool) -> str fails { std.sys.IoError } {
         if server.start.is_none() && i + 1 == server.end { out.push(hermes_server(server.pad)) }
         if cli.start.is_none() && i + 1 == cli.end { out.push(hermes_cli(cli.pad)) }
         if !cli.tool && i + 1 == cli.stop {
-            let pad = cli.item_pad.clone() ?? "${cli.pad}  "
-            out.push("$pad- mcp-bloodcodegraph")
+            if cli.item_pad is .Some(pad) { out.push("$pad- mcp-bloodcodegraph") }
+            else { out.push("${cli.pad}  - mcp-bloodcodegraph") }
         }
     }
     if !removing && !server.parent {

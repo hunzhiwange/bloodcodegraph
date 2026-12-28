@@ -131,7 +131,7 @@ priv fn ark_writes(t: bloodcodegraph.syntax.Tree, body: bloodcodegraph.syntax.No
 
 pub fn state_build_edges(db: bloodcodegraph.db.Connection, mut ctx: bloodcodegraph.resolve.ResolutionContext)
     -> Vec<bloodcodegraph.model.Edge> needs { std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } fails { bloodcodegraph.db.SqlError } {
-    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return [] }
+    let parser = bloodcodegraph.syntax.new_parser() ?? return []
     defer parser.close()
     let out: Vec<bloodcodegraph.model.Edge> = []
     let files: Set<str> = Set.new()
@@ -142,7 +142,7 @@ pub fn state_build_edges(db: bloodcodegraph.db.Connection, mut ctx: bloodcodegra
         files.insert(file.clone())
         let .Some(source) = ctx.read_file(file) else { continue }
         if !lines.load(mut ctx, file) { continue }
-        let t = parser.parse("arkts", source, 0) catch { _ => continue }
+        let t = parser.parse("arkts", source, 0) ?? continue
         defer t.close()
         let nodes = ctx.get_nodes_in_file(file)?
         let todo: Vec<bloodcodegraph.syntax.Node> = [t.root()]
@@ -243,14 +243,14 @@ pub fn behaviour_edges(db: bloodcodegraph.db.Connection, mut ctx: bloodcodegraph
     let unique: Map<str, str> = Map.new()
     let contracts: Map<str, str> = Map.new()
     let sites: Vec<BehaviourSite> = []
-    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return [] }
+    let parser = bloodcodegraph.syntax.new_parser() ?? return []
     defer parser.close()
     let lines = SourceLines.new()
     let seen: Set<str> = Set.new()
     for m in modules {
         extra_index(mut unique, m.name, m.id)
         let .Some(source) = ctx.read_file(m.file_path) else { continue }
-        let t = parser.parse("erlang", source, 0) catch { _ => continue }
+        let t = parser.parse("erlang", source, 0) ?? continue
         defer t.close()
         for form in extra_children(t, t.root(), "callback") {
             if t.has_error(form) { continue }
@@ -288,7 +288,7 @@ pub fn behaviour_edges(db: bloodcodegraph.db.Connection, mut ctx: bloodcodegraph
         targets.sort()
         for dst in targets {
             if dst == site.owner { continue }
-            extra_call(mut out, site.owner, dst, site.line, "erlang-behaviour", "${contract.name}:${site.key}", site.registration.clone())
+            extra_call(mut out, site.owner, dst, site.line, "erlang-behaviour", "${contract.name}:${site.key}", site.registration)
         }
     }
     move out
@@ -318,7 +318,7 @@ priv fn remote_attributes(t: bloodcodegraph.syntax.Tree, nodes: Vec<bloodcodegra
 }
 
 priv fn remote_literal(expr: str) -> Option<str> {
-    let value = std.json.decode<str>(expr.trim()) catch { _ => return .None }
+    let value = std.json.decode<str>(expr.trim()) catch { std.json.Bad { .. } => return .None }
     if value.contains(r#"${"#) || value.contains("%{") { return .None }
     .Some(move value)
 }
@@ -364,7 +364,7 @@ priv fn remote_target(component: str, output: str, nodes: Vec<bloodcodegraph.mod
 
 pub fn terraform_remote_state_edges(mut ctx: bloodcodegraph.resolve.ResolutionContext)
     -> Vec<bloodcodegraph.model.Edge> needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } fails { bloodcodegraph.db.SqlError } {
-    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return [] }
+    let parser = bloodcodegraph.syntax.new_parser() ?? return []
     defer parser.close()
     let nodes: Vec<bloodcodegraph.model.Node> = []
     let attrs: Map<str, Map<str, str>> = Map.new()
@@ -372,7 +372,7 @@ pub fn terraform_remote_state_edges(mut ctx: bloodcodegraph.resolve.ResolutionCo
     for file in ctx.get_all_files()? {
         if !file.ends_with(".tf") && !file.ends_with(".tofu") { continue }
         let .Some(source) = ctx.read_file(file) else { continue }
-        let t = parser.parse("terraform", source, 0) catch { _ => continue }
+        let t = parser.parse("terraform", source, 0) ?? continue
         defer t.close()
         let symbols = ctx.get_nodes_in_file(file)?
         remote_attributes(t, symbols, mut attrs)

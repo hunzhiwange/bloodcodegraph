@@ -62,7 +62,7 @@ pub fn read_snapshot(root: str, path: str) -> SnapshotRead needs { std.sys.Fs } 
 priv fn read_counted(root: str, path: str, mut reads: u64) -> SnapshotRead needs { std.sys.Fs } {
     if !normal_relative(path) { return .Uncertain }
     let .Ready(file) = bloodcodegraph.project.within_root(root, path) else { return .Uncertain }
-    let before = bloodcodegraph.project.scan_stat(file) catch { _ => return .Uncertain }
+    let before = bloodcodegraph.project.scan_stat(file) catch { std.sys.IoError { .. } => return .Uncertain }
     let .Some(info) = before else { return .Missing }
     if info.kind != .File { return .Uncertain }
     reads += 1
@@ -72,7 +72,7 @@ priv fn read_counted(root: str, path: str, mut reads: u64) -> SnapshotRead needs
             return .Uncertain
         }
     }
-    let after = std.sys.Fs.stat(file) catch { _ => return .Uncertain }
+    let after = std.sys.Fs.stat(file) catch { std.sys.IoError { .. } => return .Uncertain }
     let ns = info.modified.ns
     if after.kind != .File || after.modified.ns != ns || after.len != info.len || bytes.len() != info.len {
         return .Uncertain
@@ -103,11 +103,11 @@ priv fn watch_visible(root: str, paths: Vec<str>) -> bool needs { std.sys.Fs, st
             _ => {}
         }
         let .Ready(file) = bloodcodegraph.project.within_root(root, path) else { return false }
-        let info = std.sys.Fs.stat(file) catch { _ => return false }
+        let info = std.sys.Fs.stat(file) catch { std.sys.IoError { .. } => return false }
         if info.kind != .File { return false }
         args.push(path.clone())
     }
-    let output = bloodcodegraph.project.run_project_git(root, args) catch { _ => return false }
+    let output = bloodcodegraph.project.run_project_git(root, args) catch { std.sys.IoError { .. } => return false }
     let names = Map.new<str,bool>()
     for name in output.split("\x00") { names.insert(name.clone(), true) }
     for path in paths { if names.get_view(path) is .None { return false } }

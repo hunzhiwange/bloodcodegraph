@@ -36,9 +36,9 @@ priv fn erl_atom_name(raw: str) -> str {
 }
 
 priv fn erl_imports(source: str, name: str) -> Vec<str> needs { bloodcodegraph.syntax.TreeSitter } {
-    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return [] }
+    let parser = bloodcodegraph.syntax.new_parser() ?? return []
     defer parser.close()
-    let tree = parser.parse("erlang", source, 0) catch { _ => return [] }
+    let tree = parser.parse("erlang", source, 0) ?? return []
     defer tree.close()
     let paths: Vec<str> = []
     let root = tree.root()
@@ -105,9 +105,9 @@ priv fn vb_path(n: bloodcodegraph.model.Node) -> str {
 }
 
 priv fn vb_imports(source: str, query: str) -> Vec<str> needs { bloodcodegraph.syntax.TreeSitter } {
-    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return [] }
+    let parser = bloodcodegraph.syntax.new_parser() ?? return []
     defer parser.close()
-    let tree = parser.parse("vbnet", "$source\n", 0) catch { _ => return [] }
+    let tree = parser.parse("vbnet", "$source\n", 0) ?? return []
     defer tree.close()
     let paths: Vec<str> = []
     let root = tree.root()
@@ -169,9 +169,9 @@ priv fn vb_targets(r: UnresolvedRef, mut ctx: ResolutionContext) -> Vec<bloodcod
 // Extraction records the position of the string or label in the preprocessed source.
 priv fn cobol_kind(source: str, r: UnresolvedRef) -> Option<bloodcodegraph.model.NodeKind>
     needs { bloodcodegraph.syntax.TreeSitter } {
-    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return .None }
+    let parser = bloodcodegraph.syntax.new_parser() ?? return .None
     defer parser.close()
-    let tree = parser.parse("cobol", bloodcodegraph.extract.cobol_source(source), 0) catch { _ => return .None }
+    let tree = parser.parse("cobol", bloodcodegraph.extract.cobol_source(source), 0) ?? return .None
     defer tree.close()
     let stack: Vec<bloodcodegraph.syntax.Node> = [tree.root()]
     while !stack.is_empty() {

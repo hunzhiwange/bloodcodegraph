@@ -166,8 +166,7 @@ test "Drupal requires paired markers and resolves service handlers with class fa
         let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
         defer ctx.close()
         let source = "example.home:\n  path: /home\n  _controller: Page:load\nexample.missing:\n  path: /missing\n  _controller: Page::unknown"
-        for path in ["example.info.yml", "example.routing.yml"] {
-            let content = if path.ends_with(".info.yml") { "type: module" } else { source.clone() }
+        for (path, content) in [("example.info.yml", "type: module"), ("example.routing.yml", source.clone())] {
             std.sys.write_text("$root/$path", content)?
             db.upsert_file(bloodcodegraph.model.FileRecord { path: path.clone(), content_hash: content.clone(),
                 language: .Yaml, size: content.len(), modified_at: 1, indexed_at: 1, node_count: 0 })?

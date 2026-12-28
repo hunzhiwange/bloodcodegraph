@@ -62,19 +62,19 @@ priv fn order_records(mut rows: Vec<DaemonRecord>) {
 
 pub fn list_daemons(dir: str, prune: bool) -> Vec<DaemonRecord> needs { std.sys.Fs, std.sys.Process } {
     let rows: Vec<DaemonRecord> = []
-    let entries = std.sys.Fs.list(dir) catch { _ => return [] }
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return [] }
     for entry in entries {
         if entry.kind != .File || !entry.name.ends_with(".json") { continue }
         let path = std.path.join(dir, entry.name)
-        let snapshot = read_record(path) catch { _ => continue }
+        let snapshot = read_record(path) catch { std.sys.IoError { .. } => continue }
         if snapshot is .Some(rec) && !rec.root.is_empty() && !rec.version.is_empty() &&
             !rec.socket_path.is_empty() && path == record_path(dir, rec.root) &&
             bloodcodegraph.mcp.process_alive(rec.pid.to_u64()) {
             rows.push(rec.clone())
         } else if prune {
-            let guard = std.sys.Fs.lock_path(path) catch { _ => continue }
+            let guard = std.sys.Fs.lock_path(path) catch { std.sys.IoError { .. } => continue }
             defer guard.release()
-            let current = read_record(path) catch { _ => continue }
+            let current = read_record(path) catch { std.sys.IoError { .. } => continue }
             if current == snapshot { let _ = try std.sys.Fs.remove(path) }
         }
     }
@@ -140,7 +140,7 @@ priv fn retire_dead(paths: DaemonPaths, info: DaemonLockInfo)
 pub fn stop_registered(dir: str, rec: DaemonRecord, raw: str)
     -> StopResult needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock } {
     let result = StopResult { root: rec.root.clone(), pid: .Some(rec.pid), outcome: .Refused }
-    let paths = daemon_paths(rec.root, raw) catch { _ => return result }
+    let paths = daemon_paths(rec.root, raw) catch { std.sys.IoError { .. } => return result }
     if rec.socket_path != paths.socket || rec.pid <= 1 || rec.pid.to_u64() > std.sys.PID_MAX { return result }
     let info = DaemonLockInfo { pid: rec.pid, version: rec.version.clone(), started_at: rec.started_at,
         socket_path: rec.socket_path.clone(), loopback_port: rec.loopback_port }
@@ -152,7 +152,7 @@ pub fn stop_registered(dir: str, rec: DaemonRecord, raw: str)
         let _ = try retire_dead(paths, info)
         result.outcome = .NotRunning
     } else {
-        request_exit(paths, rec, info) catch { _ => return result }
+        request_exit(paths, rec, info) catch { std.sys.IoError { .. } => return result }
         result.outcome = .Term
     }
     let _ = try deregister_daemon(dir, rec)
@@ -161,7 +161,7 @@ pub fn stop_registered(dir: str, rec: DaemonRecord, raw: str)
 
 pub fn stop_daemon_at(dir: str, root: str, raw: str) -> StopResult
     needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock } {
-    let paths = daemon_paths(root, raw) catch { _ => return StopResult { root: root.clone(), pid: .None, outcome: .Refused } }
+    let paths = daemon_paths(root, raw) catch { std.sys.IoError { .. } => return StopResult { root: root.clone(), pid: .None, outcome: .Refused } }
     if read_lock_info(paths.pid) is .Some(info) {
         return stop_registered(dir, daemon_record(root, info), raw)
     }

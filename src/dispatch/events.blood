@@ -231,9 +231,9 @@ priv fn event_dots(file: str, source: str, hits: Vec<regex.Captures>) -> Set<u64
     let excluded: Set<u64> = Set.new()
     let lang = bloodcodegraph.extract.detect_language(file, .None)
     if lang != .TypeScript && lang != .JavaScript && lang != .Jsx && lang != .Tsx { return excluded }
-    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return excluded }
+    let parser = bloodcodegraph.syntax.new_parser() ?? return excluded
     defer parser.close()
-    let tree = parser.parse(lang.key(), source, 0) catch { _ => return excluded }
+    let tree = parser.parse(lang.key(), source, 0) ?? return excluded
     defer tree.close()
     for hit in hits {
         if hit.get(0) is .Some(span) && !event_dot(tree, span.lo) { excluded.insert(span.lo) }

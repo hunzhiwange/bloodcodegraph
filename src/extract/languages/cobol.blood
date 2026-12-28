@@ -30,7 +30,7 @@ pub fn extract_cobol(path: str, source: str) -> bloodcodegraph.model.ExtractionR
 // The scanner uses the first seven columns for sequence numbers or its wide-format marker.
 pub fn cobol_source(source: str) -> str {
     let pattern = r"(?i)^([ \t]*)(IDENTIFICATION\s+DIVISION|ID\s+DIVISION|PROGRAM-ID\b|\d{2}[ \t]+[A-Za-z])"
-    let marker = regex.Matcher.compile(pattern, regex.CompileOptions { ucp: true, budget: .Runtime }) catch { _ => return source.clone() }
+    let marker = regex.Matcher.compile(pattern, regex.CompileOptions { ucp: true, budget: .Runtime }) catch { regex.Refused { .. } => return source.clone() }
     let lines = source.split("\n")
     for line in lines {
         let .Some(hit) = marker.captures(line) else { continue }

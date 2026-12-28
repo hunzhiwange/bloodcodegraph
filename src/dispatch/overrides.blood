@@ -146,13 +146,13 @@ priv fn OverrideSyntax.scan(mut index: OverrideSyntax, mut ctx: bloodcodegraph.r
     let path = method.file_path
     if !index.files.insert(path.clone()) { return }
     let source = ctx.read_file(path) ?? return
-    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return }
+    let parser = bloodcodegraph.syntax.new_parser() ?? return
     defer parser.close()
-    let tree = parser.parse(method.language.key(), source, 0) catch { _ => return }
+    let tree = parser.parse(method.language.key(), source, 0) ?? return
     defer tree.close()
     let stack: Vec<bloodcodegraph.syntax.Node> = [tree.root()]
     while !stack.is_empty() {
-        let node = stack.pop() catch { _ => break }
+        let node = stack.pop() catch { std.NotFound {} => break }
         let kind = tree.kind(node)
         if method.language == .Dart {
             if kind == "call_expression" && tree.field(node, "function") is .Some(callee) {

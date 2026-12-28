@@ -2,7 +2,7 @@ namespace bloodcodegraph.extract
 
 pub fn extract_cfml(path: str, source: str) -> bloodcodegraph.model.ExtractionResult
     needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
-    extract_with_hook(path, source, .Cfml, LanguageExtractor {}) { ctx, tree, node, kind =>
+    extract_with_hook(path, source, .Cfml, LanguageExtractor {}) { ctx, tree, _node, kind =>
         if kind != "program" { return .Delegate }
         if cf_bare(ctx.source) {
             let script = ctx.source.clone()
@@ -30,9 +30,9 @@ priv fn cf_bare(source: str) -> bool {
 }
 
 priv fn cf_script(mut ctx: ExtractorContext, source: str) needs { bloodcodegraph.syntax.TreeSitter } {
-    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return }
+    let parser = bloodcodegraph.syntax.new_parser() ?? return
     defer parser.close()
-    let tree = parser.parse_cfscript(source) catch { _ => return }
+    let tree = parser.parse_cfscript(source) ?? return
     defer tree.close()
     cf_walk(mut ctx, tree)
 }

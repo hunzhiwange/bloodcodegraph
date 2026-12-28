@@ -39,20 +39,39 @@ test "TTY completes each phase once with elapsed seconds" {
     }
 }
 
+priv fn await_redraw(p: IndexProgressRenderer) -> bool needs { std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < 2_000_000_000 {
+        if p.state.with_mutex(|mut d: Display| -> bool { d.frame >= 2 }) { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+// Observe at least a full refresh interval after the worker has joined.
+priv fn output_stays(expected: str) -> bool needs { std.sys.Clock, std.sys.Stdio.CaptureControl } {
+    let start = std.sys.Clock.now()
+    loop {
+        if (std.sys.Stdio.Capture.stderr_text() ?? "") != expected { return false }
+        if std.sys.Clock.now() - start >= REFRESH_NS + 30_000_000 { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
 test "idle TTY redraws until scoped worker joins" {
     provide { std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Env.Test, std.tasks.PoolTasks } {
         std.sys.Stdio.Capture.set_tty(true)
         std.sys.Env.Test.set("BLOODCODEGRAPH_UNICODE", "1")
         let n = with_progress(.Normal, |p: IndexProgressRenderer| -> std.Result<u64, str> {
             p.step("Wait", "SQL")
-            std.sys.Clock.sleep(std.time.millis(400))
+            if !await_redraw(p) { return .Err("redraw timed out") }
             .Ok(7)
         })
         assert n == .Ok(7)
         let output = std.sys.Stdio.Capture.stderr_text()?
         assert output.contains("│  ✳ Wait")
         assert output.contains("│  ◆ Wait")
-        std.sys.Clock.sleep(std.time.millis(180))
+        assert output_stays(output)
         assert std.sys.Stdio.Capture.stderr_text()? == output
     }
 }
@@ -68,7 +87,7 @@ test "failure clears the live line before reporting exit 1 and stops the timer" 
         assert result == .Err("open failed")
         let code = match result { .Err(message) => cli_error(message), .Ok(status) => status }
         assert code == 1
-        std.sys.Clock.sleep(std.time.millis(180))
+        assert output_stays(std.sys.Stdio.Capture.stderr_text()?)
         assert std.sys.Stdio.Capture.stderr_text()? == "\r\x1b[2K|  * Open  0s  DB  -#----\r\x1b[2Kerror: open failed\n"
         assert std.sys.Stdio.Capture.stdout_text()? == ""
     }

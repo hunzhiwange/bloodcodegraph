@@ -45,9 +45,9 @@ priv fn rust_use_items(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.sy
 pub fn system_imports(source: str, lang: bloodcodegraph.model.Language) -> Vec<ImportMapping>
     needs { bloodcodegraph.syntax.TreeSitter } {
     let key = match lang { .Rust => "rust", .Go => "go", .C => "c", .Cpp => "cpp", _ => return [] }
-    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return [] }
+    let parser = bloodcodegraph.syntax.new_parser() ?? return []
     defer parser.close()
-    let tree = parser.parse(key, source, 0) catch { _ => return [] }
+    let tree = parser.parse(key, source, 0) ?? return []
     defer tree.close()
     let out: Vec<ImportMapping> = []
     let stack: Vec<bloodcodegraph.syntax.Node> = [tree.root()]
@@ -206,7 +206,7 @@ priv fn compile_dirs(raw: str, root: str) -> Option<Vec<str>> {
     let dirs: Vec<str> = []
     for i in 0..items.len() {
         let entry = items.get(i)
-        let base = (entry.get("directory") ?? std.json.Value.Null).as_str() ?? root.clone()
+        let base = (entry.get("directory") ?? std.json.Value.Null).as_str()
         let args: Vec<str> = []
         let array = entry.get("arguments") ?? std.json.Value.Null
         if array is .List { items: words } {
@@ -227,7 +227,7 @@ priv fn compile_dirs(raw: str, root: str) -> Option<Vec<str>> {
             else { continue }
             let abs = std.path.normalize(if std.path.is_abs_in(std.path.host_flavor(), dir) {
                 dir.clone()
-            } else { std.path.join(base, dir) })
+            } else if base is .Some(path) { std.path.join(path, dir) } else { std.path.join(root, dir) })
             let rel = if std.path.is_abs_in(std.path.host_flavor(), abs) { std.path.relative(root, abs) } else { abs.clone() }
             if rel == "." || rel.is_empty() || rel.starts_with("..") || dirs.contains(rel) { continue }
             dirs.push(rel.clone())
@@ -347,9 +347,9 @@ priv fn rust_choices(maps: ModuleMaps, from: str, spec: str, mut ctx: Resolution
     if !maps.files.contains(file) { return .None }
     let raw = ctx.read_file(file) ?? return .None
     if !raw.contains("#[path") || !raw.contains("#[cfg(") { return .None }
-    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return .None }
+    let parser = bloodcodegraph.syntax.new_parser() ?? return .None
     defer parser.close()
-    let tree = parser.parse("rust", raw, 0) catch { _ => return .None }
+    let tree = parser.parse("rust", raw, 0) ?? return .None
     defer tree.close()
     let choices: Vec<str> = []
     let count: u64 = 0

@@ -156,7 +156,7 @@ priv fn backend_module(paths: Vec<str>, mut ctx: bloodcodegraph.resolve.Resoluti
 }
 
 priv fn backend_matches(pattern: str, code: str) -> Vec<regex.Captures> {
-    let matcher = regex.Matcher.compile(pattern, regex.CompileOptions { ucp: true, budget: .Runtime }) catch { _ => return [] }
+    let matcher = regex.Matcher.compile(pattern, regex.CompileOptions { ucp: true, budget: .Runtime }) catch { regex.Refused { .. } => return [] }
     matcher.captures_all(code)
 }
 
@@ -273,7 +273,7 @@ priv fn rust_routes(path: str, code: str, mut result: bloodcodegraph.resolve.Fra
             }
         }
     }
-    let direct = r#"\.route\s*\(\s*"([^"]+)"\s*,\s*"#.clone()
+    let direct = r#"\.route\s*\(\s*"([^"]+)"\s*,\s*"#
     direct.push(method_to)
     for cap in backend_matches(direct, code) {
         let span = cap.get(0) ?? continue

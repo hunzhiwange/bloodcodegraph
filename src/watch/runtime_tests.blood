@@ -13,6 +13,29 @@ priv fn await_index(g: bloodcodegraph.api.CodeGraph, expected: Vec<str>) -> bool
     false
 }
 
+// Negative assertions need the entire observation window. Fail as soon as
+// a second attempt starts, even if the worker then resets its status.
+priv fn attempts_stable(g: bloodcodegraph.api.CodeGraph, expected: u64, duration_ms: u64) -> bool
+    needs { std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    loop {
+        if g.watch_status().attempts != expected { return false }
+        if (std.sys.Clock.now() - start) / 1000000 >= duration_ms { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+priv fn await_degradation(g: bloodcodegraph.api.CodeGraph, stopped: bool) -> bool needs { std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let timeout = if stopped { 4000000000u64 } else { 3000000000u64 }
+    while std.sys.Clock.now() - start < timeout {
+        let status = g.watch_status()
+        if status.reason.is_some() && status.active != stopped { return true }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    false
+}
+
 test "native watch indexes edits renames deletes and stops writing" {
     provide { std.sys.Host, std.os.Libc, std.sys.Threads.Live, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
         let tmp = std.r#test.TempDir.new()?
@@ -33,7 +56,7 @@ test "native watch indexes edits renames deletes and stops writing" {
         g.unwatch()
         assert !g.is_watching()
         std.sys.write_text("$root/a.ts", "function stopped() {}")?
-        std.sys.Clock.sleep(std.time.millis(350))
+        assert attempts_stable(g, 0, 350)
         assert g.connection()?.graph_strings("SELECT file_path FROM nodes")?.is_empty()
     }
 }
@@ -68,7 +91,7 @@ test "denied thread starts once after recovery and close joins it" {
                 assert g.watch(WatchOptions {})
             }
             assert g.watch_status().attempts == 1
-            std.sys.Clock.sleep(std.time.millis(300))
+            assert attempts_stable(g, 1, 300)
             assert g.watch_status().attempts == 1
             g.close()
             assert !g.is_watching() && !g.watch(WatchOptions {})
@@ -96,14 +119,11 @@ test "git rules rescan unchanged sources and lock failures keep pending through 
             let .Held(owner) = bloodcodegraph.project.acquire_project_lock(root, "") else { assert false; return }
             defer bloodcodegraph.project.release_project_lock(owner)
             std.sys.write_text("$root/a.ts", "function retried() {}")?
-            let start = std.sys.Clock.now()
-            while !g.is_watcher_degraded() && std.sys.Clock.now() - start < 3000000000 {
-                std.sys.Clock.sleep(std.time.millis(20))
-            }
+            assert await_degradation(g, false)
             assert g.is_watcher_degraded() && g.is_watching()
             assert g.get_pending_files() == ["a.ts"]
             let attempts = g.watch_status().attempts
-            std.sys.Clock.sleep(std.time.millis(200))
+            assert attempts_stable(g, attempts, 200)
             assert g.watch_status().attempts == attempts
         }
         assert await_index(g, ["a.ts:retried"])?
@@ -125,7 +145,7 @@ test "memory backoff retains work and restart reconciles missed events" {
         assert g.get_watcher_degraded_reason() == .Some("memory pressure")
         assert g.watch_status().full_scan && g.is_watching()
         assert g.connection()?.graph_strings("SELECT file_path FROM nodes")?.is_empty()
-        std.sys.Clock.sleep(std.time.millis(200))
+        assert attempts_stable(g, 1, 200)
         assert g.watch_status().attempts == 1
         g.unwatch()
         assert g.watch(WatchOptions { debounce_ms: 50 })
@@ -148,10 +168,7 @@ test "periodic reconciliation repairs a missed change and losing the root retire
         assert g.connection()?.graph_strings("SELECT file_path FROM nodes")?.is_empty()
         assert await_index(g, ["live.ts:live"])?
         std.sys.Fs.rename(root, "${tmp.path()}/moved")?
-        let start = std.sys.Clock.now()
-        while g.is_watching() && std.sys.Clock.now() - start < 4000000000 {
-            std.sys.Clock.sleep(std.time.millis(25))
-        }
+        assert await_degradation(g, true)
         assert !g.is_watching() && g.is_watcher_degraded()
         std.sys.Fs.rename("${tmp.path()}/moved", root)?
         assert g.watch(WatchOptions { debounce_ms: 50 })

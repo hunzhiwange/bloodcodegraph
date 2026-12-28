@@ -97,7 +97,7 @@ pub fn CodeGraph.build_context_struct(g: CodeGraph, input: TaskInput, options: O
 
 pub fn CodeGraph.build_context(g: CodeGraph, input: TaskInput, options: Option<BuildContextOptions>)
     -> BuildContextResult needs { std.sys.Fs, bloodcodegraph.db.Sqlite } {
-    let ctx = g.build_context_struct(input,options) catch { _ => return .Formatted("") }
+    let ctx = g.build_context_struct(input,options) catch { bloodcodegraph.api.ProjectError { .. } | bloodcodegraph.db.SqlError { .. } => return .Formatted("") }
     if options is .Some(opt) && opt.format == .Json { return .Formatted(format_context_as_json(ctx)) }
     let out = format_context_as_markdown(ctx)
     out.push(build_call_paths_section(ctx.subgraph))

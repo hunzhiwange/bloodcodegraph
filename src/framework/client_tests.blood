@@ -168,8 +168,8 @@ test "aliases resolve real files and builtins keep their owner and import kind" 
             ref.reference_name = name.clone()
             if name.starts_with("$$") { ref.language = .Svelte }
             let bound = active.resolve(ref, mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
-            let expected = if ref.language == .Svelte { svelte.clone() } else { vue.clone() }
-            assert bound.target_node_id == expected && bound.confidence == 0.9
+            let matched = if ref.language == .Svelte { bound.target_node_id == svelte } else { bound.target_node_id == vue }
+            assert matched && bound.confidence == 0.9
         }
         let keys = ["vue", "vue", "vue", "svelte", "svelte", "astro", "astro"]
         let names = ["#imports/foo", "defineProps", "useAsyncData", "$$derived.by", "$$app/navigation", "Astro.props", "astro:content"]
@@ -213,8 +213,7 @@ test "same route in separate applications keeps both file identities for every r
         for i in 0..paths.len() {
             let nodes: Vec<bloodcodegraph.model.Node> = []
             for prefix in ["one", "two"] {
-                let suffix = paths[i].clone()
-                let path = "$prefix/$suffix"
+                let path = "$prefix/${paths[i]}"
                 let refs = active.extract(path, "export default {}", langs[i], mut nodes)
                 assert refs.is_empty()
                 let last = nodes[nodes.len() - 1]

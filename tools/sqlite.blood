@@ -8,7 +8,7 @@ pub fn sqlite_archive() -> str needs { std.sys.Env } {
 
 pub fn sqlite_input_error(dir: str) -> str needs { std.sys.Fs } {
     let header = std.sys.Fs.read_text("$dir/sqlite3.h") catch {
-        _ => return "missing or unreadable sqlite3.h"
+        std.sys.IoError { .. } | std.Malformed { .. } => return "missing or unreadable sqlite3.h"
     }
     if !header.contains("\n#define SQLITE_VERSION_NUMBER 3050002\n") {
         return "expected SQLite version 3.50.2"

@@ -61,16 +61,16 @@ bloodcodegraph serve --mcp --no-watch -p "$project"
   "$BLOOD" run bcgprep.main -- sqlite
   "$BLOOD" run bcgprep.main -- grammars
   "$BLOOD" check src tools
+  "$BLOOD" lint src tools
   "$BLOOD" build --release bloodcodegraph.main -o target/bloodcodegraph
   target/bloodcodegraph --version
   "$BLOOD" run bcgprep.main -- dist
   "$BLOOD" test --engine native tools/distribution_tests.blood
   "$BLOOD" test --engine native src/daemon/transport_tests.blood
-  "$BLOOD" lint src tools
 )
 ```
 
-dist 只打包本机可执行文件、文档和许可证，拒绝覆盖 target/dist。重复构建前移走旧制品。缺少 target/grammar-notices.txt 时重新执行 grammars。版本见 src/main.blood。许可缺项见 [第三方声明](THIRD-PARTY-NOTICES.md)。仓库已有 lint 告警，最后一步会返回非零。
+dist 只打包本机可执行文件、文档和许可证，拒绝覆盖 target/dist。重复构建前移走旧制品。缺少 target/grammar-notices.txt 时重新执行 grammars。版本见 src/main.blood。许可缺项见 [第三方声明](THIRD-PARTY-NOTICES.md)。
 
 ## 平台范围
 

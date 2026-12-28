@@ -40,7 +40,7 @@ pub fn AgentTarget.describe_paths(t: AgentTarget) -> Vec<str> { [t.path.clone()]
 
 pub fn AgentTarget.detect(t: AgentTarget) -> DetectionResult needs { std.sys.Fs } fails { std.sys.IoError } {
     let installed = std.sys.Fs.exists(t.dir)?
-    let already_configured = has_mcp_server(t.path, "mcpServers") catch { _ => false }
+    let already_configured = has_mcp_server(t.path, "mcpServers") catch { std.sys.IoError { .. } => false }
     DetectionResult { installed, already_configured, config_path: .Some(t.path.clone()) }
 }
 

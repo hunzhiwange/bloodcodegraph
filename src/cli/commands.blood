@@ -28,9 +28,9 @@ pub fn run_delegated(argv: Vec<str>) -> u8
 
 pub fn run_maintenance(cmd: CliArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     if cmd.command == "upgrade" {
-        let cwd = std.path.resolve(".") catch { _ => return cli_error("failed to resolve current directory") }
+        let cwd = std.path.resolve(".") catch { std.sys.IoError { .. } => return cli_error("failed to resolve current directory") }
         let .Some(raw) = std.os.argv0_bytes() else { return cli_error("missing executable path") }
-        let name = raw.to_str() catch { _ => return cli_error("invalid executable path") }
+        let name = raw.to_str() catch { std.Malformed { .. } => return cli_error("invalid executable path") }
         let executable = std.sys.which(name, .BinaryOnly) ?? name.clone()
         let reply = upgrade_command(cmd, executable, cwd)
         if reply.code != 0 { return emit_command(reply.code, "", "${reply.message}\n") }

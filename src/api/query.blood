@@ -2,8 +2,8 @@ namespace bloodcodegraph.api
 
 pub fn CodeGraph.get_node(g: CodeGraph, id: str) -> Option<bloodcodegraph.model.Node>
     needs { bloodcodegraph.db.Sqlite } {
-    let db = g.connection() catch { _ => return .None }
-    db.get_node_by_id(id) catch { _ => .None }
+    let db = g.connection() catch { bloodcodegraph.api.ProjectError { .. } => return .None }
+    db.get_node_by_id(id) catch { bloodcodegraph.db.SqlError { .. } => .None }
 }
 
 priv fn sort_symbols(mut rows: Vec<bloodcodegraph.model.Node>, by_kind: bool) {
@@ -17,74 +17,74 @@ priv fn sort_symbols(mut rows: Vec<bloodcodegraph.model.Node>, by_kind: bool) {
 
 pub fn CodeGraph.get_nodes_in_file(g: CodeGraph, path: str) -> Vec<bloodcodegraph.model.Node>
     needs { bloodcodegraph.db.Sqlite } {
-    let db = g.connection() catch { _ => return [] }
-    let rows = db.get_nodes_by_file(path) catch { _ => return [] }
+    let db = g.connection() catch { bloodcodegraph.api.ProjectError { .. } => return [] }
+    let rows = db.get_nodes_by_file(path) catch { bloodcodegraph.db.SqlError { .. } => return [] }
     sort_symbols(mut rows, false)
     move rows
 }
 
 pub fn CodeGraph.get_nodes_by_kind(g: CodeGraph, kind: bloodcodegraph.model.NodeKind) -> Vec<bloodcodegraph.model.Node>
     needs { bloodcodegraph.db.Sqlite } {
-    let db = g.connection() catch { _ => return [] }
-    let rows = db.get_nodes_by_kind(kind) catch { _ => return [] }
+    let db = g.connection() catch { bloodcodegraph.api.ProjectError { .. } => return [] }
+    let rows = db.get_nodes_by_kind(kind) catch { bloodcodegraph.db.SqlError { .. } => return [] }
     sort_symbols(mut rows, false)
     move rows
 }
 
 pub fn CodeGraph.get_nodes_by_name(g: CodeGraph, name: str) -> Vec<bloodcodegraph.model.Node>
     needs { bloodcodegraph.db.Sqlite } {
-    let db = g.connection() catch { _ => return [] }
-    let rows = db.get_nodes_by_name(name) catch { _ => return [] }
+    let db = g.connection() catch { bloodcodegraph.api.ProjectError { .. } => return [] }
+    let rows = db.get_nodes_by_name(name) catch { bloodcodegraph.db.SqlError { .. } => return [] }
     sort_symbols(mut rows, true)
     move rows
 }
 
 pub fn CodeGraph.get_file(g: CodeGraph, path: str) -> Option<bloodcodegraph.model.FileRecord>
     needs { bloodcodegraph.db.Sqlite } {
-    let db = g.connection() catch { _ => return .None }
-    db.get_file_by_path(path) catch { _ => .None }
+    let db = g.connection() catch { bloodcodegraph.api.ProjectError { .. } => return .None }
+    db.get_file_by_path(path) catch { bloodcodegraph.db.SqlError { .. } => .None }
 }
 
 pub fn CodeGraph.get_files(g: CodeGraph) -> Vec<bloodcodegraph.model.FileRecord>
     needs { bloodcodegraph.db.Sqlite } {
-    let db = g.connection() catch { _ => return [] }
-    db.get_all_files() catch { _ => [] }
+    let db = g.connection() catch { bloodcodegraph.api.ProjectError { .. } => return [] }
+    db.get_all_files() catch { bloodcodegraph.db.SqlError { .. } => [] }
 }
 
 pub fn CodeGraph.get_outgoing_edges(g: CodeGraph, id: str) -> Vec<bloodcodegraph.model.Edge>
     needs { bloodcodegraph.db.Sqlite } {
-    let db = g.connection() catch { _ => return [] }
-    db.get_outgoing_edges(id, .None, .None) catch { _ => [] }
+    let db = g.connection() catch { bloodcodegraph.api.ProjectError { .. } => return [] }
+    db.get_outgoing_edges(id, .None, .None) catch { bloodcodegraph.db.SqlError { .. } => [] }
 }
 
 pub fn CodeGraph.get_incoming_edges(g: CodeGraph, id: str) -> Vec<bloodcodegraph.model.Edge>
     needs { bloodcodegraph.db.Sqlite } {
-    let db = g.connection() catch { _ => return [] }
-    db.get_incoming_edges(id, .None) catch { _ => [] }
+    let db = g.connection() catch { bloodcodegraph.api.ProjectError { .. } => return [] }
+    db.get_incoming_edges(id, .None) catch { bloodcodegraph.db.SqlError { .. } => [] }
 }
 
 pub fn CodeGraph.get_last_indexed_at(g: CodeGraph) -> Option<i64>
     needs { bloodcodegraph.db.Sqlite } {
-    let db = g.connection() catch { _ => return .None }
-    db.get_last_indexed_at() catch { _ => .None }
+    let db = g.connection() catch { bloodcodegraph.api.ProjectError { .. } => return .None }
+    db.get_last_indexed_at() catch { bloodcodegraph.db.SqlError { .. } => .None }
 }
 
 pub fn CodeGraph.get_top_route_file(g: CodeGraph) -> Option<bloodcodegraph.db.TopRouteFile>
     needs { bloodcodegraph.db.Sqlite } {
-    let db = g.connection() catch { _ => return .None }
-    db.get_top_route_file() catch { _ => .None }
+    let db = g.connection() catch { bloodcodegraph.api.ProjectError { .. } => return .None }
+    db.get_top_route_file() catch { bloodcodegraph.db.SqlError { .. } => .None }
 }
 
 pub fn CodeGraph.get_routing_manifest(g: CodeGraph, limit: Option<u64>) -> Option<bloodcodegraph.db.RoutingManifest>
     needs { bloodcodegraph.db.Sqlite } {
-    let db = g.connection() catch { _ => return .None }
-    db.get_routing_manifest(limit) catch { _ => .None }
+    let db = g.connection() catch { bloodcodegraph.api.ProjectError { .. } => return .None }
+    db.get_routing_manifest(limit) catch { bloodcodegraph.db.SqlError { .. } => .None }
 }
 
 pub fn CodeGraph.search_nodes(g: CodeGraph, query: str, options: Option<bloodcodegraph.search.SearchOptions>) -> Vec<bloodcodegraph.search.SearchResult>
     needs { bloodcodegraph.db.Sqlite } {
-    let db = g.connection() catch { _ => return [] }
-    bloodcodegraph.search.search_nodes(db, query, options ?? bloodcodegraph.search.SearchOptions {}) catch { _ => [] }
+    let db = g.connection() catch { bloodcodegraph.api.ProjectError { .. } => return [] }
+    bloodcodegraph.search.search_nodes(db, query, options ?? bloodcodegraph.search.SearchOptions {}) catch { bloodcodegraph.db.SqlError { .. } => [] }
 }
 
 priv fn qualifier(raw: str) -> str {
@@ -150,9 +150,9 @@ pub fn CodeGraph.find_symbol_matches_at(g: CodeGraph, symbol: str, file: Option<
 
 priv fn project_text(root: str, file: str) -> str needs { std.sys.Fs } {
     let .Ready(path) = bloodcodegraph.project.within_root(root, file) else { return "" }
-    let info = std.sys.Fs.stat(path) catch { _ => return "" }
+    let info = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return "" }
     if !(info.kind is .File) { return "" }
-    std.sys.Fs.read_text(path) catch { _ => "" }
+    std.sys.Fs.read_text(path) ?? ""
 }
 
 priv fn add_project_token(mut tokens: Vec<str>, raw: str) {
@@ -183,10 +183,10 @@ pub fn CodeGraph.get_project_name_tokens(g: CodeGraph) -> Vec<str>
 
 pub fn CodeGraph.get_detected_frameworks(g: CodeGraph) -> Vec<str> needs { bloodcodegraph.db.Sqlite } {
     if g.get_last_indexed_at().is_none() { return [] }
-    let db = g.connection() catch { _ => return [] }
-    let rows = db.graph_strings("SELECT value FROM project_metadata WHERE key='detected_frameworks'") catch { _ => return [] }
+    let db = g.connection() catch { bloodcodegraph.api.ProjectError { .. } => return [] }
+    let rows = db.graph_strings("SELECT value FROM project_metadata WHERE key='detected_frameworks'") catch { bloodcodegraph.db.SqlError { .. } => return [] }
     if rows.is_empty() { return [] }
-    let names = std.json.decode<Vec<str>>(rows[0]) catch { _ => return [] }
+    let names = std.json.decode<Vec<str>>(rows[0]) catch { std.json.Bad { .. } => return [] }
     let result: Vec<str> = []
     for name in names {
         if !name.is_empty() && !result.contains(name) { result.push(name.clone()) }

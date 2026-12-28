@@ -120,7 +120,7 @@ priv fn thunk_sites(t: bloodcodegraph.syntax.Tree, cb: bloodcodegraph.syntax.Nod
 pub fn redux_thunk_edges(mut ctx: bloodcodegraph.resolve.ResolutionContext) -> Vec<bloodcodegraph.model.Edge>
     needs { std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
     fails { bloodcodegraph.db.SqlError } {
-    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return [] }
+    let parser = bloodcodegraph.syntax.new_parser() ?? return []
     defer parser.close()
     let index = bloodcodegraph.resolve.ScriptIndex.new(bloodcodegraph.resolve.load_module_maps(mut ctx)?)
     let targets = Map.new<str,str>()
@@ -131,7 +131,7 @@ pub fn redux_thunk_edges(mut ctx: bloodcodegraph.resolve.ResolutionContext) -> V
         let m = index.read(mut ctx,file)
         let nodes = ctx.get_nodes_in_file(file)?
         if nodes.is_empty() { continue }
-        let t = parser.parse(nodes[0].language.key(),lines.source,0) catch { _ => continue }
+        let t = parser.parse(nodes[0].language.key(),lines.source,0) ?? continue
         defer t.close()
         for decl in store_find(t,t.root(),["variable_declarator"],true) {
             let .Some(value) = t.field(decl,"value") else { continue }
@@ -175,14 +175,14 @@ pub fn rtk_query_edges(mut ctx: bloodcodegraph.resolve.ResolutionContext) -> Vec
     fails { bloodcodegraph.db.SqlError } {
     ctx.clear_caches()
     let out: Vec<bloodcodegraph.model.Edge> = []
-    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return [] }
+    let parser = bloodcodegraph.syntax.new_parser() ?? return []
     defer parser.close()
     let lines = SourceLines.new()
     for file in ctx.javascript_candidate_files()? {
         if !lines.load(mut ctx,file) || !lines.source.contains("@reduxjs/toolkit/query/react") { continue }
         let nodes = ctx.get_nodes_in_file(file)?
         if nodes.is_empty() { continue }
-        let t = parser.parse(nodes[0].language.key(),lines.source,0) catch { _ => continue }
+        let t = parser.parse(nodes[0].language.key(),lines.source,0) ?? continue
         defer t.close()
         for hook in bloodcodegraph.extract.rtk_hooks(t) {
             let span = t.range(hook.binding)
@@ -282,8 +282,11 @@ priv fn vue_members(t: bloodcodegraph.syntax.Tree, decls: Vec<bloodcodegraph.syn
             let value = t.field(item,"value") ?? item
             if kind == "modules" {
                 if vue_object(t,decls,value) is .Some(child) {
-                    let ns = if vue_namespaced(t,child) { "$prefix$name/" } else { prefix.clone() }
-                    vue_members(t,decls,nodes,child,ns,index,m,file,depth+1,mut config)
+                    if vue_namespaced(t, child) {
+                        vue_members(t,decls,nodes,child,"$prefix$name/",index,m,file,depth+1,mut config)
+                    } else {
+                        vue_members(t,decls,nodes,child,prefix,index,m,file,depth+1,mut config)
+                    }
                 } else if t.kind(value) == "identifier" || t.kind(value) == "shorthand_property_identifier" {
                     let binding = store_binding(index,m,file,t.text(value))
                     if binding.ends_with(":default") {
@@ -465,7 +468,7 @@ priv fn vue_emit(stores: Vec<VueConfig>, sites: Vec<StoreSite>) -> Vec<bloodcode
 pub fn vue_store_edges(mut ctx: bloodcodegraph.resolve.ResolutionContext) -> Vec<bloodcodegraph.model.Edge>
     needs { std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
     fails { bloodcodegraph.db.SqlError } {
-    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return [] }
+    let parser = bloodcodegraph.syntax.new_parser() ?? return []
     defer parser.close()
     let index = bloodcodegraph.resolve.ScriptIndex.new(bloodcodegraph.resolve.load_module_maps(mut ctx)?)
     let stores: Vec<VueConfig> = []
@@ -491,7 +494,7 @@ pub fn vue_store_edges(mut ctx: bloodcodegraph.resolve.ResolutionContext) -> Vec
         if !relevant || !lines.load(mut ctx,file) { continue }
         let nodes = ctx.get_nodes_in_file(file)?
         if nodes.is_empty() { continue }
-        let t = parser.parse(nodes[0].language.key(),lines.source,0) catch { _ => continue }
+        let t = parser.parse(nodes[0].language.key(),lines.source,0) ?? continue
         defer t.close()
         let decls = vue_declarations(t)
         vue_configs(t,decls,nodes,index,m,file,mut stores,mut modules)

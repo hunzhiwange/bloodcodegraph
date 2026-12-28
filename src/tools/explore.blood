@@ -116,9 +116,9 @@ priv fn include_excerpt(lines: Vec<str>, mut spans: Vec<Excerpt>, add: Excerpt, 
 priv fn statement_ranges(file: ExploreFile, source: str) -> Vec<Excerpt> needs { bloodcodegraph.syntax.TreeSitter } {
     let lang = bloodcodegraph.extract.detect_language(file.path,.None)
     let key = bloodcodegraph.extract.native_grammar_id(lang) ?? return []
-    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return [] }
+    let parser = bloodcodegraph.syntax.new_parser() ?? return []
     defer parser.close()
-    let tree = parser.parse(key,source,0) catch { _ => return [] }
+    let tree = parser.parse(key,source,0) ?? return []
     defer tree.close()
     let spans: Vec<Excerpt> = []
     let headers: Vec<Excerpt> = []

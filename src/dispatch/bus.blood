@@ -407,7 +407,7 @@ priv struct BusFile { scope: str, sites: Vec<BusSite> }
 priv fn bus_edges(mut ctx: bloodcodegraph.resolve.ResolutionContext, lang: bloodcodegraph.model.Language, suffix: str, by: str)
     -> Vec<bloodcodegraph.model.Edge> needs { std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
     fails { bloodcodegraph.db.SqlError } {
-    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return [] }
+    let parser = bloodcodegraph.syntax.new_parser() ?? return []
     defer parser.close()
     let scopes: Map<str, str> = Map.new()
     let apps: Map<str, BusRegistry> = Map.new()
@@ -416,7 +416,7 @@ priv fn bus_edges(mut ctx: bloodcodegraph.resolve.ResolutionContext, lang: blood
     for file in ctx.get_all_files()? {
         if !file.ends_with(suffix) || !lines.load(mut ctx, file) { continue }
         let .Some(source) = ctx.read_file(file) else { continue }
-        let tree = parser.parse(lang.key(), source, 0) catch { _ => continue }
+        let tree = parser.parse(lang.key(), source, 0) ?? continue
         defer tree.close()
         let dir = std.path.parent(file) ?? ""
         if !scopes.contains(dir) { scopes.insert(dir.clone(), bus_scope(ctx.get_project_root(), file, lang)) }

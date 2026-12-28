@@ -111,7 +111,7 @@ priv fn spring_regex(pattern: str) -> regex.Matcher fails { regex.Refused } {
 
 priv fn play_routes(path: str, source: str, mut result: bloodcodegraph.resolve.FrameworkExtractionResult)
     needs { std.sys.Clock } {
-    let route = spring_regex(r"^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(\S+)\s+(.+)$") catch { _ => return }
+    let route = spring_regex(r"^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(\S+)\s+(.+)$") catch { regex.Refused { .. } => return }
     let line: u64 = 0
     for raw in source.split("\n") {
         line += 1
@@ -137,18 +137,18 @@ priv fn spring_annotations(path: str, code: str, lang: bloodcodegraph.model.Lang
     mut result: bloodcodegraph.resolve.FrameworkExtractionResult) needs { std.sys.Clock } {
     let index = bloodcodegraph.model.LineIndex.new(code)
     let class_tail = r"\s*(?:@[\w.]+(?:\([^)]*\))?\s*)*(?:public\s+|final\s+|abstract\s+|open\s+|data\s+|sealed\s+)*class\b"
-    let class_mapping = spring_regex(std.text.join([r"@RequestMapping\s*\(([^)]*)\)", class_tail.clone()], "")) catch { _ => return }
-    let class_decl = spring_regex("^$class_tail") catch { _ => return }
-    let quoted = spring_regex(r"['\x22]([^'\x22]*)['\x22]") catch { _ => return }
-    let decl = spring_regex(r"\bfun\s+(\w+)\s*\(|\b(?:public|private|protected)\s+[^;{=]*?\s+(\w+)\s*\(") catch { _ => return }
-    let verb = spring_regex(r"method\s*=\s*(?:RequestMethod\.)?(\w+)") catch { _ => return }
+    let class_mapping = spring_regex(std.text.join([r"@RequestMapping\s*\(([^)]*)\)", class_tail.clone()], "")) catch { regex.Refused { .. } => return }
+    let class_decl = spring_regex("^$class_tail") catch { regex.Refused { .. } => return }
+    let quoted = spring_regex(r"['\x22]([^'\x22]*)['\x22]") catch { regex.Refused { .. } => return }
+    let decl = spring_regex(r"\bfun\s+(\w+)\s*\(|\b(?:public|private|protected)\s+[^;{=]*?\s+(\w+)\s*\(") catch { regex.Refused { .. } => return }
+    let verb = spring_regex(r"method\s*=\s*(?:RequestMethod\.)?(\w+)") catch { regex.Refused { .. } => return }
     let prefix = ""
     if class_mapping.captures(code) is .Some(cap) {
         prefix = spring_path(quoted, cap.text(code, 1) ?? "")
     }
     // Keep the source resolver's two passes: verb-specific mappings precede generic mappings.
     for pattern in [r"@(Get|Post|Put|Patch|Delete)Mapping\b\s*(?:\(([^)]*)\))?", r"@(Request)Mapping\b\s*(?:\(([^)]*)\))?"] {
-        let matcher = spring_regex(pattern) catch { _ => continue }
+        let matcher = spring_regex(pattern) catch { regex.Refused { .. } => continue }
         for cap in matcher.captures_all(code) {
             let span = cap.get(0) ?? continue
             let tail = bloodcodegraph.model.utf8_byte_window(code, span.hi, 600)
@@ -174,7 +174,7 @@ priv fn spring_annotations(path: str, code: str, lang: bloodcodegraph.model.Lang
         let cp = annotation == "ConfigurationProperties"
         let pattern = if cp { r"@ConfigurationProperties\s*\(\s*(?:prefix\s*=\s*)?['\x22]([^'\x22]+)['\x22]" }
             else { r"@Value\s*\(\s*['\x22]\x24\{([^}:]+)(?::[^}]*)?\}['\x22]\s*\)" }
-        let matcher = spring_regex(pattern) catch { _ => continue }
+        let matcher = spring_regex(pattern) catch { regex.Refused { .. } => continue }
         for cap in matcher.captures_all(code) {
             let key = (cap.text(code, 1) ?? continue).trim()
             if key.is_empty() { continue }
@@ -198,7 +198,7 @@ priv fn spring_path(quoted: regex.Matcher, args: str) -> str {
 priv fn spring_config_name(base: str, profiles: bool) -> bool {
     let pattern = if profiles { r"^(application|bootstrap)(-[\w.-]+)?\.(yml|yaml|properties)$" }
         else { r"^(application|bootstrap)\.(yml|yaml|properties)$" }
-    let matcher = spring_regex(pattern) catch { _ => return false }
+    let matcher = spring_regex(pattern) catch { regex.Refused { .. } => return false }
     matcher.matches(base.ascii_lower_str())
 }
 

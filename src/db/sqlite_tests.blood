@@ -53,7 +53,7 @@ test "readonly never creates a missing file and WAL readers see committed rows" 
 }
 
 priv fn can_open_readonly(path: str) -> bool needs { Sqlite } {
-    let db = open_sqlite(path, true) catch { _ => return false }
+    let db = open_sqlite(path, true) catch { bloodcodegraph.db.SqlError { .. } => return false }
     db.close()
     true
 }

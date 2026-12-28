@@ -36,9 +36,9 @@ priv fn chain_owner(n: bloodcodegraph.model.Node, mut ctx: ResolutionContext) ->
     needs { std.sys.Fs, bloodcodegraph.syntax.TreeSitter } {
     if n.language == .Rust && n.kind == .Function {
         let source = ctx.read_file(n.file_path) ?? return ""
-        let parser = bloodcodegraph.syntax.new_parser() catch { _ => return "" }
+        let parser = bloodcodegraph.syntax.new_parser() ?? return ""
         defer parser.close()
-        let tree = parser.parse("rust", source, 0) catch { _ => return "" }
+        let tree = parser.parse("rust", source, 0) ?? return ""
         defer tree.close()
         let owner = ""
         for part in chain_path(tree, n.start_line, n.start_column) {
@@ -118,9 +118,9 @@ priv enum MemberAccess { Field, Instance, Scoped }
 priv fn cpp_signature(n: bloodcodegraph.model.Node, mut ctx: ResolutionContext) -> Option<str>
     needs { std.sys.Fs, bloodcodegraph.syntax.TreeSitter } {
     let source = ctx.read_file(n.file_path) ?? return .None
-    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return .None }
+    let parser = bloodcodegraph.syntax.new_parser() ?? return .None
     defer parser.close()
-    let tree = parser.parse("cpp", source, 0) catch { _ => return .None }
+    let tree = parser.parse("cpp", source, 0) ?? return .None
     defer tree.close()
     for node in chain_path(tree, n.start_line, n.start_column) {
         if tree.kind(node) != "function_definition" { continue }
@@ -331,9 +331,9 @@ priv fn chain_site(r: UnresolvedRef, mut ctx: ResolutionContext) -> ChainSite
         .Java => "java", .Cpp => "cpp", .Rust => "rust", _ => return ChainSite {}
     }
     let source = ctx.read_file(r.file_path) ?? return ChainSite {}
-    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return ChainSite {} }
+    let parser = bloodcodegraph.syntax.new_parser() ?? return ChainSite {}
     defer parser.close()
-    let tree = parser.parse(key, source, 0) catch { _ => return ChainSite {} }
+    let tree = parser.parse(key, source, 0) ?? return ChainSite {}
     defer tree.close()
     let path = chain_path(tree, r.line, r.column)
     for node in path {
@@ -398,9 +398,9 @@ priv fn chain_factory(expr: str, r: UnresolvedRef, mut ctx: ResolutionContext) -
 
 priv fn cpp_local(name: str, r: UnresolvedRef, mut ctx: ResolutionContext) -> Option<str> needs { bloodcodegraph.db.Sqlite, std.sys.Fs, bloodcodegraph.syntax.TreeSitter } fails { bloodcodegraph.db.SqlError } {
     let source = ctx.read_file(r.file_path) ?? return .None
-    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return .None }
+    let parser = bloodcodegraph.syntax.new_parser() ?? return .None
     defer parser.close()
-    let tree = parser.parse("cpp", source, 0) catch { _ => return .None }
+    let tree = parser.parse("cpp", source, 0) ?? return .None
     defer tree.close()
     let local: Option<str> = .None
     for scope in chain_path(tree, r.line, r.column) {
@@ -468,9 +468,15 @@ pub fn match_chain(r: UnresolvedRef, mut ctx: ResolutionContext) -> Option<Resol
         let part = parts[i]
         let name = part.split("(")[0].trim()
         if name.is_empty() { return .None }
-        let args = if last && !part.ends_with(")") { site.args.clone() } else { chain_arguments(part) }
-        let access: MemberAccess = if !last && args is .None { .Field } else if scoped { .Scoped } else { .Instance }
-        let n = chain_member(owner, name, args, access, r, mut ctx)? ?? return .None
+        let access: MemberAccess = if scoped { .Scoped } else { .Instance }
+        let found = if last && !part.ends_with(")") {
+            chain_member(owner, name, site.args, access, r, mut ctx)?
+        } else {
+            let args = chain_arguments(part)
+            if !last && args is .None { access = .Field }
+            chain_member(owner, name, args, access, r, mut ctx)?
+        }
+        let n = found ?? return .None
         if last {
             let callback = r.reference_kind == .FunctionRef
             let confidence = if callback {

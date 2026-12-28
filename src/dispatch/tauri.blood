@@ -350,7 +350,7 @@ priv fn tauri_edges(mut ctx: bloodcodegraph.resolve.ResolutionContext, command: 
     let apps: Set<str> = Set.new()
     for file in files { if tauri_app(file) is .Some(app) { apps.insert(app.clone()) } }
     if apps.is_empty() { return [] }
-    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return [] }
+    let parser = bloodcodegraph.syntax.new_parser() ?? return []
     defer parser.close()
     let scan = TauriScan {}
     let lines = SourceLines.new()
@@ -363,7 +363,7 @@ priv fn tauri_edges(mut ctx: bloodcodegraph.resolve.ResolutionContext, command: 
             if !source.contains("@tauri-apps/api") { continue }
             module = .Some(bloodcodegraph.resolve.analyze_script(source, lang))
         }
-        let t = parser.parse(lang.key(), source, 0) catch { _ => continue }
+        let t = parser.parse(lang.key(), source, 0) ?? continue
         defer t.close()
         if lines.load(mut ctx, file) {
             tauri_file(mut scan, t, file, app, ctx.get_nodes_in_file(file)?, lines, module, command)

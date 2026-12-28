@@ -24,9 +24,9 @@ priv fn mobile_handler(mut ctx: bloodcodegraph.resolve.ResolutionContext, nodes:
 pub fn rn_event_edges(mut ctx: bloodcodegraph.resolve.ResolutionContext) -> Vec<bloodcodegraph.model.Edge>
     needs { std.sys.Fs, bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
     let send = regex.Matcher.compile(r#"\bsendEvent(?:WithName\s*:\s*@|\s*\(\s*(?:withName\s*:\s*|[^;{}"']*?,\s*)?)["']([^"']+)["']\s*(?:body\s*:|,|\)|\])"#,
-        regex.CompileOptions { ucp: true, budget: .Runtime }) catch { _ => return [] }
+        regex.CompileOptions { ucp: true, budget: .Runtime }) catch { regex.Refused { .. } => return [] }
     let listen = regex.Matcher.compile(r#"\.(?:on|once|addListener)\s*\(\s*['"]([^'"]+)['"]\s*,\s*([A-Za-z_][\w.]*)"#,
-        regex.CompileOptions { ucp: true, budget: .Runtime }) catch { _ => return [] }
+        regex.CompileOptions { ucp: true, budget: .Runtime }) catch { regex.Refused { .. } => return [] }
     let dispatchers: Map<str, Set<str>> = Map.new()
     let handlers: Map<str, Map<str, Registration>> = Map.new()
     let lines = SourceLines.new()
@@ -169,7 +169,7 @@ priv fn rn_exported(mut ctx: bloodcodegraph.resolve.ResolutionContext, method: b
 pub fn rn_cross_platform_edges(db: bloodcodegraph.db.Connection, mut ctx: bloodcodegraph.resolve.ResolutionContext)
     -> Vec<bloodcodegraph.model.Edge> needs { std.sys.Fs, bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
     let annotation = regex.Matcher.compile(r#"@ReactMethod\b"#,
-        regex.CompileOptions { ucp: true, budget: .Runtime }) catch { _ => return [] }
+        regex.CompileOptions { ucp: true, budget: .Runtime }) catch { regex.Refused { .. } => return [] }
     let infra: Vec<str> = ["addListener", "removeListeners", "getConstants", "constantsToExport", "getName", "invalidate",
         "initialize", "getDefaultEventTypes", "supportedEvents", "requiresMainQueueSetup", "methodQueue"]
     let methods = db.get_nodes_by_kind(.Method)?

@@ -28,7 +28,7 @@ pub fn search_hits(g: bloodcodegraph.api.CodeGraph, query: str, kind: Option<str
     let options = bloodcodegraph.search.SearchOptions { limit: .Some(limit) }
     if kind is .Some(raw) {
         let key = if raw == "type" { "type_alias" } else { raw.clone() }
-        let filter = bloodcodegraph.model.NodeKind.from_key(key) catch { _ => return [] }
+        let filter = bloodcodegraph.model.NodeKind.from_key(key) catch { std.json.Bad { .. } => return [] }
         options.kinds.push(filter)
     }
     g.search_nodes(query, .Some(move options))
@@ -79,7 +79,7 @@ pub fn status_unavailable(state: StatusNotices) -> bloodcodegraph.mcp.ToolResult
 
 pub fn status(g: bloodcodegraph.api.CodeGraph, state: StatusNotices)
     -> bloodcodegraph.mcp.ToolResult needs { std.sys.Fs, bloodcodegraph.db.Sqlite } {
-    let info = g.status() catch { _ => return status_unavailable(state) }
+    let info = g.status() catch { bloodcodegraph.api.ProjectError { .. } | std.sys.IoError { .. } | bloodcodegraph.db.SqlError { .. } => return status_unavailable(state) }
     let lines = status_header(state)
     lines.push("Project root: `${g.get_project_root()}`")
     lines.push("Backend: node-sqlite")

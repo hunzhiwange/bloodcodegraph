@@ -44,14 +44,14 @@ priv fn extract_syntax(path: str, source: str, language: bloodcodegraph.model.La
             nodes: [], edges: [], unresolved_references: [], errors: [], duration_ms: 0
         }
     }
-    let parser = bloodcodegraph.syntax.new_parser() catch {
-        _ => return extraction_failure(path, "parser_error", "Failed to get parser for language: $key")
-    }
+    let parser = bloodcodegraph.syntax.new_parser() ?? return extraction_failure(path, "parser_error", "Failed to get parser for language: $key")
     defer parser.close()
     let tree = parser.parse(key, source, 0) catch {
         bloodcodegraph.syntax.ParseError.UnknownGrammar(_) | bloodcodegraph.syntax.ParseError.IncompatibleGrammar =>
             return extraction_failure(path, "parser_error", "Failed to get parser for language: $key"),
-        _ => return extraction_failure(path, "parser_error", "Parser returned null tree")
+        bloodcodegraph.syntax.ParseError.TooLarge | bloodcodegraph.syntax.ParseError.Timeout |
+        bloodcodegraph.syntax.ParseError.NativeFailure =>
+            return extraction_failure(path, "parser_error", "Parser returned null tree")
     }
     defer tree.close()
     let walk = walk_tree(tree, source, path, language, rules)

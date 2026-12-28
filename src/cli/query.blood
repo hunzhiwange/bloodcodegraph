@@ -138,7 +138,7 @@ priv fn print_affected(g: bloodcodegraph.api.CodeGraph, args: CliArgs) -> u8
     fails { std.sys.IoError, bloodcodegraph.api.ProjectError, bloodcodegraph.db.SqlError, bloodcodegraph.graph.MissingChanges } {
     let input = ""
     if args.flags.contains("--stdin") {
-        input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str() catch { _ => return cli_error("failed to read stdin: invalid UTF-8") }
+        input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str() catch { std.sys.IoError { .. } | std.Malformed { .. } => return cli_error("failed to read stdin: invalid UTF-8") }
     }
     let files = bloodcodegraph.graph.affected(g.connection()?, g.get_project_root(), args.positionals, input,
         args.numbers.get("--depth") ?? 5, args.values.get_cloned("--filter"))?

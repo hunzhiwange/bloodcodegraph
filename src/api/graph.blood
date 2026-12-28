@@ -9,90 +9,90 @@ pub fn CodeGraph.get_context(g: CodeGraph, id: str)
 
 pub fn CodeGraph.traverse(g: CodeGraph, id: str, opts: bloodcodegraph.graph.TraversalOptions)
     -> bloodcodegraph.graph.Subgraph needs { bloodcodegraph.db.Sqlite } {
-    let db = g.connection() catch { _ => return bloodcodegraph.graph.Subgraph {} }
-    bloodcodegraph.graph.traverse_bfs(db, id, opts) catch { _ => bloodcodegraph.graph.Subgraph {} }
+    let db = g.connection() catch { bloodcodegraph.api.ProjectError { .. } => return bloodcodegraph.graph.Subgraph {} }
+    bloodcodegraph.graph.traverse_bfs(db, id, opts) catch { bloodcodegraph.db.SqlError { .. } => bloodcodegraph.graph.Subgraph {} }
 }
 
 pub fn CodeGraph.get_call_graph(g: CodeGraph, id: str, depth: u64)
     -> bloodcodegraph.graph.Subgraph needs { bloodcodegraph.db.Sqlite } {
-    let db = g.connection() catch { _ => return bloodcodegraph.graph.Subgraph {} }
-    bloodcodegraph.graph.get_call_graph(db, id, depth) catch { _ => bloodcodegraph.graph.Subgraph {} }
+    let db = g.connection() catch { bloodcodegraph.api.ProjectError { .. } => return bloodcodegraph.graph.Subgraph {} }
+    bloodcodegraph.graph.get_call_graph(db, id, depth) catch { bloodcodegraph.db.SqlError { .. } => bloodcodegraph.graph.Subgraph {} }
 }
 
 pub fn CodeGraph.get_impact_radius(g: CodeGraph, id: str, depth: u64)
     -> bloodcodegraph.graph.Subgraph needs { bloodcodegraph.db.Sqlite } {
-    let db = g.connection() catch { _ => return bloodcodegraph.graph.Subgraph {} }
-    bloodcodegraph.graph.get_impact_radius(db, id, depth) catch { _ => bloodcodegraph.graph.Subgraph {} }
+    let db = g.connection() catch { bloodcodegraph.api.ProjectError { .. } => return bloodcodegraph.graph.Subgraph {} }
+    bloodcodegraph.graph.get_impact_radius(db, id, depth) catch { bloodcodegraph.db.SqlError { .. } => bloodcodegraph.graph.Subgraph {} }
 }
 
 pub fn CodeGraph.get_type_hierarchy(g: CodeGraph, id: str)
     -> bloodcodegraph.graph.Subgraph needs { bloodcodegraph.db.Sqlite } {
-    let db = g.connection() catch { _ => return bloodcodegraph.graph.Subgraph {} }
-    bloodcodegraph.graph.get_type_hierarchy(db, id) catch { _ => bloodcodegraph.graph.Subgraph {} }
+    let db = g.connection() catch { bloodcodegraph.api.ProjectError { .. } => return bloodcodegraph.graph.Subgraph {} }
+    bloodcodegraph.graph.get_type_hierarchy(db, id) catch { bloodcodegraph.db.SqlError { .. } => bloodcodegraph.graph.Subgraph {} }
 }
 
 pub fn CodeGraph.get_callers(g: CodeGraph, id: str, depth: u64)
     -> Vec<bloodcodegraph.model.NodeEdgeRef> needs { bloodcodegraph.db.Sqlite } {
-    let db = g.connection() catch { _ => return [] }
-    bloodcodegraph.graph.get_callers(db, id, depth) catch { _ => [] }
+    let db = g.connection() catch { bloodcodegraph.api.ProjectError { .. } => return [] }
+    bloodcodegraph.graph.get_callers(db, id, depth) catch { bloodcodegraph.db.SqlError { .. } => [] }
 }
 
 pub fn CodeGraph.get_callees(g: CodeGraph, id: str, depth: u64)
     -> Vec<bloodcodegraph.model.NodeEdgeRef> needs { bloodcodegraph.db.Sqlite } {
-    let db = g.connection() catch { _ => return [] }
-    bloodcodegraph.graph.get_callees(db, id, depth) catch { _ => [] }
+    let db = g.connection() catch { bloodcodegraph.api.ProjectError { .. } => return [] }
+    bloodcodegraph.graph.get_callees(db, id, depth) catch { bloodcodegraph.db.SqlError { .. } => [] }
 }
 
 pub fn CodeGraph.find_usages(g: CodeGraph, id: str)
     -> Vec<bloodcodegraph.model.NodeEdgeRef> needs { bloodcodegraph.db.Sqlite } {
-    let db = g.connection() catch { _ => return [] }
-    bloodcodegraph.graph.find_usages(db, id) catch { _ => [] }
+    let db = g.connection() catch { bloodcodegraph.api.ProjectError { .. } => return [] }
+    bloodcodegraph.graph.find_usages(db, id) catch { bloodcodegraph.db.SqlError { .. } => [] }
 }
 
 pub fn CodeGraph.find_path(g: CodeGraph, source: str, target: str, kinds: Vec<bloodcodegraph.model.EdgeKind>)
     -> Option<Vec<bloodcodegraph.graph.PathStep>> needs { bloodcodegraph.db.Sqlite } {
-    let db = g.connection() catch { _ => return .None }
-    bloodcodegraph.graph.find_path(db, source, target, kinds) catch { _ => .None }
+    let db = g.connection() catch { bloodcodegraph.api.ProjectError { .. } => return .None }
+    bloodcodegraph.graph.find_path(db, source, target, kinds) catch { bloodcodegraph.db.SqlError { .. } => .None }
 }
 
 pub fn CodeGraph.get_ancestors(g: CodeGraph, id: str)
     -> Vec<bloodcodegraph.model.Node> needs { bloodcodegraph.db.Sqlite } {
-    let db = g.connection() catch { _ => return [] }
-    bloodcodegraph.graph.get_ancestors(db, id) catch { _ => [] }
+    let db = g.connection() catch { bloodcodegraph.api.ProjectError { .. } => return [] }
+    bloodcodegraph.graph.get_ancestors(db, id) catch { bloodcodegraph.db.SqlError { .. } => [] }
 }
 
 pub fn CodeGraph.get_children(g: CodeGraph, id: str)
     -> Vec<bloodcodegraph.model.Node> needs { bloodcodegraph.db.Sqlite } {
-    let db = g.connection() catch { _ => return [] }
-    bloodcodegraph.graph.get_children(db, id) catch { _ => [] }
+    let db = g.connection() catch { bloodcodegraph.api.ProjectError { .. } => return [] }
+    bloodcodegraph.graph.get_children(db, id) catch { bloodcodegraph.db.SqlError { .. } => [] }
 }
 
 pub fn CodeGraph.get_file_dependencies(g: CodeGraph, path: str)
     -> Vec<str> needs { bloodcodegraph.db.Sqlite } {
-    let db = g.connection() catch { _ => return [] }
-    bloodcodegraph.graph.get_file_dependencies(db, path) catch { _ => [] }
+    let db = g.connection() catch { bloodcodegraph.api.ProjectError { .. } => return [] }
+    bloodcodegraph.graph.get_file_dependencies(db, path) catch { bloodcodegraph.db.SqlError { .. } => [] }
 }
 
 pub fn CodeGraph.get_file_dependents(g: CodeGraph, path: str)
     -> Vec<str> needs { bloodcodegraph.db.Sqlite } {
-    let db = g.connection() catch { _ => return [] }
-    bloodcodegraph.graph.get_file_dependents(db, path) catch { _ => [] }
+    let db = g.connection() catch { bloodcodegraph.api.ProjectError { .. } => return [] }
+    bloodcodegraph.graph.get_file_dependents(db, path) catch { bloodcodegraph.db.SqlError { .. } => [] }
 }
 
 pub fn CodeGraph.find_circular_dependencies(g: CodeGraph)
     -> Vec<Vec<str>> needs { bloodcodegraph.db.Sqlite } {
-    let db = g.connection() catch { _ => return [] }
-    bloodcodegraph.graph.find_circular_dependencies(db) catch { _ => [] }
+    let db = g.connection() catch { bloodcodegraph.api.ProjectError { .. } => return [] }
+    bloodcodegraph.graph.find_circular_dependencies(db) catch { bloodcodegraph.db.SqlError { .. } => [] }
 }
 
 pub fn CodeGraph.find_dead_code(g: CodeGraph, kinds: Option<Vec<bloodcodegraph.model.NodeKind>>)
     -> Vec<bloodcodegraph.model.Node> needs { bloodcodegraph.db.Sqlite } {
-    let db = g.connection() catch { _ => return [] }
-    bloodcodegraph.graph.find_dead_code(db, kinds) catch { _ => [] }
+    let db = g.connection() catch { bloodcodegraph.api.ProjectError { .. } => return [] }
+    bloodcodegraph.graph.find_dead_code(db, kinds) catch { bloodcodegraph.db.SqlError { .. } => [] }
 }
 
 pub fn CodeGraph.get_node_metrics(g: CodeGraph, id: str)
     -> bloodcodegraph.graph.NodeMetrics needs { bloodcodegraph.db.Sqlite } {
-    let db = g.connection() catch { _ => return bloodcodegraph.graph.NodeMetrics {} }
-    bloodcodegraph.graph.get_node_metrics(db, id) catch { _ => bloodcodegraph.graph.NodeMetrics {} }
+    let db = g.connection() catch { bloodcodegraph.api.ProjectError { .. } => return bloodcodegraph.graph.NodeMetrics {} }
+    bloodcodegraph.graph.get_node_metrics(db, id) catch { bloodcodegraph.db.SqlError { .. } => bloodcodegraph.graph.NodeMetrics {} }
 }

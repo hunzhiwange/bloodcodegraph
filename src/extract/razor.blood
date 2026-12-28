@@ -44,10 +44,10 @@ priv fn razor_ref(mut r: bloodcodegraph.model.ExtractionResult, name: str, line:
     })
 }
 
-priv fn razor_markup(mut r: bloodcodegraph.model.ExtractionResult, lines: Vec<str>, blazor: bool) fails { regex.Refused } {
-    let directive = template_matcher(r"^\s*@(?:model|inherits)\s+([A-Za-z_][\w.]*(?:\s*<[^>]+>)?)")?
-    let inject = template_matcher(r"^\s*@inject\s+([A-Za-z_][\w.]*(?:\s*<[^>]+>)?)\s+[A-Za-z_]")?
-    let typeof_expr = template_matcher(r"@typeof\(\s*([A-Za-z_][\w.]*)\s*\)")?
+priv fn razor_markup(mut r: bloodcodegraph.model.ExtractionResult, lines: Vec<str>, blazor: bool) {
+    let directive = template_matcher(r"^\s*@(?:model|inherits)\s+([A-Za-z_][\w.]*(?:\s*<[^>]+>)?)") ?? return
+    let inject = template_matcher(r"^\s*@inject\s+([A-Za-z_][\w.]*(?:\s*<[^>]+>)?)\s+[A-Za-z_]") ?? return
+    let typeof_expr = template_matcher(r"@typeof\(\s*([A-Za-z_][\w.]*)\s*\)") ?? return
     for i in 0..lines.len() {
         let line = lines[i].clone()
         if !line.contains("@") { continue }
@@ -61,8 +61,8 @@ priv fn razor_markup(mut r: bloodcodegraph.model.ExtractionResult, lines: Vec<st
         }
     }
     if !blazor { return }
-    let tag = template_matcher(r"<([A-Z][A-Za-z0-9_]*)\b([^>]*)>")?
-    let arg = template_matcher("\\bT[A-Za-z]*\\s*=\\s*\"([A-Za-z_][\\w.]*)\"")?
+    let tag = template_matcher(r"<([A-Z][A-Za-z0-9_]*)\b([^>]*)>") ?? return
+    let arg = template_matcher("\\bT[A-Za-z]*\\s*=\\s*\"([A-Za-z_][\\w.]*)\"") ?? return
     for i in 0..lines.len() {
         for c in tag.captures_all(lines[i]) {
             let .Some(span) = c.get(0) else { continue }
@@ -132,7 +132,7 @@ pub fn extract_razor_with_csharp(path: str, source: str,
     let r = bloodcodegraph.model.ExtractionResult {
         nodes: [component], edges: [], unresolved_references: [], errors: [], duration_ms: 0
     }
-    razor_markup(mut r, lines, blazor) catch { regex.Refused { from: _, to: _, why: _ } => () }
+    razor_markup(mut r, lines, blazor)
     let index = bloodcodegraph.model.LineIndex.new(source)
     let next: u64 = 0
     for c in template_matches(r"@(?:code|functions)\b\s*\{|@\{", source) {

@@ -390,12 +390,12 @@ priv fn go_index(mut ctx: bloodcodegraph.resolve.ResolutionContext)
     -> GoIndex needs { bloodcodegraph.db.Sqlite, std.sys.Fs, bloodcodegraph.syntax.TreeSitter }
     fails { bloodcodegraph.db.SqlError } {
     let index = GoIndex {}
-    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return index }
+    let parser = bloodcodegraph.syntax.new_parser() ?? return index
     defer parser.close()
     let lines = SourceLines.new()
     for file in ctx.get_all_files()? {
         if !file.ends_with(".go") || !lines.load(mut ctx, file) { continue }
-        let tree = parser.parse("go", lines.source, 0) catch { _ => continue }
+        let tree = parser.parse("go", lines.source, 0) ?? continue
         defer tree.close()
         go_scan(tree, lines, ctx.get_nodes_in_file(file)?, mut index)
     }

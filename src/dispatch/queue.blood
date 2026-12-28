@@ -171,14 +171,14 @@ pub fn queue_dispatch_edges(mut ctx: bloodcodegraph.resolve.ResolutionContext) -
         }
     }
     if !bull { return [] }
-    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return [] }
+    let parser = bloodcodegraph.syntax.new_parser() ?? return []
     defer parser.close()
     let result = QueueIndex {}
     let lines = SourceLines.new()
     for file in files {
         if !selected.contains(file) || !socket_script(file) || !lines.load(mut ctx, file) { continue }
         let lang = bloodcodegraph.extract.detect_language(file, .None)
-        let tree = parser.parse(lang.key(), lines.source, 0) catch { _ => continue }
+        let tree = parser.parse(lang.key(), lines.source, 0) ?? continue
         defer tree.close()
         let data = socket_syntax(tree)
         let scope = socket_scope(mut ctx, file)

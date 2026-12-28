@@ -245,9 +245,9 @@ priv fn address_scope(r: UnresolvedRef, nodes: Vec<bloodcodegraph.model.Node>) -
 priv fn module_address(r: UnresolvedRef, mut ctx: ResolutionContext, mut visited: Vec<str>) -> AddressResolution
     needs { std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } fails { bloodcodegraph.db.SqlError } {
     let content = ctx.read_file(r.file_path) ?? return AddressResolution {}
-    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return AddressResolution {} }
+    let parser = bloodcodegraph.syntax.new_parser() ?? return AddressResolution {}
     defer parser.close()
-    let t = parser.parse(r.language.key(), content, 0) catch { _ => return AddressResolution {} }
+    let t = parser.parse(r.language.key(), content, 0) ?? return AddressResolution {}
     defer t.close()
     let matches = AddressMatches {}
     address_imports(r, t, mut ctx, mut matches)?
@@ -303,9 +303,9 @@ pub fn resolve_address(r: UnresolvedRef, mut ctx: ResolutionContext) -> AddressR
 priv fn solidity_visible(member: bloodcodegraph.model.Node, mut ctx: ResolutionContext) -> bool
     needs { std.sys.Fs, bloodcodegraph.syntax.TreeSitter } {
     let source = ctx.read_file(member.file_path) ?? return false
-    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return false }
+    let parser = bloodcodegraph.syntax.new_parser() ?? return false
     defer parser.close()
-    let t = parser.parse("solidity", source, 0) catch { _ => return false }
+    let t = parser.parse("solidity", source, 0) ?? return false
     defer t.close()
     for i in 0..t.named_child_count(t.root()) {
         let decl = t.named_child(t.root(), i) ?? continue
@@ -330,9 +330,9 @@ priv fn solidity_bases(r: UnresolvedRef, contract: bloodcodegraph.model.Node, mu
     if visited.contains(contract.id) { return }
     visited.push(contract.id.clone())
     let source = ctx.read_file(contract.file_path) ?? return
-    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return }
+    let parser = bloodcodegraph.syntax.new_parser() ?? return
     defer parser.close()
-    let t = parser.parse("solidity", source, 0) catch { _ => return }
+    let t = parser.parse("solidity", source, 0) ?? return
     defer t.close()
     for i in 0..t.named_child_count(t.root()) {
         let decl = t.named_child(t.root(), i) ?? continue

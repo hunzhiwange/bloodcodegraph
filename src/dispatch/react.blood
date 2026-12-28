@@ -51,7 +51,7 @@ priv fn react_sites(t: bloodcodegraph.syntax.Tree, jsx: bool) -> Vec<bloodcodegr
 pub fn react_render_edges(db: bloodcodegraph.db.Connection, mut ctx: bloodcodegraph.resolve.ResolutionContext)
     -> Vec<bloodcodegraph.model.Edge> needs { std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
     fails { bloodcodegraph.db.SqlError } {
-    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return [] }
+    let parser = bloodcodegraph.syntax.new_parser() ?? return []
     defer parser.close()
     let out: Vec<bloodcodegraph.model.Edge> = []
     let lines = SourceLines.new()
@@ -62,7 +62,7 @@ pub fn react_render_edges(db: bloodcodegraph.db.Connection, mut ctx: bloodcodegr
         let found: Option<bloodcodegraph.model.Node> = .None
         for m in methods { if m.name == "render" { found = .Some(m.clone()); break } }
         let render = found ?? continue
-        let t = parser.parse(cls.language.key(),lines.source,0) catch { _ => continue }
+        let t = parser.parse(cls.language.key(),lines.source,0) ?? continue
         defer t.close()
         let added: u64 = 0
         for call in react_sites(t,false) {
@@ -100,7 +100,7 @@ priv struct ReactChild { target: str, at: Option<Registration> }
 
 pub fn react_jsx_child_edges(mut ctx: bloodcodegraph.resolve.ResolutionContext) -> Vec<bloodcodegraph.model.Edge>
     needs { std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } fails { bloodcodegraph.db.SqlError } {
-    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return [] }
+    let parser = bloodcodegraph.syntax.new_parser() ?? return []
     defer parser.close()
     let index = bloodcodegraph.resolve.ScriptIndex.new(bloodcodegraph.resolve.load_module_maps(mut ctx)?)
     let out: Vec<bloodcodegraph.model.Edge> = []
@@ -109,7 +109,7 @@ pub fn react_jsx_child_edges(mut ctx: bloodcodegraph.resolve.ResolutionContext) 
         if !lines.load(mut ctx,file) || !(lines.source.contains("</") || lines.source.contains("/>")) { continue }
         let nodes = ctx.get_nodes_in_file(file)?
         let lang = bloodcodegraph.extract.detect_language(file,.None)
-        let t = parser.parse(lang.key(),lines.source,0) catch { _ => continue }
+        let t = parser.parse(lang.key(),lines.source,0) ?? continue
         defer t.close()
         let sites = Map.new<str,ReactChild>()
         let names = Map.new<str,Vec<str>>()

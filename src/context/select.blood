@@ -323,7 +323,7 @@ priv fn seed_nodes(db: bloodcodegraph.db.Connection, query: str, opt: FindReleva
     for i in 0..text.rows.len() { text.rows[i].score += (text.counts[i]-1).to_f64()*5.0 }
     rank_hits(mut text.rows,limit*2)
     for hit in text.rows { pool.add(hit,false) }
-    let dir = dominant_dir(db) catch { _ => "" }
+    let dir = dominant_dir(db) ?? ""
     let groups = if meaningful.is_empty() { concepts(terms,true) } else { concepts(meaningful,true) }
     for i in 0..pool.rows.len() {
         let n = pool.rows[i].node
@@ -493,10 +493,10 @@ priv fn select_context(db: bloodcodegraph.db.Connection, query: str, opt: FindRe
 
 pub fn CodeGraph.find_relevant_context(g: CodeGraph, query: str, options: Option<FindRelevantContextOptions>)
     -> ContextSubgraph needs { bloodcodegraph.db.Sqlite, std.sys.Fs } {
-    let db = g.connection() catch { _ => return ContextSubgraph {} }
+    let db = g.connection() catch { bloodcodegraph.api.ProjectError { .. } => return ContextSubgraph {} }
     let opt = options.clone() ?? FindRelevantContextOptions {}
     if query.trim().is_empty() || opt.max_nodes == 0 || opt.search_limit == 0 { return ContextSubgraph {} }
     opt.search_limit = std.num.min(opt.search_limit,std.u64.MAX/5)
     opt.max_nodes = std.num.min(opt.max_nodes,std.u64.MAX/3)
-    select_context(db,query,opt,g.get_project_name_tokens()) catch { _ => ContextSubgraph {} }
+    select_context(db,query,opt,g.get_project_name_tokens()) catch { bloodcodegraph.db.SqlError { .. } => ContextSubgraph {} }
 }

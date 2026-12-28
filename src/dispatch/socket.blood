@@ -275,10 +275,10 @@ priv fn socket_exports(mut ctx: bloodcodegraph.resolve.ResolutionContext, path: 
     -> Map<str, str> needs { std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
     fails { bloodcodegraph.db.SqlError } {
     let source = ctx.read_file(path) ?? return Map.new()
-    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return Map.new() }
+    let parser = bloodcodegraph.syntax.new_parser() ?? return Map.new()
     defer parser.close()
     let lang = bloodcodegraph.extract.detect_language(path, .None)
-    let tree = parser.parse(lang.key(), source, 0) catch { _ => return Map.new() }
+    let tree = parser.parse(lang.key(), source, 0) ?? return Map.new()
     defer tree.close()
     socket_handlers(tree, socket_syntax(tree), ctx.get_nodes_in_file(path)?, true)
 }
@@ -292,14 +292,14 @@ pub fn socket_dispatch_edges(mut ctx: bloodcodegraph.resolve.ResolutionContext, 
     let channels: Map<str, SocketChannel> = Map.new()
     let exports: Map<str, Map<str, str>> = Map.new()
     let lines = SourceLines.new()
-    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return [] }
+    let parser = bloodcodegraph.syntax.new_parser() ?? return []
     defer parser.close()
     for file in ctx.javascript_candidate_files()? {
         if !socket_script(file) { continue }
         let source = ctx.read_file(file) ?? continue
         if !source.contains("socket.io") { continue }
         let lang = bloodcodegraph.extract.detect_language(file, .None)
-        let tree = parser.parse(lang.key(), source, 0) catch { _ => continue }
+        let tree = parser.parse(lang.key(), source, 0) ?? continue
         defer tree.close()
         let data = socket_syntax(tree)
         let bindings = socket_imports(index.read(mut ctx, file), data)

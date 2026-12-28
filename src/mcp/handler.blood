@@ -93,10 +93,10 @@ pub fn MCPSession.close(mut s: MCPSession) {
 priv fn refresh_notice(mut history: ExploreSessionState, g: bloodcodegraph.api.CodeGraph, root: str, mut result: ToolResult)
     needs { bloodcodegraph.db.Sqlite } {
     if history.warned_indexes.contains(root) { return }
-    let db = g.connection() catch { _ => return }
-    let rows = db.graph_strings("SELECT value FROM project_metadata WHERE key='indexed_with_extraction_version'") catch { _ => return }
+    let db = g.connection() catch { bloodcodegraph.api.ProjectError { .. } => return }
+    let rows = db.graph_strings("SELECT value FROM project_metadata WHERE key='indexed_with_extraction_version'") catch { bloodcodegraph.db.SqlError { .. } => return }
     if rows.is_empty() { return }
-    let version = std.num.parse_u64(rows[0]) catch { _ => return }
+    let version = std.num.parse_u64(rows[0]) catch { std.Malformed { .. } | std.Overflow { .. } => return }
     if !bloodcodegraph.api.is_outdated(.Some(version)) { return }
     result.prepend_text_notice("Refresh notice: this index was built with extraction engine $version; the running engine is ${bloodcodegraph.api.EXTRACTION_VERSION}. The user may choose to run `bloodcodegraph index` to refresh it; do not rebuild automatically.")
     let _ = history.warned_indexes.insert(root.clone())
@@ -150,7 +150,7 @@ pub fn MCPSession.execute_tool(mut s: MCPSession, name: str, args: std.json.Valu
         return path_result(selected, path) ?? error_result("Invalid project path")
     }
     let g = bloodcodegraph.api.CodeGraph.open_read_only(root, s.directory) catch {
-        _ => return error_result("Failed to open BloodCodeGraph index")
+        bloodcodegraph.api.ProjectError { .. } | std.sys.IoError { .. } | bloodcodegraph.db.SqlError { .. } => return error_result("Failed to open BloodCodeGraph index")
     }
     defer g.destroy()
     s.dispatch_tool(g, name, args, bloodcodegraph.tools.StatusNotices {})

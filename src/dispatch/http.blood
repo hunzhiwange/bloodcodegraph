@@ -153,14 +153,14 @@ pub fn normalize_routes(mut ctx: bloodcodegraph.resolve.ResolutionContext)
     let registered: Set<str> = Set.new()
     let mounts: Map<str, Vec<HttpMount>> = Map.new()
     let incoming: Set<str> = Set.new()
-    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return [] }
+    let parser = bloodcodegraph.syntax.new_parser() ?? return []
     defer parser.close()
     for file in ctx.get_all_files()? {
         if !http_script(file) { continue }
         let source = ctx.read_file(file) ?? continue
         if !files.contains(file) && !source.contains(".use") { continue }
         let lang = bloodcodegraph.extract.detect_language(file, .None)
-        let t = parser.parse(lang.key(), source, 0) catch { _ => continue }
+        let t = parser.parse(lang.key(), source, 0) ?? continue
         defer t.close()
         let data = http_scan(t)
         let bindings = data.commonjs.clone()
@@ -262,7 +262,7 @@ pub fn http_dispatch_edges(mut ctx: bloodcodegraph.resolve.ResolutionContext, no
         targets.insert(move key, target)
     }
     let edges: Vec<bloodcodegraph.model.Edge> = []
-    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return [] }
+    let parser = bloodcodegraph.syntax.new_parser() ?? return []
     defer parser.close()
     let lines = SourceLines.new()
     for file in ctx.get_all_files()? {
@@ -279,7 +279,7 @@ pub fn http_dispatch_edges(mut ctx: bloodcodegraph.resolve.ResolutionContext, no
                 axios.insert(imp.local_name.clone())
             }
         }
-        let t = parser.parse(lang.key(), source, 0) catch { _ => continue }
+        let t = parser.parse(lang.key(), source, 0) ?? continue
         defer t.close()
         let data = http_scan(t)
         let scope = http_scope(mut ctx, file)

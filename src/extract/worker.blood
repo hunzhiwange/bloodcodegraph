@@ -38,9 +38,9 @@ pub fn ParseWorker.new() -> ParseWorker {
 // Native grammars are linked statically. Exercise the same binding as a real job.
 priv fn warm_grammar(lang: bloodcodegraph.model.Language) needs { bloodcodegraph.syntax.TreeSitter } {
     if native_grammar_id(lang) is .None { return }
-    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return }
+    let parser = bloodcodegraph.syntax.new_parser() ?? return
     defer parser.close()
-    let tree = parser.parse(lang.key(), "", 0) catch { _ => return }
+    let tree = parser.parse(lang.key(), "", 0) ?? return
     tree.close()
 }
 

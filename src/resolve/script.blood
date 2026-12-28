@@ -211,9 +211,9 @@ priv fn script_walk(t: bloodcodegraph.syntax.Tree, n: bloodcodegraph.syntax.Node
 }
 
 pub fn analyze_script(source: str, lang: bloodcodegraph.model.Language) -> ScriptModule needs { bloodcodegraph.syntax.TreeSitter } {
-    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return ScriptModule {} }
+    let parser = bloodcodegraph.syntax.new_parser() ?? return ScriptModule {}
     defer parser.close()
-    let tree = parser.parse(lang.key(), source, 0) catch { _ => return ScriptModule {} }
+    let tree = parser.parse(lang.key(), source, 0) ?? return ScriptModule {}
     defer tree.close()
     let m = ScriptModule {}
     script_walk(tree, tree.root(), tree.root(), tree.root(), mut m)

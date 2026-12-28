@@ -2,14 +2,14 @@ namespace bloodcodegraph.mcp
 
 test "supervision prefers reparenting and only checks unchanged parent on Windows" {
     let parent = Supervision { original_ppid: 42, host_ppid: .Some(73) }
-    assert parent.lost_reason(1, true, |pid: u64| false) == .Some("ppid 42 -> 1")
+    assert parent.lost_reason(1, true, |_pid: u64| false) == .Some("ppid 42 -> 1")
     assert parent.lost_reason(42, false, |pid: u64| pid == 73) == .None
     assert parent.lost_reason(42, true, |pid: u64| pid == 73) == .Some("parent pid 42 exited")
     for windows in [false, true] {
         assert parent.lost_reason(42, windows, |pid: u64| pid == 42) == .Some("host pid 73 exited")
     }
     for id in [0u64, 1u64] {
-        assert Supervision { original_ppid: id }.lost_reason(id, true, |pid: u64| false) == .None
+        assert Supervision { original_ppid: id }.lost_reason(id, true, |_pid: u64| false) == .None
     }
 }
 

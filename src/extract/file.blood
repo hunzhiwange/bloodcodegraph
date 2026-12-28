@@ -37,14 +37,14 @@ pub fn extract_file(root: str, path: str) -> bloodcodegraph.model.ExtractionResu
         return extraction_failure(path, "file_error", "Unable to resolve file within project")
     }
     let info = std.sys.Fs.stat(target) catch {
-        _ => return extraction_failure(path, "file_error", "Unable to stat file")
+        std.sys.IoError { .. } => return extraction_failure(path, "file_error", "Unable to stat file")
     }
     if !(info.kind is .File) { return extraction_failure(path, "file_error", "Expected regular file") }
     if info.len > MAX_FILE_SIZE {
         return extraction_failure(path, "file_too_large", "File exceeds maximum indexable size")
     }
     let source = std.sys.Fs.read_text(target) catch {
-        _ => return extraction_failure(path, "file_error", "Unable to read file")
+        std.sys.IoError { .. } | std.Malformed { .. } => return extraction_failure(path, "file_error", "Unable to read file")
     }
     extract_content(path, source)
 }
@@ -117,7 +117,7 @@ priv fn store_delim(s: str, start: u64, end: u64, target: u8) -> u64 {
 priv fn returned_store(s: str, start: u64, end: u64) -> Option<u64> {
     let cursor = start
     while cursor < end {
-        let arrow = s[cursor..end].find("=>") catch { _ => break }
+        let arrow = s[cursor..end].find("=>") catch { std.NotFound {} => break }
         cursor += arrow + 2
         let body = store_skip(s, cursor)
         if body >= end { break }
@@ -129,7 +129,7 @@ priv fn returned_store(s: str, start: u64, end: u64) -> Option<u64> {
             if stop == end { continue }
             let i = body + 1
             while i < stop {
-                let ret = s[i..stop].find("return") catch { _ => break }
+                let ret = s[i..stop].find("return") catch { std.NotFound {} => break }
                 i += ret + 6
                 let obj = store_skip(s, i)
                 if obj < stop && s.byte(obj) == 40 { obj = store_skip(s, obj + 1) }
@@ -186,16 +186,16 @@ priv fn store_object(path: str, source: str, lang: bloodcodegraph.model.Language
     let cursor: u64 = 0
     let found = false
     while cursor < source.len() {
-        let at = source[cursor..source.len()].find("export const") catch { _ => break }
+        let at = source[cursor..source.len()].find("export const") catch { std.NotFound {} => break }
         cursor += at + 12
         let start = store_skip(source, cursor)
         if start == source.len() || !store_ident(source.byte(start)) { continue }
         cursor = start
         while cursor < source.len() && ref_word(source.byte(cursor)) && source.byte(cursor) < 128 { cursor += 1 }
         let name = source[start..cursor].clone()
-        let eq = source[cursor..source.len()].find("=") catch { _ => break }
+        let eq = source[cursor..source.len()].find("=") catch { std.NotFound {} => break }
         let init = cursor + eq + 1
-        let len = source[init..source.len()].find("export const") catch { _ => source.len() - init }
+        let len = source[init..source.len()].find("export const") catch { std.NotFound {} => source.len() - init }
         cursor = init + len
         if !source[init..cursor].contains("create") { continue }
         let .Some(obj) = returned_store(source, init, cursor) else { continue }

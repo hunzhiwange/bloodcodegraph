@@ -114,7 +114,7 @@ priv fn tf_provider_address(tree: bloodcodegraph.syntax.Tree, node: bloodcodegra
             let .Some(key) = tree.named_child(attr, 0) else { continue }
             if tree.text(key) != "alias" { continue }
             let .Some(expr) = tf_child(tree, attr, "expression") else { return .None }
-            let alias = std.json.decode<str>(tree.text(expr).trim()) catch { _ => return .None }
+            let alias = std.json.decode<str>(tree.text(expr).trim()) catch { std.json.Bad { .. } => return .None }
             if alias.is_empty() || alias.contains(r#"${"#) || alias.contains("%{") { return .None }
             return .Some("provider.$name.$alias")
         }
