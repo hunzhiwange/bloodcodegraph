@@ -1,0 +1,285 @@
+namespace bloodcodegraph.dispatch
+
+priv struct OverrideCalls {
+    edges: Vec<bloodcodegraph.model.Edge>
+    seen: Set<str>
+}
+
+priv fn OverrideCalls.add(mut calls: OverrideCalls, source: bloodcodegraph.model.Node,
+    target: bloodcodegraph.model.Node, stage: str, via: str) {
+    if source.id == target.id || target.start_line == 0 || !calls.seen.insert("${source.id}>${target.id}") { return }
+    let fields: Map<str, std.json.Value> = Map.new()
+    fields.insert("via", .Str(via.clone()))
+    let site = Registration { file: target.file_path.clone(), line: target.start_line }
+    if edge(source.id, target.id, .Calls, .Some(source.start_line), stage, .Some(site), fields) is .Some(link) {
+        calls.edges.push(link.clone())
+    }
+}
+
+priv fn platform_type(kind: bloodcodegraph.model.NodeKind) -> bool {
+    match kind {
+        .Class | .Interface | .Struct | .Enum | .TypeAlias => true,
+        _ => false
+    }
+}
+
+priv fn platform_marker(node: bloodcodegraph.model.Node, marker: str) -> bool {
+    if node.decorators is .Some(tags) { return tags.contains(marker) }
+    false
+}
+
+// Raw extraction includes the path before the package. Retain package and owner.
+priv fn platform_name(node: bloodcodegraph.model.Node) -> str {
+    let prefix = "${node.file_path}::"
+    if node.qualified_name.starts_with(prefix) {
+        return node.qualified_name[prefix.len()..node.qualified_name.len()].clone()
+    }
+    node.qualified_name.clone()
+}
+
+priv fn compact_signature(node: bloodcodegraph.model.Node) -> str {
+    let sig = node.signature.clone() ?? ""
+    sig.replace(" ", "").replace("\t", "").replace("\r", "").replace("\n", "")
+}
+
+pub fn kotlin_expect_actual_edges(db: bloodcodegraph.db.Connection) -> Vec<bloodcodegraph.model.Edge>
+    needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let calls = OverrideCalls { edges: [], seen: Set.new() }
+    let nodes = db.get_nodes_by_language(.Kotlin)?
+    let members: Set<str> = Set.new()
+    for node in nodes {
+        if platform_type(node.kind) && platform_marker(node, "expect") {
+            for rel in db.get_outgoing_edges(node.id, .Some([.Contains]), .None)? {
+                members.insert(rel.target.clone())
+            }
+        }
+    }
+    let declarations: Map<str, Vec<u64>> = Map.new()
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        let expected = platform_marker(node, "expect") || (node.kind == .Method && members.contains(node.id))
+        if !expected || platform_marker(node, "actual") { continue }
+        let key = platform_name(node)
+        let indices = declarations.remove(key) ?? []
+        if indices.len() < MAX_CALLBACKS_PER_CHANNEL { indices.push(i) }
+        declarations.insert(key, move indices)
+    }
+    for actual in nodes {
+        if !platform_marker(actual, "actual") { continue }
+        let .Some(indices) = declarations.lookup(platform_name(actual)) else { continue }
+        for i in indices {
+            let decl = nodes[i]
+            if decl.file_path == actual.file_path { continue }
+            if !platform_type(decl.kind) || !platform_type(actual.kind) {
+                if decl.kind != actual.kind || compact_signature(decl) != compact_signature(actual) { continue }
+            }
+            calls.add(decl, actual, "kotlin-expect-actual", actual.name)
+        }
+    }
+    move calls.edges
+}
+
+priv struct MethodEvidence {
+    parameters: str
+    virtual_method: bool
+    overrides: bool
+}
+
+// Ignore parameter names and defaults, keeping pointer/reference and member qualifiers.
+priv fn method_evidence(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node, cpp: bool)
+    -> Option<MethodEvidence> needs { bloodcodegraph.syntax.TreeSitter } {
+    let decl = node
+    let virtual_method = false
+    let overrides = false
+    let suffix = ""
+    if cpp {
+        for i in 0..tree.child_count(node) {
+            if tree.child(node, i) is .Some(c) && tree.kind(c) == "virtual" { virtual_method = true }
+        }
+        while tree.kind(decl) != "function_declarator" {
+            decl = tree.field(decl, "declarator") ?? return .None
+        }
+        for i in 0..tree.named_child_count(decl) {
+            let .Some(c) = tree.named_child(decl, i) else { continue }
+            match tree.kind(c) {
+                "virtual_specifier" => {
+                    if tree.text(c) == "override" { overrides = true }
+                },
+                "type_qualifier" | "ref_qualifier" => suffix.push(tree.text(c)),
+                _ => ()
+            }
+        }
+    }
+    let params = tree.field(decl, "parameters") ?? return .None
+    let types: Vec<str> = []
+    for i in 0..tree.named_child_count(params) {
+        let .Some(arg) = tree.named_child(params, i) else { continue }
+        if tree.kind(arg) == "comment" { continue }
+        let raw = tree.text(arg)
+        if cpp {
+            let name = arg
+            while tree.field(name, "declarator") is .Some(child) { name = child }
+            if tree.kind(name) == "identifier" {
+                let offset = (tree.range(name).start_byte - tree.range(arg).start_byte).to_u64()
+                let end = offset + tree.text(name).len()
+                raw = "${raw[0..offset]}${raw[end..raw.len()]}"
+            }
+            raw = raw.split("=")[0].trim()
+        } else if tree.field(arg, "type") is .Some(ty) {
+            raw = tree.text(ty)
+            if tree.field(arg, "dimensions") is .Some(dims) { raw.push(tree.text(dims)) }
+        }
+        types.push(raw.replace(" ", "").replace("\n", "").replace("\t", ""))
+    }
+    let key = std.text.join(types, ",")
+    .Some(MethodEvidence { parameters: "($key)$suffix", virtual_method, overrides })
+}
+
+priv struct OverrideSyntax {
+    files: Set<str>
+    methods: Map<str, MethodEvidence>
+    updates: Set<str>
+}
+
+priv fn OverrideSyntax.scan(mut index: OverrideSyntax, mut ctx: bloodcodegraph.resolve.ResolutionContext,
+    method: bloodcodegraph.model.Node) needs { std.sys.Fs, bloodcodegraph.syntax.TreeSitter } {
+    let path = method.file_path
+    if !index.files.insert(path.clone()) { return }
+    let source = ctx.read_file(path) ?? return
+    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return }
+    defer parser.close()
+    let tree = parser.parse(method.language.key(), source, 0) catch { _ => return }
+    defer tree.close()
+    let stack: Vec<bloodcodegraph.syntax.Node> = [tree.root()]
+    while !stack.is_empty() {
+        let node = stack.pop() catch { _ => break }
+        let kind = tree.kind(node)
+        if method.language == .Dart {
+            if kind == "call_expression" && tree.field(node, "function") is .Some(callee) {
+                let name = tree.text(callee)
+                if name == "setState" || name == "this.setState" {
+                    let cursor = node
+                    while tree.parent(cursor) is .Some(parent) {
+                        cursor = parent
+                        if tree.kind(cursor) == "method_declaration" {
+                            let start = tree.range(cursor)
+                            index.updates.insert("$path:${start.start_row.to_u64() + 1}:${start.start_column}")
+                            break
+                        }
+                    }
+                }
+            }
+        } else if kind == "function_definition" || kind == "method_declaration" {
+            if method_evidence(tree, node, method.language == .Cpp) is .Some(info) {
+                let span = tree.range(node)
+                index.methods.insert("$path:${span.start_row.to_u64() + 1}:${span.start_column}", info.clone())
+            }
+        }
+        for i in 0..tree.named_child_count(node) {
+            if tree.named_child(node, i) is .Some(child) { stack.push(child) }
+        }
+    }
+}
+
+priv fn method_position(node: bloodcodegraph.model.Node) -> str {
+    "${node.file_path}:${node.start_line}:${node.start_column}"
+}
+
+pub fn flutter_build_edges(db: bloodcodegraph.db.Connection, mut ctx: bloodcodegraph.resolve.ResolutionContext)
+    -> Vec<bloodcodegraph.model.Edge> needs { bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, std.sys.Fs }
+    fails { bloodcodegraph.db.SqlError } {
+    let calls = OverrideCalls { edges: [], seen: Set.new() }
+    let index = OverrideSyntax { files: Set.new(), methods: Map.new(), updates: Set.new() }
+    for cls in db.classes_with_named_method("build")? {
+        if cls.language != .Dart || !cls.file_path.ends_with(".dart") { continue }
+        let methods = children_of_kind(db, cls.id, .Method)?
+        for build in methods {
+            if build.name != "build" || build.language != .Dart { continue }
+            for i in 0..std.num.min(methods.len(), MAX_CALLBACKS_PER_CHANNEL) {
+                let method = methods[i]
+                if method.id == build.id || method.language != .Dart { continue }
+                index.scan(mut ctx, method)
+                if index.updates.contains(method_position(method)) {
+                    calls.add(method, build, "flutter-build", "setState")
+                }
+            }
+            break
+        }
+    }
+    move calls.edges
+}
+
+priv fn interface_language(lang: bloodcodegraph.model.Language) -> bool {
+    match lang {
+        .Java | .Kotlin | .CSharp | .TypeScript | .JavaScript | .Swift | .Scala | .Go | .Rust => true,
+        _ => false
+    }
+}
+
+priv fn OverrideSyntax.compatible(mut index: OverrideSyntax, mut ctx: bloodcodegraph.resolve.ResolutionContext,
+    base: bloodcodegraph.model.Node, sub: bloodcodegraph.model.Node) -> bool
+    needs { std.sys.Fs, bloodcodegraph.syntax.TreeSitter } {
+    if base.language != sub.language || base.is_static == .Some(true) || sub.is_static == .Some(true) { return false }
+    if base.language != .Cpp && base.language != .Java {
+        return compact_signature(base) == compact_signature(sub)
+    }
+    index.scan(mut ctx, base)
+    index.scan(mut ctx, sub)
+    let .Some(a) = index.methods.lookup(method_position(base)) else { return false }
+    let .Some(b) = index.methods.lookup(method_position(sub)) else { return false }
+    a.parameters == b.parameters && (base.language != .Cpp || a.virtual_method || a.overrides || b.overrides)
+}
+
+priv fn inherited_calls(db: bloodcodegraph.db.Connection, mut ctx: bloodcodegraph.resolve.ResolutionContext, cpp: bool)
+    -> Vec<bloodcodegraph.model.Edge> needs { bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, std.sys.Fs }
+    fails { bloodcodegraph.db.SqlError } {
+    let calls = OverrideCalls { edges: [], seen: Set.new() }
+    let index = OverrideSyntax { files: Set.new(), methods: Map.new(), updates: Set.new() }
+    let stage = if cpp { "cpp-override" } else { "interface-impl" }
+    let kinds: Vec<bloodcodegraph.model.NodeKind> = [.Class, .Struct]
+    for kind in kinds {
+        for cls in db.types_with_supertypes(kind)? {
+            if cpp && cls.language != .Cpp || !cpp && !interface_language(cls.language) { continue }
+            let methods = children_of_kind(db, cls.id, .Method)?
+            if methods.is_empty() { continue }
+            let by_name: Map<str, Vec<u64>> = Map.new()
+            for i in 0..methods.len() {
+                if methods[i].language != cls.language { continue }
+                let group = by_name.remove(methods[i].name) ?? []
+                group.push(i)
+                by_name.insert(methods[i].name.clone(), move group)
+            }
+            for rel in db.get_outgoing_edges(cls.id, .Some([.Extends, .Implements]), .None)? {
+                if rel.target == cls.id || cpp && rel.kind != .Extends { continue }
+                let .Some(base) = db.get_node_by_id(rel.target)? else { continue }
+                if base.language != cls.language { continue }
+                let start = calls.edges.len()
+                for decl in children_of_kind(db, base.id, .Method)? {
+                    if calls.edges.len() - start >= MAX_CALLBACKS_PER_CHANNEL { break }
+                    let .Some(matches) = by_name.lookup(decl.name) else { continue }
+                    let sources: Vec<bloodcodegraph.model.Node> = if cpp { [decl.clone()] } else { semantic_duplicate_methods(mut ctx, decl)? }
+                    for i in matches {
+                        let sub = methods[i]
+                        for source in sources {
+                            if calls.edges.len() - start >= MAX_CALLBACKS_PER_CHANNEL { break }
+                            if index.compatible(mut ctx, source, sub) { calls.add(source, sub, stage, sub.name) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    move calls.edges
+}
+
+pub fn cpp_override_edges(db: bloodcodegraph.db.Connection, mut ctx: bloodcodegraph.resolve.ResolutionContext)
+    -> Vec<bloodcodegraph.model.Edge> needs { bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, std.sys.Fs }
+    fails { bloodcodegraph.db.SqlError } {
+    inherited_calls(db, mut ctx, true)?
+}
+
+pub fn interface_override_edges(db: bloodcodegraph.db.Connection, mut ctx: bloodcodegraph.resolve.ResolutionContext)
+    -> Vec<bloodcodegraph.model.Edge> needs { bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, std.sys.Fs }
+    fails { bloodcodegraph.db.SqlError } {
+    inherited_calls(db, mut ctx, false)?
+}

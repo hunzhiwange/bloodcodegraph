@@ -1,0 +1,148 @@
+namespace bloodcodegraph.dispatch
+
+// Resolve only the unique, local supertype names in these fixtures.
+priv fn override_fixture(db: bloodcodegraph.db.Connection, root: str, path: str, source: str)
+    needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { std.sys.IoError, bloodcodegraph.db.SqlError } {
+    std.sys.write_text("$root/$path", source)?
+    let lang = bloodcodegraph.extract.detect_language(path, .None)
+    let result = match lang {
+        .Cpp => bloodcodegraph.extract.extract_cxx(path, source, lang),
+        .Dart => bloodcodegraph.extract.extract_dart(path, source),
+        _ => bloodcodegraph.extract.extract_jvm(path, source, lang)
+    }
+    assert result.errors.is_empty()
+    db.replace_file_nodes(bloodcodegraph.model.FileRecord { path: path.clone(), content_hash: source.clone(),
+        language: lang, size: source.len(), modified_at: 1, indexed_at: 1, node_count: result.nodes.len() }, .None, result.nodes)?
+    db.insert_edges(result.edges)?
+    for ref in result.unresolved_references {
+        if ref.reference_kind != .Extends && ref.reference_kind != .Implements { continue }
+        for node in result.nodes {
+            if node.name != ref.reference_name { continue }
+            let kind: bloodcodegraph.model.EdgeKind = if ref.reference_kind == .Extends { .Extends } else { .Implements }
+            db.insert_edge(static_edge(ref.from_node_id, node.id, kind, .Some(ref.line)))?
+        }
+    }
+}
+
+priv fn verify_override(db: bloodcodegraph.db.Connection, link: bloodcodegraph.model.Edge, from: str,
+    to: str, line: u64, metadata: str) needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    assert db.get_node_by_id(link.source)? is .Some(src) && src.qualified_name == from
+    assert db.get_node_by_id(link.target)? is .Some(dst) && dst.qualified_name == to
+    assert link.kind == .Calls && link.line == .Some(line) && link.provenance == .Some(.Heuristic)
+    assert link.metadata_key() == .Some(metadata.clone())
+}
+
+test "C++ virtual dispatch requires inheritance and matching parameter types" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let db = bloodcodegraph.db.open_graph(tmp.path(), "")?
+        defer db.close()
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(tmp.path(),
+            bloodcodegraph.db.open_sqlite("${tmp.path()}/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let base = "class Iterator { public:\n virtual void Next(int n) {}\n void Reset() {}\n};\n"
+        let methods = " public:\n void Next(int count) override {}\n void Next(double d) {}\n void Reset() {}\n};\n"
+        override_fixture(db, tmp.path(), "iter.cpp", "${base}class DBIter : public Iterator {${methods}class Other {${methods}")?
+        let calls = cpp_override_edges(db, mut ctx)?
+        assert calls.len() == 1
+        assert calls[0].target == bloodcodegraph.model.generate_node_id("iter.cpp", .Method, "Next", 6)
+        verify_override(db, calls[0], "iter.cpp::Iterator::Next", "iter.cpp::DBIter::Next", 2,
+            r#"{"registeredAt":"iter.cpp:6","synthesizedBy":"cpp-override","via":"Next"}"#)?
+        override_fixture(db, tmp.path(), "iter.cpp", "${base}class DBIter : public Iterator { public:\n void Next(int) {}\n};")?
+        ctx.clear_caches()
+        let implicit = cpp_override_edges(db, mut ctx)?
+        assert implicit.len() == 1 && implicit[0].target == calls[0].target
+        override_fixture(db, tmp.path(), "iter.cpp", "${base}class DBIter {${methods}")?
+        ctx.clear_caches()
+        assert cpp_override_edges(db, mut ctx)?.is_empty()
+    }
+}
+
+test "Java interface dispatch rejects unrelated methods and different overloads" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let db = bloodcodegraph.db.open_graph(tmp.path(), "")?
+        defer db.close()
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(tmp.path(),
+            bloodcodegraph.db.open_sqlite("${tmp.path()}/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let api = "package demo;\ninterface Task { void run(int value); }\nclass Worker implements Task {\n"
+        let rest = " public void run(String other) {}\n}\nclass Other { public void run(int n) {} }"
+        override_fixture(db, tmp.path(), "A.java", "${api} public void run(int n) {}\n$rest")?
+        let calls = interface_override_edges(db, mut ctx)?
+        assert calls.len() == 1
+        verify_override(db, calls[0], "A.java::demo::Task::run", "A.java::demo::Worker::run", 2,
+            r#"{"registeredAt":"A.java:4","synthesizedBy":"interface-impl","via":"run"}"#)?
+        override_fixture(db, tmp.path(), "A.java", "$api$rest")?
+        ctx.clear_caches()
+        assert interface_override_edges(db, mut ctx)?.is_empty()
+    }
+}
+
+test "Kotlin matches platform functions and aliases within the package" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let db = bloodcodegraph.db.open_graph(tmp.path(), "")?
+        defer db.close()
+        override_fixture(db, tmp.path(), "Common.kt", "package demo\nexpect fun prop(name: String): String\nexpect class Lock\n")?
+        override_fixture(db, tmp.path(), "Other.kt", "package other\nexpect class Lock\n")?
+        override_fixture(db, tmp.path(), "Jvm.kt", "package demo\nactual fun prop(name: String): String = name\nactual typealias Lock = api.Lock\n")?
+        let calls = kotlin_expect_actual_edges(db)?
+        assert calls.len() == 2
+        for call in calls {
+            if call.line == .Some(2) {
+                verify_override(db, call, "Common.kt::demo::prop", "Jvm.kt::demo::prop", 2,
+                    r#"{"registeredAt":"Jvm.kt:2","synthesizedBy":"kotlin-expect-actual","via":"prop"}"#)?
+            } else {
+                verify_override(db, call, "Common.kt::demo::Lock", "Jvm.kt::demo::Lock", 3,
+                    r#"{"registeredAt":"Jvm.kt:3","synthesizedBy":"kotlin-expect-actual","via":"Lock"}"#)?
+            }
+        }
+        override_fixture(db, tmp.path(), "Jvm.kt", "package demo\nactual fun prop(name: Int): String = name.toString()\n")?
+        assert kotlin_expect_actual_edges(db)?.is_empty()
+    }
+}
+
+test "Flutter setState reaches only the same class build and retracts on rename" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let db = bloodcodegraph.db.open_graph(tmp.path(), "")?
+        defer db.close()
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(tmp.path(),
+            bloodcodegraph.db.open_sqlite("${tmp.path()}/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let body = "class StateA {\n void update() {\n setState(() {});\n }\n void idle() { /* setState(); */ other.setState(() {}); }\n Widget build(Context c) => Text();\n}\nclass StateB { Widget build(Context c) => Text(); }"
+        override_fixture(db, tmp.path(), "main.dart", body)?
+        let calls = flutter_build_edges(db, mut ctx)?
+        assert calls.len() == 1
+        verify_override(db, calls[0], "main.dart::StateA::update", "main.dart::StateA::build", 2,
+            r#"{"registeredAt":"main.dart:6","synthesizedBy":"flutter-build","via":"setState"}"#)?
+        override_fixture(db, tmp.path(), "main.dart", body.replace("setState", "resetState"))?
+        ctx.clear_caches()
+        assert flutter_build_edges(db, mut ctx)?.is_empty()
+    }
+}
+
+test "Kotlin members inherit expect status only from their declaring class" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let db = bloodcodegraph.db.open_graph(tmp.path(), "")?
+        defer db.close()
+        override_fixture(db, tmp.path(), "Common.kt", "package demo\nexpect class Platform {\n fun describe(): String\n}\n")?
+        override_fixture(db, tmp.path(), "Unrelated.kt", "package demo\nclass Platform {\n fun describe(): String = name\n}\n")?
+        override_fixture(db, tmp.path(), "Jvm.kt", "package demo\nactual class Platform {\n actual fun describe(): String = name\n}\n")?
+        let calls = kotlin_expect_actual_edges(db)?
+        assert calls.len() == 2
+        let member = if calls[0].line == .Some(3) { calls[0] } else { calls[1] }
+        verify_override(db, member, "Common.kt::demo::Platform::describe", "Jvm.kt::demo::Platform::describe", 3,
+            r#"{"registeredAt":"Jvm.kt:3","synthesizedBy":"kotlin-expect-actual","via":"describe"}"#)?
+        db.delete_file("Common.kt")?
+        assert kotlin_expect_actual_edges(db)?.is_empty()
+    }
+}
