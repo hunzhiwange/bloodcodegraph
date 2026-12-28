@@ -1,0 +1,161 @@
+namespace bloodcodegraph.watch
+
+priv fn await_index(g: bloodcodegraph.api.CodeGraph, expected: Vec<str>) -> bool
+    needs { std.sys.Clock, bloodcodegraph.db.Sqlite }
+    fails { bloodcodegraph.api.ProjectError, bloodcodegraph.db.SqlError } {
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < 5000000000 {
+        let rows = g.connection()?.graph_strings("SELECT file_path||':'||name FROM nodes WHERE kind='function' ORDER BY 1")?
+        let status = g.watch_status()
+        if rows == expected && !status.full_scan && status.pending.is_empty() && status.reason.is_none() { return true }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    false
+}
+
+test "native watch indexes edits renames deletes and stops writing" {
+    provide { std.sys.Host, std.os.Libc, std.sys.Threads.Live, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.write_text("$root/a.ts", "function before() {}")?
+        let g = bloodcodegraph.api.CodeGraph.init(root, "", bloodcodegraph.api.InitOptions { index: true })?
+        defer g.destroy()
+        assert g.watch(WatchOptions { debounce_ms: 80 })
+        assert g.wait_until_watcher_ready(3000)
+        assert g.watch(WatchOptions {})
+        std.sys.write_text("$root/a.ts", "function after() {}")?
+        assert await_index(g, ["a.ts:after"])?
+        std.sys.Fs.rename("$root/a.ts", "$root/b.ts")?
+        assert await_index(g, ["b.ts:after"])?
+        std.sys.Fs.remove("$root/b.ts")?
+        assert await_index(g, [])?
+        g.unwatch()
+        assert !g.is_watching()
+        std.sys.write_text("$root/a.ts", "function stopped() {}")?
+        std.sys.Clock.sleep(std.time.millis(350))
+        assert g.connection()?.graph_strings("SELECT file_path FROM nodes")?.is_empty()
+    }
+}
+
+priv fn wait_attempt(g: bloodcodegraph.api.CodeGraph) -> bool needs { std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < 3000000000 {
+        if g.watch_status().attempts > 0 { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+test "denied thread starts once after recovery and close joins it" {
+    provide { std.sys.Host, std.os.Libc, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let g = bloodcodegraph.api.CodeGraph.init_sync(tmp.path(), "")?
+        defer g.destroy()
+        provide { std.sys.Threads.Denied } {
+            assert !g.watch(WatchOptions {})
+        }
+        assert g.is_watcher_degraded() && !g.wait_until_watcher_ready(50)
+        assert g.get_watcher_degraded_reason() == .Some("watch thread unavailable")
+        provide { std.sys.Threads.Live } {
+            assert g.watch(WatchOptions { debounce_ms: 40 })
+            assert g.wait_until_watcher_ready(3000)
+            assert wait_attempt(g)
+            assert !g.is_watcher_degraded()
+            // A duplicate subscription would fail under this provider.
+            provide { std.sys.Threads.Denied } {
+                assert g.watch(WatchOptions {})
+            }
+            assert g.watch_status().attempts == 1
+            std.sys.Clock.sleep(std.time.millis(300))
+            assert g.watch_status().attempts == 1
+            g.close()
+            assert !g.is_watching() && !g.watch(WatchOptions {})
+        }
+    }
+}
+
+test "git rules rescan unchanged sources and lock failures keep pending through retry" {
+    provide { std.sys.Host, std.os.Libc, std.sys.Threads.Live, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let _ = bloodcodegraph.project.run_project_git(root, ["init", "-q"])?
+        let g = bloodcodegraph.api.CodeGraph.init_sync(root, "")?
+        defer g.destroy()
+        std.sys.write_text("$root/a.ts", "function visible() {}")?
+        assert g.watch(WatchOptions { debounce_ms: 100 })
+        assert g.wait_until_watcher_ready(3000)
+        assert await_index(g, ["a.ts:visible"])?
+        std.sys.write_text("$root/.gitignore", "a.ts\n")?
+        assert await_index(g, [])?
+        std.sys.Fs.remove("$root/.gitignore")?
+        assert await_index(g, ["a.ts:visible"])?
+        {
+            let .Held(owner) = bloodcodegraph.project.acquire_project_lock(root, "") else { assert false; return }
+            defer bloodcodegraph.project.release_project_lock(owner)
+            std.sys.write_text("$root/a.ts", "function retried() {}")?
+            let start = std.sys.Clock.now()
+            while !g.is_watcher_degraded() && std.sys.Clock.now() - start < 3000000000 {
+                std.sys.Clock.sleep(std.time.millis(20))
+            }
+            assert g.is_watcher_degraded() && g.is_watching()
+            assert g.get_pending_files() == ["a.ts"]
+            let attempts = g.watch_status().attempts
+            std.sys.Clock.sleep(std.time.millis(200))
+            assert g.watch_status().attempts == attempts
+        }
+        assert await_index(g, ["a.ts:retried"])?
+        assert !g.is_watcher_degraded() && g.get_pending_files().is_empty()
+    }
+}
+
+test "memory backoff retains work and restart reconciles missed events" {
+    provide { std.sys.Host, std.os.Libc, std.sys.Threads.Live, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let g = bloodcodegraph.api.CodeGraph.init_sync(root, "")?
+        defer g.destroy()
+        assert g.watch(WatchOptions { debounce_ms: 50, max_rss_bytes: 1 })
+        assert g.wait_until_watcher_ready(3000)
+        std.sys.write_text("$root/new.ts", "function later() {}")?
+        assert wait_attempt(g)
+        assert g.get_watcher_degraded_reason() == .Some("memory pressure")
+        assert g.watch_status().full_scan && g.is_watching()
+        assert g.connection()?.graph_strings("SELECT file_path FROM nodes")?.is_empty()
+        std.sys.Clock.sleep(std.time.millis(200))
+        assert g.watch_status().attempts == 1
+        g.unwatch()
+        assert g.watch(WatchOptions { debounce_ms: 50 })
+        assert await_index(g, ["new.ts:later"])?
+    }
+}
+
+test "periodic reconciliation repairs a missed change and losing the root retires the worker" {
+    provide { std.sys.Host, std.os.Libc, std.sys.Threads.Live, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = "${tmp.path()}/project"
+        std.sys.Fs.create_dir(root)?
+        std.sys.write_text("$root/live.ts", "function live() {}")?
+        let g = bloodcodegraph.api.CodeGraph.init_sync(root, "")?
+        defer g.destroy()
+        assert g.watch(WatchOptions { debounce_ms: 50, reconcile_ms: 500 })
+        assert await_index(g, ["live.ts:live"])?
+        g.clear()?
+        assert g.connection()?.graph_strings("SELECT file_path FROM nodes")?.is_empty()
+        assert await_index(g, ["live.ts:live"])?
+        std.sys.Fs.rename(root, "${tmp.path()}/moved")?
+        let start = std.sys.Clock.now()
+        while g.is_watching() && std.sys.Clock.now() - start < 4000000000 {
+            std.sys.Clock.sleep(std.time.millis(25))
+        }
+        assert !g.is_watching() && g.is_watcher_degraded()
+        std.sys.Fs.rename("${tmp.path()}/moved", root)?
+        assert g.watch(WatchOptions { debounce_ms: 50 })
+        assert g.wait_until_watcher_ready(3000)
+        assert !g.is_watcher_degraded()
+    }
+}

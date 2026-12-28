@@ -1,0 +1,39 @@
+namespace bloodcodegraph.api
+
+pub fn CodeGraph.watch(mut g: CodeGraph, options: bloodcodegraph.watch.WatchOptions) -> bool
+    needs { std.sys.Threads, std.sys.Fs, std.sys.Env, std.os.Libc, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, std.sys.Process, std.sys.Clock } {
+    if g.read_only || g.handle.is_none() { return false }
+    if g.is_watching() { return true }
+    g.unwatch()
+    let runtime: Option<bloodcodegraph.watch.Runtime> = .Some(bloodcodegraph.watch.start(g.project_root, g.directory, g.identity, options))
+    bloodcodegraph.watch.stop(std.mem.replace(mut g.watcher, move runtime))
+    g.is_watching()
+}
+
+pub fn CodeGraph.unwatch(mut g: CodeGraph) {
+    bloodcodegraph.watch.stop(std.mem.replace(mut g.watcher, .None))
+}
+
+pub fn CodeGraph.watch_status(g: CodeGraph) -> bloodcodegraph.watch.Status {
+    if g.watcher is .Some(runtime) { return runtime.status() }
+    bloodcodegraph.watch.Status {}
+}
+
+pub fn CodeGraph.is_watching(g: CodeGraph) -> bool { g.watch_status().active }
+pub fn CodeGraph.is_watcher_degraded(g: CodeGraph) -> bool { g.watch_status().reason.is_some() }
+pub fn CodeGraph.get_watcher_degraded_reason(g: CodeGraph) -> Option<str> { g.watch_status().reason }
+pub fn CodeGraph.get_pending_files(g: CodeGraph) -> Vec<str> { g.watch_status().pending }
+
+pub fn CodeGraph.wait_until_watcher_ready(g: CodeGraph, timeout_ms: u64) -> bool needs { std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    loop {
+        let state = g.watch_status()
+        if !state.active || state.ready { return state.ready }
+        if (std.sys.Clock.now() - start) / 1000000 >= timeout_ms { return false }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+pub fn CodeGraph.matches_watch_identity(g: CodeGraph, identity: Option<std.sys.FileId>) -> bool {
+    identity.is_some() && g.identity == identity
+}

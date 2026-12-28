@@ -10,6 +10,7 @@ pub struct OpenOptions {
 pub struct ProjectError { pub code: str }
 
 pub linear struct CodeGraph {
+    priv watcher: Option<bloodcodegraph.watch.Runtime> = .None
     priv project_root: str
     priv directory: str
     priv read_only: bool
@@ -100,6 +101,7 @@ pub fn CodeGraph.connection(g: CodeGraph) -> view bloodcodegraph.db.Connection f
 }
 
 pub fn CodeGraph.close(mut g: CodeGraph) needs { bloodcodegraph.db.Sqlite } {
+    g.unwatch()
     match move std.mem.replace(mut g.handle, .None) {
         .Some(db) => db.close(),
         .None => (),
@@ -107,7 +109,8 @@ pub fn CodeGraph.close(mut g: CodeGraph) needs { bloodcodegraph.db.Sqlite } {
 }
 
 pub fn CodeGraph.destroy(move g: CodeGraph) needs { bloodcodegraph.db.Sqlite } {
-    let CodeGraph { handle, .. } = move g
+    let CodeGraph { handle, watcher, .. } = move g
+    bloodcodegraph.watch.stop(move watcher)
     match move handle {
         .Some(db) => db.close(),
         .None => (),

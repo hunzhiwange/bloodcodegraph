@@ -1,0 +1,183 @@
+namespace bloodcodegraph.watch
+
+@derive(Copy)
+pub struct WatchOptions {
+    pub debounce_ms: u64 = 0
+    pub max_debounce_ms: u64 = 0
+    pub min_sync_interval_ms: u64 = 0
+    pub reconcile_ms: u64 = 60000
+    pub max_rss_bytes: u64 = 0
+}
+
+pub struct Status {
+    pub active: bool = false
+    pub ready: bool = false
+    pub reason: Option<str> = .None
+    pub pending: Vec<str> = []
+    pub full_scan: bool = false
+    pub attempts: u64 = 0
+}
+
+pub linear struct Runtime {
+    priv worker: Option<std.sys.Thread<()>>
+    priv state: std.sync.Shared<std.sync.Mutex<Status>>
+}
+
+priv linear struct Job {
+    priv root: str
+    priv data: str
+    priv identity: Option<std.sys.FileId>
+    priv timing: WatchTiming
+    priv options: WatchOptions
+    priv env: std.sys.EnvMap
+    priv state: std.sync.Shared<std.sync.Mutex<Status>>
+}
+
+pub fn Runtime.status(r: Runtime) -> Status {
+    std.sync.Shared.with_mutex(r.state, { mut s => s.clone() })
+}
+
+pub fn stop(move runtime: Option<Runtime>) {
+    match move runtime {
+        .Some(r) => {
+            let Runtime { worker, state } = move r
+            std.sync.Shared.with_mutex(state, { mut s => s.active = false })
+            match move worker {
+                .Some(t) => t.join(),
+                .None => (),
+            }
+            std.sync.Shared.release_mutex(move state)
+        }
+        .None => (),
+    }
+}
+
+priv fn discard_job(move job: Job) {
+    let Job { state, .. } = move job
+    std.sync.Shared.release_mutex(move state)
+}
+
+pub fn start(root: str, data: str, identity: Option<std.sys.FileId>, options: WatchOptions) -> Runtime
+    needs { std.sys.Threads, std.sys.Fs, std.sys.Env, std.os.Libc, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, std.sys.Process, std.sys.Clock } {
+    let reason = watch_disabled_reason(root)
+    let state = std.sync.Shared.new_mutex(Status { active: reason.is_none(), reason: reason.clone() })
+    if reason.is_some() { return Runtime { worker: .None, state: move state } }
+    let timing = watch_timing()
+    if options.debounce_ms > 0 {
+        timing.debounce_ms = std.num.min(options.debounce_ms, 60000)
+        timing.max_debounce_ms = std.num.min(timing.debounce_ms * 5, 60000)
+        timing.min_sync_interval_ms = timing.debounce_ms
+    }
+    if options.max_debounce_ms > 0 { timing.max_debounce_ms = std.num.clamp(options.max_debounce_ms, timing.debounce_ms, 60000) }
+    if options.min_sync_interval_ms > 0 { timing.min_sync_interval_ms = std.num.min(options.min_sync_interval_ms, 60000) }
+    // Env is thread-local. Snapshot only the settings used by discovery and resolution.
+    let env = std.sys.EnvMap.empty().set("BLOODCODEGRAPH_DIR", data) ?? std.sys.EnvMap.empty()
+    for key in ["PATH", "PATHEXT", "BLOODCODEGRAPH_RESOLVER_CACHE_SIZE"] {
+        if std.sys.Env.var(key) is .Some(value) { env = env.clone().set(key, value) ?? env.clone() }
+    }
+    let job = Job { root: root.clone(), data: data.clone(), identity, timing, options, env, state: state.share() }
+    match std.sys.Thread.spawn(move job, std.sys.Thread.Options {}, run_worker) {
+        .Ok(t) => Runtime { worker: .Some(move t), state: move state },
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            discard_job(move arg)
+            std.sync.Shared.with_mutex(state, { mut s =>
+                s.active = false
+                s.reason = .Some("watch thread unavailable")
+            })
+            Runtime { worker: .None, state: move state }
+        }
+    }
+}
+
+priv fn run_worker(move job: Job) needs { std.sys.Fs, std.os.Libc, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, std.sys.Process, std.sys.Clock } {
+    defer discard_job(move job)
+    let env = job.env.clone()
+    provide { std.sys.Env.Fixed(move env) } {
+        let reason = listen(job)
+        std.sync.Shared.with_mutex(job.state, { mut s =>
+            s.active = false
+            s.ready = false
+            s.reason = .Some(reason.clone())
+        })
+    }
+}
+
+priv fn listen(job: Job) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.os.Libc, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+    let cfg = watch.Config { ignore: [".git", job.data.clone()], coalesce_ms: 10, gitignore: false }
+    let backend = watch.Watch.open(move cfg) ?? return "native watch open failed"
+    defer backend.close()
+    if backend.attach(job.root).is_none() || backend.watch_errors() > 0 { return "native watch attach failed" }
+    let g = bloodcodegraph.api.CodeGraph.open_sync(job.root, job.data) ?? return "watch database unavailable"
+    defer g.destroy()
+    if !g.matches_watch_identity(job.identity) { return "project changed" }
+    std.sync.Shared.with_mutex(job.state, { mut s => s.ready = true })
+    let q = EventQueue.new(job.timing, job.data)
+    let next = std.sys.Clock.now() / 1000000
+    let base = bloodcodegraph.project.normalize_path(job.root)
+    if !base.ends_with("/") { base.push("/") }
+    let retry_ms: u64 = 1000
+    while std.sync.Shared.with_mutex(job.state, { mut s => s.active }) {
+        let events: Vec<watch.Event> = []
+        let over: Vec<watch.Overflow> = []
+        let _ = backend.next_batch(mut events, 50) ?? return "native watch read failed"
+        if backend.count() == 0 || backend.watch_errors() > 0 { return "native watch lost subscription" }
+        let now = std.sys.Clock.now() / 1000000
+        let rescan = backend.take_overflow(mut over) > 0 || now >= next
+        if rescan {
+            q.overflow(now)
+            next = now + std.num.clamp(job.options.reconcile_ms, 250, 86400000)
+        }
+        for e in events {
+            let path = bloodcodegraph.project.normalize_path(e.path)
+            if !path.starts_with(base) { q.overflow(now); continue }
+            let rel = path[base.len()..].clone()
+            // Atomic writes also delete a staging file. Including it forces
+            // watch_visible to fall back to a repository scan on every save.
+            if e.kind == .Delete && rel.contains(".blood-tmp-") && !bloodcodegraph.extract.is_source_file(rel) { continue }
+            if q.pending.paths.len() >= 4096 { q.overflow(now); break }
+            q.record(rel, e.kind, now)
+        }
+        if q.started.is_none() { continue }
+        if rescan || !events.is_empty() {
+            let paths = q.pending.paths.keys()
+            paths.sort()
+            std.sync.Shared.with_mutex(job.state, { mut s =>
+                s.pending = paths.clone()
+                s.full_scan = q.pending.full_scan
+            })
+        }
+        if now < q.due || now < q.earliest { continue }
+        if !std.sync.Shared.with_mutex(job.state, { mut s => s.active }) { break }
+        let limit = job.options.max_rss_bytes
+        let pressure = limit > 0 && (std.perf.rss_bytes() ?? 0) > limit
+        let ok = false
+        if !pressure {
+            let paths = q.pending.paths.keys()
+            if q.pending.full_scan { paths.clear() }
+            let result: Option<bloodcodegraph.model.SyncResult> = try g.sync_watch_batch_with_progress(paths) { _ => }
+            if result is .Some(r) { ok = !r.memory_skipped }
+        }
+        let end = std.sys.Clock.now() / 1000000
+        if ok {
+            let _ = q.take_due(end)
+            q.finished(end)
+            retry_ms = 1000
+        } else {
+            q.earliest = end + retry_ms
+            retry_ms = std.num.min(retry_ms * 2, 30000)
+        }
+        std.sync.Shared.with_mutex(job.state, { mut s =>
+            s.attempts += 1
+            if ok {
+                s.pending.clear()
+                s.full_scan = false
+                s.reason = .None
+            } else {
+                s.reason = .Some(if pressure { "memory pressure" } else { "watch sync deferred" })
+            }
+        })
+    }
+    "stopped"
+}
