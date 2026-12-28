@@ -1,0 +1,224 @@
+namespace bloodcodegraph.extract
+
+pub fn extract_cxx(path: str, source: str, language: bloodcodegraph.model.Language)
+    -> bloodcodegraph.model.ExtractionResult needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    let parameters = Map.new<str, bool>()
+    extract_with_hook(path, source, language, LanguageExtractor {}) { ctx, tree, node, kind =>
+        let owner = ctx.result.nodes[ctx.owner()].kind
+        match kind {
+            "preproc_include" => {
+                if tree.field(node, "path") is .Some(part) {
+                    let raw = tree.text(part)
+                    if (tree.kind(part) == "system_lib_string" || tree.kind(part) == "string_literal") && raw.len() > 2 {
+                        let name = raw[1..raw.len() - 1].clone()
+                        let extra = NodeExtra { signature: .Some(tree.text(node).trim()) }
+                        let _ = ctx.create_node(tree, node, .Import, name, extra)
+                        ctx.pending(tree, node, name, .Imports)
+                    }
+                }
+                .Skip
+            },
+            "function_definition" => cxx_function(mut ctx, tree, node, mut parameters),
+            "identifier" => if parameters.get_view("${ctx.owner()}:${tree.text(node)}") is .Some(_) { .Skip } else { .Delegate },
+            "type_definition" | "alias_declaration" => cxx_alias(mut ctx, tree, node),
+            "class_specifier" | "struct_specifier" | "enum_specifier" =>
+                cxx_record(mut ctx, tree, node, kind),
+            "enumerator" if owner == .Enum => {
+                if tree.field(node, "name") is .Some(key) {
+                    let _ = ctx.create_node(tree, node, .EnumMember, tree.text(key), NodeExtra {})
+                }
+                .Skip
+            },
+            // Prototypes and pointer variables are not function definitions.
+            "declaration" | "field_declaration" => .Children,
+            "function_declarator" => .Skip,
+            _ => .Delegate
+        }
+    }
+}
+
+priv struct CxxDeclarator {
+    priv name: str
+    priv parameters: Option<bloodcodegraph.syntax.Node>
+}
+
+// Follow only the declared entity. Parameter lists, initializers and trailing
+// return types can all contain unrelated qualified identifiers.
+priv fn cxx_declarator(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    -> Option<CxxDeclarator> needs { bloodcodegraph.syntax.TreeSitter } {
+    let part = tree.field(node, "declarator") ?? tree.field(node, "name") ?? node
+    let parameters: Option<bloodcodegraph.syntax.Node> = .None
+    while true {
+        // The innermost list belongs to the function, outer lists to its result.
+        if tree.kind(part) == "function_declarator" { parameters = tree.field(part, "parameters") }
+        match tree.kind(part) {
+            "identifier" | "type_identifier" | "qualified_identifier" | "field_identifier" |
+            "operator_name" | "destructor_name" => {
+                if tree.is_missing(part) { return .None }
+                return .Some(CxxDeclarator { name: tree.text(part), parameters })
+            },
+            "parenthesized_declarator" | "reference_declarator" | "pointer_declarator" |
+            "function_declarator" | "array_declarator" | "attributed_declarator" => {
+                if tree.field(part, "declarator") is .Some(inner) { part = inner }
+                else if tree.named_child(part, 0) is .Some(child) { part = child }
+                else { return .None }
+            },
+            _ => return .None
+        }
+    }
+    .None
+}
+
+priv fn cxx_function(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node, mut parameters: Map<str, bool>) -> Visit needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(full) = cxx_declarator(tree, node) else { return .Only("body") }
+    let parts = full.name.split("::")
+    let name = parts[parts.len() - 1].trim()
+    if name.is_empty() || name.starts_with("namespace") { return .Only("body") }
+    match name {
+        "switch" | "if" | "for" | "while" | "do" | "case" | "return" => return .Only("body"),
+        _ => ()
+    }
+    let receiver = ""
+    for i in 0..parts.len() - 1 {
+        if parts[i].is_empty() { continue }
+        if !receiver.is_empty() { receiver.push("::") }
+        receiver.push(parts[i])
+    }
+    let owner = ctx.result.nodes[ctx.owner()].kind
+    let symbol: bloodcodegraph.model.NodeKind = .Function
+    if owner == .Class || owner == .Struct || !receiver.is_empty() { symbol = .Method }
+    let extra = NodeExtra {}
+    if tree.field(node, "type") is .Some(ret) {
+        extra.return_type = normalize_cpp_return_type(tree.text(ret))
+    }
+    if owner == .Class || owner == .Struct {
+        let cursor = node
+        while tree.prev_named_sibling(cursor) is .Some(prev) {
+            if tree.kind(prev) == "access_specifier" {
+                extra.visibility = match tree.text(prev) {
+                    "public" => .Some(.Public), "private" => .Some(.Private),
+                    "protected" => .Some(.Protected), _ => .None
+                }
+                break
+            }
+            cursor = prev
+        }
+    }
+    if ctx.create_node(tree, node, symbol, name, extra) is .Some(index) {
+        if !receiver.is_empty() { ctx.result.nodes[index].qualified_name = "$receiver.$name" }
+        ctx.push_scope(index)
+        // Only the body goes through the shared collector. Remember bindings
+        // here so a parameter forwarded to another call isn't a callback.
+        if full.parameters is .Some(args) {
+            for i in 0..tree.named_child_count(args) {
+                let .Some(arg) = tree.named_child(args, i) else { continue }
+                if cxx_declarator(tree, arg) is .Some(param) {
+                    parameters.insert("$index:${param.name}", true)
+                }
+            }
+        }
+    }
+    .Only("body")
+}
+
+priv fn cxx_record(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node, kind: str) -> Visit needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(key) = tree.field(node, "name") else { return .Skip }
+    let symbol: bloodcodegraph.model.NodeKind = match kind {
+        "class_specifier" => .Class, "enum_specifier" => .Enum, _ => .Struct
+    }
+    let .Some(index) = ctx.create_node(tree, node, symbol, tree.text(key), NodeExtra {}) else { return .Skip }
+    ctx.push_scope(index)
+    for i in 0..tree.named_child_count(node) {
+        let .Some(bases) = tree.named_child(node, i) else { continue }
+        if tree.kind(bases) != "base_class_clause" { continue }
+        for j in 0..tree.named_child_count(bases) {
+            let .Some(base) = tree.named_child(bases, j) else { continue }
+            match tree.kind(base) {
+                "type_identifier" | "qualified_identifier" | "template_type" => {
+                    let name = ref_simple_name(tree.text(base))
+                    if !name.is_empty() { ctx.pending(tree, base, name, .Extends) }
+                },
+                _ => ()
+            }
+        }
+    }
+    .Only("body")
+}
+
+priv fn cxx_alias(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node) -> Visit needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(alias) = cxx_declarator(tree, node) else { return .Skip }
+    let symbol: bloodcodegraph.model.NodeKind = .TypeAlias
+    if tree.field(node, "type") is .Some(value) && tree.field(value, "body") is .Some(_) {
+        if tree.kind(value) == "struct_specifier" { symbol = .Struct }
+        if tree.kind(value) == "enum_specifier" { symbol = .Enum }
+    }
+    let .Some(index) = ctx.create_node(tree, node, symbol, alias.name, NodeExtra {}) else { return .Skip }
+    ctx.push_scope(index)
+    // The reference extractor scans descendants of the last non-name child.
+    let i = tree.named_child_count(node)
+    while i > 0 {
+        i -= 1
+        let .Some(value) = tree.named_child(node, i) else { continue }
+        if tree.kind(value) == "type_identifier" { continue }
+        let stack: Vec<bloodcodegraph.syntax.Node> = [value]
+        while !stack.is_empty() {
+            let part = stack.pop() catch { std.NotFound {} => break }
+            let kind = tree.kind(part)
+            if kind == "type_identifier" || kind == "identifier" {
+                ctx.pending(tree, part, tree.text(part), .TypeOf)
+            }
+            let j = tree.named_child_count(part)
+            while j > 0 {
+                j -= 1
+                if tree.named_child(part, j) is .Some(child) { stack.push(child) }
+            }
+        }
+        break
+    }
+    .Skip
+}
+
+pub fn normalize_cpp_return_type(raw: str) -> Option<str> {
+    let value = raw.trim()
+    for wrapper in ["unique_ptr<", "shared_ptr<", "weak_ptr<", "optional<"] {
+        let at = value.find(wrapper) ?? value.len()
+        if at < value.len() {
+            let inner = value[at + wrapper.len()..value.len()].clone()
+            value = inner.split(",")[0].split(">")[0].trim()
+            break
+        }
+    }
+    for word in ["const", "volatile", "typename", "struct", "class", "enum", "*", "&"] {
+        value = value.replace(word, " ")
+    }
+    let flat = ""
+    let depth: u64 = 0
+    let start: u64 = 0
+    for i in 0..value.len() {
+        if value.byte(i) == '<' {
+            if depth == 0 { flat.push(value[start..i]) }
+            depth += 1
+        } else if value.byte(i) == '>' && depth > 0 {
+            depth -= 1
+            start = i + 1
+        }
+    }
+    if depth == 0 { flat.push(value[start..value.len()]) }
+    let parts = flat.split("::")
+    let name = parts[parts.len() - 1].trim()
+    if name.is_empty() || std.text.is_ascii_digit(name.byte(0)) { return .None }
+    for i in 0..name.len() {
+        if !std.text.is_ascii_alnum(name.byte(i)) && name.byte(i) != '_' { return .None }
+    }
+    match name {
+        "void" | "bool" | "char" | "short" | "int" | "long" | "float" | "double" |
+        "unsigned" | "signed" | "size_t" | "ssize_t" | "auto" | "wchar_t" | "char8_t" |
+        "char16_t" | "char32_t" | "int8_t" | "int16_t" | "int32_t" | "int64_t" |
+        "uint8_t" | "uint16_t" | "uint32_t" | "uint64_t" | "intptr_t" | "uintptr_t" |
+        "nullptr_t" => .None,
+        _ => .Some(name)
+    }
+}

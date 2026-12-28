@@ -1,0 +1,114 @@
+namespace bloodcodegraph.extract
+
+priv fn cxx_sample(path: str, source: str, lang: bloodcodegraph.model.Language, owners: Vec<u64>)
+    -> bloodcodegraph.model.ExtractionResult needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    let r = extract_cxx(path, source, lang)
+    let again = extract_cxx(path, source, lang)
+    r.duration_ms = 0
+    again.duration_ms = 0
+    assert std.json.encode(r) == std.json.encode(again)
+    assert r.errors.is_empty() && r.nodes.len() == owners.len() + 1
+    assert r.nodes[0].kind == .File && r.nodes[0].language == lang
+    assert r.edges.len() == owners.len()
+    for i in 0..owners.len() {
+        assert r.edges[i].kind == .Contains && r.edges[i].source == r.nodes[owners[i]].id
+        assert r.edges[i].target == r.nodes[i + 1].id
+    }
+    r
+}
+
+test "C records and pointer returns exclude prototypes and callback parameters" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let source = "#include <stdio.h>\n#include HEADER\ntypedef struct { int x; } Item;\nint declared(void);\nItem **load(int (*cb)(int)) { return fetch(cb(1)); }\n"
+        let r = cxx_sample("src/a.c", source, .C, [0, 0, 0])
+        assert r.nodes[1].kind == .Import && r.nodes[1].signature == .Some("#include <stdio.h>")
+        assert r.nodes[2].kind == .Struct && r.nodes[2].qualified_name == "a.c::Item"
+        let f = r.nodes[3]
+        assert f.kind == .Function && f.qualified_name == "a.c::load" && f.return_type == .Some("Item")
+        assert f.start_line == 5 && f.start_column == 0 && f.end_line == 5 && f.end_column == 52
+        assert r.unresolved_references.len() == 3
+        expect_ref(r, 0, .Imports, "stdio.h", 1, 0)
+        expect_ref(r, 3, .Calls, "fetch", 5, 37)
+        expect_ref(r, 3, .Calls, "cb", 5, 43)
+    }
+}
+
+test "C function pointer aliases and enum members have separate owners" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = cxx_sample("a.h", "typedef void (*Handler)(int);\nenum Mode { Fast, Slow };\nvoid (*hook)(int);", .C, [0, 0, 2, 2])
+        assert r.nodes[1].kind == .TypeAlias && r.nodes[1].name == "Handler"
+        assert r.nodes[2].kind == .Enum && r.nodes[2].name == "Mode"
+        assert r.nodes[3].kind == .EnumMember && r.nodes[3].qualified_name == "a.h::Mode::Fast"
+        assert r.nodes[4].kind == .EnumMember && r.nodes[4].name == "Slow"
+        assert r.unresolved_references.len() == 1
+        expect_ref(r, 1, .TypeOf, "Handler", 1, 15)
+    }
+}
+
+test "C++ receiver comes only from the declarator and not qualified argument or trailing types" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let source = "#include \"api/a.h\"\nstruct Widget {};\nauto build(const ns::T& x) -> ns::Widget { return make(x); }\nconst ns::Widget *ns::Factory::create() { return get(); }\n"
+        let r = cxx_sample("a.cpp", source, .Cpp, [0, 0, 0, 0])
+        assert r.nodes[1].name == "api/a.h" && r.nodes[1].signature == .Some("#include \"api/a.h\"")
+        assert r.nodes[2].kind == .Struct && r.nodes[2].name == "Widget"
+        assert r.nodes[3].kind == .Function && r.nodes[3].qualified_name == "a.cpp::build"
+        assert r.nodes[3].return_type is .None
+        let m = r.nodes[4]
+        assert m.kind == .Method && m.qualified_name == "ns::Factory.create" && m.return_type == .Some("Widget")
+        assert m.start_line == 4 && m.start_column == 0 && m.end_line == 4 && m.end_column == 57
+        assert r.unresolved_references.len() == 3
+        expect_ref(r, 0, .Imports, "api/a.h", 1, 0)
+        expect_ref(r, 3, .Calls, "make", 3, 50)
+        expect_ref(r, 4, .Calls, "get", 4, 49)
+    }
+}
+
+test "C++ base types exclude access labels and template arguments" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let source = "class View : public Base, private ui::Panel<T> {\npublic: void draw() { paint(); }\n};\nstd::unique_ptr<ui::View> makeView() { return nullptr; }"
+        let r = cxx_sample("v.cc", source, .Cpp, [0, 1, 0])
+        assert r.nodes[1].kind == .Class && r.nodes[1].name == "View"
+        assert r.nodes[2].kind == .Method && r.nodes[2].qualified_name == "v.cc::View::draw"
+        assert r.nodes[2].visibility == .Some(.Public) && r.nodes[2].return_type is .None
+        assert r.nodes[3].kind == .Function && r.nodes[3].return_type == .Some("View")
+        assert r.unresolved_references.len() == 3
+        expect_ref(r, 1, .Extends, "Base", 1, 20)
+        expect_ref(r, 1, .Extends, "Panel", 1, 34)
+        expect_ref(r, 2, .Calls, "paint", 2, 22)
+    }
+}
+
+test "C++ passes addressed callbacks but not ordinary parameters as function references" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let source = "void install(int n) { bind(&handler, n); }"
+        let r = cxx_sample("a.cc", source, .Cpp, [0])
+        assert r.nodes[1].kind == .Function && r.nodes[1].name == "install"
+        assert r.unresolved_references.len() == 2
+        expect_ref(r, 1, .Calls, "bind", 1, 22)
+        expect_ref(r, 1, .FunctionRef, "handler", 1, 28)
+    }
+}
+
+test "C nested function pointer result keeps the factory name and its arguments" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let source = "int (*choose(int key))(double) { return lookup(key); }"
+        let r = cxx_sample("fn.c", source, .C, [0])
+        assert r.nodes[1].kind == .Function && r.nodes[1].qualified_name == "fn.c::choose"
+        assert r.nodes[1].return_type is .None
+        assert r.unresolved_references.len() == 1
+        expect_ref(r, 1, .Calls, "lookup", 1, 40)
+    }
+}
+
+test "C++ aliases and class returns preserve nested template scopes" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = cxx_sample("v.hpp", "using Alias = Widget;\nvoid reset() {}", .Cpp, [0, 0])
+        assert r.nodes[1].kind == .TypeAlias && r.nodes[1].name == "Alias"
+        assert r.nodes[2].kind == .Function && r.nodes[2].return_type is .None
+        assert r.unresolved_references.len() == 1
+        expect_ref(r, 1, .TypeOf, "Widget", 1, 14)
+        assert normalize_cpp_return_type("const Outer<A<B>>::Inner &") == .Some("Inner")
+        assert normalize_cpp_return_type("uint32_t") is .None
+        assert normalize_cpp_return_type("unsigned long") is .None
+    }
+}
