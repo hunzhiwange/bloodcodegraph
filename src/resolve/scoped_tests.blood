@@ -1,0 +1,168 @@
+namespace bloodcodegraph.resolve
+
+priv fn scoped_fixture(db: bloodcodegraph.db.Connection, root: str, path: str, source: str)
+    -> bloodcodegraph.model.ExtractionResult
+    needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { std.sys.IoError, bloodcodegraph.db.SqlError } {
+    std.sys.Fs.make_dir_all("$root/${std.path.parent(path) ?? ""}")?
+    std.sys.write_text("$root/$path", source)?
+    let result = bloodcodegraph.extract.extract_native(path, source, bloodcodegraph.extract.detect_language(path, .None))
+    assert result.errors.is_empty()
+    for n in result.nodes { db.insert_node(n)? }
+    move result
+}
+
+priv fn scoped_ref(app: bloodcodegraph.model.ExtractionResult, name: str, kind: bloodcodegraph.model.ReferenceKind) -> UnresolvedRef {
+    let r = UnresolvedRef { from_node_id: app.nodes[0].id.clone(), reference_name: name.clone(), reference_kind: kind,
+        line: 1, column: 0, file_path: app.nodes[0].file_path.clone(), language: app.nodes[0].language }
+    for pending in app.unresolved_references {
+        if pending.reference_kind == kind && pending.reference_name == name {
+            r.from_node_id = pending.from_node_id.clone()
+            r.line = pending.line
+            r.column = pending.column
+            break
+        }
+    }
+    r
+}
+
+priv fn scoped_expect(mut ctx: ResolutionContext, r: UnresolvedRef, target: str)
+    needs { std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { std.sys.IoError, bloodcodegraph.db.SqlError } {
+    let result = resolve_scoped(r, mut ctx)?
+    if target.is_empty() {
+        assert result is .Blocked
+        return
+    }
+    let .Resolved(hit) = result else { fail std.sys.io(.Invalid, "missing ${r.reference_name}") }
+    assert hit.target_node_id == target && hit.resolved_by == .Import && hit.confidence == 1.0
+    assert hit.original.from_node_id == r.from_node_id && hit.original.reference_name == r.reference_name
+    assert hit.original.line == r.line && hit.original.column == r.column && hit.original.reference_kind == r.reference_kind
+    assert hit.original.file_path == r.file_path && hit.original.language == r.language
+}
+
+test "Erlang imports bind exact arity after local lookup" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let app = scoped_fixture(db, root, "src/main.erl", "-module(main).\n-import('api', [f/1, f/0]).\n-import(other, [g/0]).\n-import(api, [g/0]).\nf() -> f(1), g().\n")?
+        let api = scoped_fixture(db, root, "api.erl", "-module(api).\nf() -> ok.\nf(X) -> X.\ng() -> ok.\n")?
+        scoped_fixture(db, root, "other.erl", "-module(other).\ng() -> ok.\n")?
+        let header = scoped_fixture(db, root, "src/a.hrl", "-define(A, 1).\n")?
+        let ctx = ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        scoped_expect(mut ctx, scoped_ref(app, "api", .Imports), api.nodes[1].id)?
+        scoped_expect(mut ctx, scoped_ref(app, "a.hrl", .Imports), header.nodes[0].id)?
+        scoped_expect(mut ctx, scoped_ref(app, "f/0", .Calls), app.nodes[2].id)?
+        scoped_expect(mut ctx, scoped_ref(app, "f/1", .Calls), api.nodes[3].id)?
+        scoped_expect(mut ctx, scoped_ref(app, "api::f/0", .Calls), api.nodes[2].id)?
+        scoped_expect(mut ctx, scoped_ref(app, "api::f/2", .Calls), "")?
+        scoped_expect(mut ctx, scoped_ref(app, "g/0", .Calls), "")?
+        scoped_expect(mut ctx, scoped_ref(app, "other::f/1", .Calls), "")?
+        let foreign = scoped_ref(app, "f", .Calls)
+        foreign.language = .Rust
+        assert resolve_scoped(foreign, mut ctx)? is .NotApplicable
+    }
+}
+
+test "VB aliases, Me and Global retain the declaring type" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let app = scoped_fixture(db, root, "App.vb", "Imports Pick = One.Helper\nImports One\nImports Two\nClass App\nSub Start()\nPick.Run()\nMe.Start()\nEnd Sub\nEnd Class\n")?
+        let one = scoped_fixture(db, root, "One.vb", "Namespace One\nClass Helper\nSub Run()\nEnd Sub\nEnd Class\nEnd Namespace\n")?
+        scoped_fixture(db, root, "Two.vb", "Namespace Two\nClass Helper\nSub Run()\nEnd Sub\nEnd Class\nEnd Namespace\n")?
+        let ctx = ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        scoped_expect(mut ctx, scoped_ref(app, "One.Helper", .Imports), one.nodes[2].id)?
+        scoped_expect(mut ctx, scoped_ref(app, "Pick.Run", .Calls), one.nodes[3].id)?
+        scoped_expect(mut ctx, scoped_ref(app, "Me.Start", .Calls), app.nodes[5].id)?
+        scoped_expect(mut ctx, scoped_ref(app, "Global.ONE.HELPER.RUN", .Calls), one.nodes[3].id)?
+        scoped_expect(mut ctx, scoped_ref(app, "Helper.Run", .Calls), "")?
+        scoped_expect(mut ctx, scoped_ref(app, "Global.Helper.Run", .Calls), "")?
+        scoped_expect(mut ctx, scoped_ref(app, "unknown.Run", .Calls), "")?
+        scoped_expect(mut ctx, scoped_ref(app, "One.Helper.Run", .Imports), "")?
+    }
+}
+
+test "COBOL COPY prefers local files and CALL and PERFORM use distinct namespaces" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let app = scoped_fixture(db, root, "src/main.cbl", "IDENTIFICATION DIVISION.\nPROGRAM-ID. MAIN.\nPROCEDURE DIVISION.\nSTART-PARA.\n    PERFORM WORKER.\nWORKER.\n    CALL 'worker'.\n    CALL 'DUP'.\n    PERFORM DUP.\n")?
+        let worker = scoped_fixture(db, root, "worker.cbl", "IDENTIFICATION DIVISION.\nPROGRAM-ID. WORKER.\nPROCEDURE DIVISION.\n    STOP RUN.\n")?
+        scoped_fixture(db, root, "a.cbl", "IDENTIFICATION DIVISION.\nPROGRAM-ID. DUP.\nPROCEDURE DIVISION.\n    STOP RUN.\n")?
+        scoped_fixture(db, root, "b.cbl", "IDENTIFICATION DIVISION.\nPROGRAM-ID. DUP.\nPROCEDURE DIVISION.\n    STOP RUN.\n")?
+        let book = scoped_fixture(db, root, "src/common.cpy", "       01 A PIC X.\n")?
+        let other = scoped_fixture(db, root, "lib/common.cpy", "       01 B PIC X.\n")?
+        let ctx = ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        scoped_expect(mut ctx, scoped_ref(app, "COMMON", .Imports), book.nodes[0].id)?
+        scoped_expect(mut ctx, scoped_ref(app, "../lib/common", .Imports), other.nodes[0].id)?
+        scoped_expect(mut ctx, scoped_ref(app, "WORKER", .Calls), app.nodes[3].id)?
+        scoped_expect(mut ctx, scoped_ref(app, "worker", .Calls), worker.nodes[1].id)?
+        scoped_expect(mut ctx, scoped_ref(app, "DUP", .Calls), "")?
+        assert app.unresolved_references.len() == 4
+        let perform = scoped_ref(app, "DUP", .Calls)
+        perform.line = app.unresolved_references[3].line
+        perform.column = app.unresolved_references[3].column
+        scoped_expect(mut ctx, perform, "")?
+    }
+}
+
+test "CFML binds only static files, components and known receivers" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let app = scoped_fixture(db, root, "ui/page.cfm", "<cfinclude template='part.cfm'><cfscript>new lib.Box().save();</cfscript>")?
+        let part = scoped_fixture(db, root, "ui/part.cfm", "hello")?
+        let box = scoped_fixture(db, root, "ui/lib/Box.cfc", "<cfcomponent><cffunction name='save'></cffunction></cfcomponent>")?
+        scoped_fixture(db, root, "lib/Box.cfc", "<cfcomponent><cffunction name='save'></cffunction></cfcomponent>")?
+        let base = scoped_fixture(db, root, "lib/Base.cfc", "<cfcomponent><cffunction name='save'></cffunction></cfcomponent>")?
+        let ctx = ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        scoped_expect(mut ctx, scoped_ref(app, "part.cfm", .Imports), part.nodes[0].id)?
+        scoped_expect(mut ctx, scoped_ref(app, "/ui/part.cfm", .Imports), "")?
+        scoped_expect(mut ctx, scoped_ref(app, "lib.Box", .Instantiates), box.nodes[1].id)?
+        scoped_expect(mut ctx, scoped_ref(app, "lib.Base", .Extends), base.nodes[1].id)?
+        scoped_expect(mut ctx, scoped_ref(app, "lib.Box::SAVE", .Calls), box.nodes[2].id)?
+        scoped_expect(mut ctx, scoped_ref(app, "external.lib.Box::save", .Calls), "")?
+        scoped_expect(mut ctx, scoped_ref(app, "runtime.save", .Calls), "")?
+        scoped_expect(mut ctx, scoped_ref(app, "save", .Calls), "")?
+        scoped_expect(mut ctx, scoped_ref(box, "variables.save", .Calls), box.nodes[2].id)?
+    }
+}
+
+test "COBOL dynamic CALL and ambiguous COPY cannot fall back to a program or the first file" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let app = scoped_fixture(db, root, "src/main.cbl", "IDENTIFICATION DIVISION.\nPROGRAM-ID. MAIN.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 WORKER PIC X(8).\nPROCEDURE DIVISION.\nSTART-PARA.\n    CALL WORKER.\n")?
+        scoped_fixture(db, root, "worker.cbl", "IDENTIFICATION DIVISION.\nPROGRAM-ID. WORKER.\nPROCEDURE DIVISION.\n    STOP RUN.\n")?
+        scoped_fixture(db, root, "a/shared.cpy", "       01 A PIC X.\n")?
+        scoped_fixture(db, root, "b/shared.cpy", "       01 B PIC X.\n")?
+        let ctx = ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        assert app.unresolved_references.is_empty()
+        let dynamic = scoped_ref(app, "WORKER", .Calls)
+        dynamic.line = 8
+        dynamic.column = 16
+        scoped_expect(mut ctx, dynamic, "")?
+        scoped_expect(mut ctx, scoped_ref(app, "shared", .Imports), "")?
+    }
+}

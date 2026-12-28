@@ -1,0 +1,277 @@
+namespace bloodcodegraph.resolve
+
+// Only NotApplicable permits another resolver to try a global name.
+pub enum ScopedResolution {
+    NotApplicable
+    Blocked
+    Resolved { hit: ResolvedRef }
+}
+
+pub fn resolve_scoped(r: UnresolvedRef, mut ctx: ResolutionContext) -> ScopedResolution
+    needs { std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { bloodcodegraph.db.SqlError } {
+    let nodes = match r.language {
+        .Erlang => erl_targets(r, mut ctx)?,
+        .Vbnet => vb_targets(r, mut ctx)?,
+        .Cobol => cobol_targets(r, mut ctx)?,
+        .Cfml => cf_targets(r, mut ctx)?,
+        _ => return .NotApplicable
+    }
+    if nodes.is_empty() { return .Blocked }
+    let id = nodes[0].id.clone()
+    for n in nodes {
+        if n.id != id { return .Blocked }
+    }
+    .Resolved(ResolvedRef { original: r.clone(), target_node_id: move id, confidence: 1.0, resolved_by: .Import })
+}
+
+priv fn scoped_path(file: str, name: str) -> str {
+    let dir = std.path.parent(file) ?? ""
+    std.path.normalize(if dir.is_empty() { name.clone() } else { "$dir/$name" })
+}
+
+priv fn erl_atom_name(raw: str) -> str {
+    if raw.len() >= 2 && raw.starts_with("'") && raw.ends_with("'") { return raw[1..raw.len() - 1].clone() }
+    raw.clone()
+}
+
+priv fn erl_imports(source: str, name: str) -> Vec<str> needs { bloodcodegraph.syntax.TreeSitter } {
+    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return [] }
+    defer parser.close()
+    let tree = parser.parse("erlang", source, 0) catch { _ => return [] }
+    defer tree.close()
+    let paths: Vec<str> = []
+    let root = tree.root()
+    for i in 0..tree.named_child_count(root) {
+        let form = tree.named_child(root, i) ?? continue
+        if tree.kind(form) != "import_attribute" || tree.has_error(form) { continue }
+        let module = tree.field(form, "module") ?? continue
+        for j in 0..tree.named_child_count(form) {
+            let fa = tree.named_child(form, j) ?? continue
+            if tree.kind(fa) != "fa" { continue }
+            let fun = tree.field(fa, "fun") ?? continue
+            let arity = tree.field(fa, "arity") ?? continue
+            let count = tree.field(arity, "value") ?? continue
+            if "${erl_atom_name(tree.text(fun))}/${tree.text(count)}" == name {
+                paths.push("${erl_atom_name(tree.text(module))}::$name")
+            }
+        }
+    }
+    move paths
+}
+
+priv fn erl_targets(r: UnresolvedRef, mut ctx: ResolutionContext) -> Vec<bloodcodegraph.model.Node>
+    needs { std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { bloodcodegraph.db.SqlError } {
+    let name = r.reference_name
+    if r.reference_kind == .Imports && name.ends_with(".hrl") {
+        let path = scoped_path(r.file_path, name)
+        if !ctx.file_exists(path) { return [] }
+        return ctx.get_nodes_in_file(path)?.filter { n => n.kind == .File && n.language == .Erlang }
+    }
+    if r.reference_kind == .Imports || r.reference_kind == .Implements {
+        return ctx.get_nodes_by_name(name)?.filter { n => n.language == .Erlang && n.kind == .Namespace }
+    }
+    let paths: Vec<str> = []
+    if name.contains("::") {
+        paths.push(name.clone())
+    } else {
+        let locals = ctx.get_nodes_in_file(r.file_path)?
+        if !name.contains("/") {
+            return locals.filter { n => n.language == .Erlang && n.kind == .Constant && n.name == name }
+        }
+        let matches = locals.filter { n => n.language == .Erlang && n.kind == .Function && n.qualified_name.ends_with("::$name") }
+        if !matches.is_empty() { return move matches }
+        paths = erl_imports(ctx.read_file(r.file_path) ?? return [], name)
+    }
+    let out: Vec<bloodcodegraph.model.Node> = []
+    for path in paths {
+        for n in ctx.get_nodes_by_qualified_name(path)? {
+            if n.language == .Erlang && n.kind == .Function { out.push(n.clone()) }
+        }
+    }
+    move out
+}
+
+priv fn vb_global(raw: str) -> str {
+    if raw.starts_with("global.") { return raw[7..raw.len()].clone() }
+    raw.clone()
+}
+
+priv fn vb_path(n: bloodcodegraph.model.Node) -> str {
+    let q = n.qualified_name
+    let start = if q.contains("::") { (q.find("::") ?? 0) + 2 } else { 0 }
+    std.text.lower(q[start..q.len()].clone().replace("::", "."))
+}
+
+priv fn vb_imports(source: str, query: str) -> Vec<str> needs { bloodcodegraph.syntax.TreeSitter } {
+    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return [] }
+    defer parser.close()
+    let tree = parser.parse("vbnet", "$source\n", 0) catch { _ => return [] }
+    defer tree.close()
+    let paths: Vec<str> = []
+    let root = tree.root()
+    for i in 0..tree.named_child_count(root) {
+        let form = tree.named_child(root, i) ?? continue
+        if tree.kind(form) != "imports_statement" || tree.has_error(form) { continue }
+        let ns = tree.field(form, "namespace") ?? continue
+        let target = vb_global(std.text.lower(tree.text(ns)))
+        if tree.field(form, "alias") is .Some(node) {
+            let alias = std.text.lower(tree.text(node))
+            if query == alias || query.starts_with("$alias.") { paths.push("$target${query[alias.len()..query.len()]}") }
+        } else {
+            paths.push("$target.$query")
+        }
+    }
+    move paths
+}
+
+priv fn vb_allowed(n: bloodcodegraph.model.Node, kind: bloodcodegraph.model.ReferenceKind) -> bool {
+    if n.language != .Vbnet { return false }
+    match kind {
+        .Imports => n.kind == .Namespace || n.kind == .Class,
+        .Calls => n.kind == .Method,
+        .Extends | .Implements => n.kind == .Class || n.kind == .Interface,
+        _ => n.kind != .File && n.kind != .Import
+    }
+}
+
+priv fn vb_targets(r: UnresolvedRef, mut ctx: ResolutionContext) -> Vec<bloodcodegraph.model.Node>
+    needs { std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { bloodcodegraph.db.SqlError } {
+    let raw = std.text.lower(r.reference_name)
+    let query = vb_global(raw)
+    let parts = query.split(".")
+    let leaf = parts[parts.len() - 1]
+    let named = ctx.get_nodes_by_lower_name(leaf)?
+    if query != leaf {
+        for n in ctx.get_nodes_by_lower_name(query)? { named.push(n.clone()) }
+    }
+    let candidates = named.filter { n => vb_allowed(n, r.reference_kind) }
+    let exact = candidates.filter { n => vb_path(n) == query }
+    if !exact.is_empty() || r.reference_kind == .Imports || raw != query { return move exact }
+    let relative = if query.starts_with("me.") { query[3..query.len()].clone() } else { query.clone() }
+    for owner in ctx.get_nodes_in_file(r.file_path)? {
+        if owner.id != r.from_node_id { continue }
+        let scope = vb_path(owner)
+        while true {
+            let cut = std.text.rfind(scope, ".") ?? break
+            scope = scope[0..cut].clone()
+            let full = "$scope.$relative"
+            let found = candidates.filter { n => vb_path(n) == full }
+            if !found.is_empty() { return move found }
+        }
+    }
+    let paths = vb_imports(ctx.read_file(r.file_path) ?? return [], query)
+    candidates.filter { n => paths.contains(vb_path(n)) }
+}
+
+// Extraction records the position of the string or label in the preprocessed source.
+priv fn cobol_kind(source: str, r: UnresolvedRef) -> Option<bloodcodegraph.model.NodeKind>
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return .None }
+    defer parser.close()
+    let tree = parser.parse("cobol", bloodcodegraph.extract.cobol_source(source), 0) catch { _ => return .None }
+    defer tree.close()
+    let stack: Vec<bloodcodegraph.syntax.Node> = [tree.root()]
+    while !stack.is_empty() {
+        let node = stack.pop() ?? break
+        let span = tree.range(node)
+        let line = span.start_row.to_u64() + 1
+        if line > r.line || span.end_row.to_u64() + 1 < r.line { continue }
+        if line == r.line && span.start_column.to_u64() == r.column {
+            if tree.kind(node) == "string" { return .Some(.Module) }
+            if tree.kind(node) == "label" { return .Some(.Function) }
+        }
+        for i in 0..tree.named_child_count(node) {
+            stack.push(tree.named_child(node, i) ?? continue)
+        }
+    }
+    .None
+}
+
+priv fn cobol_books(r: UnresolvedRef, ctx: ResolutionContext) -> Vec<bloodcodegraph.model.Node>
+    needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let name = bloodcodegraph.project.normalize_path(r.reference_name)
+    let explicit = name.contains("/")
+    let query = if explicit { scoped_path(r.file_path, name) } else { name.clone() }
+    let dir = std.path.parent(r.file_path) ?? ""
+    let local: Vec<bloodcodegraph.model.Node> = []
+    let other: Vec<bloodcodegraph.model.Node> = []
+    for n in ctx.get_nodes_by_kind(.File)? {
+        if n.language != .Cobol { continue }
+        let path = if explicit { n.file_path.clone() } else { std.path.file_name(n.file_path) ?? continue }
+        let stem = std.path.with_extension_in(.Posix, path, "") ?? continue
+        if !std.text.eq_ignore_ascii_case(path, query) && !std.text.eq_ignore_ascii_case(stem, query) { continue }
+        if (std.path.parent(n.file_path) ?? "") == dir { local.push(n.clone()) } else { other.push(n.clone()) }
+    }
+    if local.is_empty() { return move other }
+    move local
+}
+
+priv fn cobol_targets(r: UnresolvedRef, mut ctx: ResolutionContext) -> Vec<bloodcodegraph.model.Node>
+    needs { std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { bloodcodegraph.db.SqlError } {
+    if r.reference_kind == .Imports { return cobol_books(r, ctx)? }
+    if r.reference_kind != .Calls { return [] }
+    let kind = cobol_kind(ctx.read_file(r.file_path) ?? return [], r) ?? return []
+    if kind == .Module {
+        let named = ctx.get_nodes_by_lower_name(std.text.ascii_lower_str(r.reference_name))?
+        return named.filter { n => n.language == .Cobol && n.kind == .Module }
+    }
+    let nodes = ctx.get_nodes_in_file(r.file_path)?
+    let start: u64 = 0
+    let end = std.u64.MAX
+    for n in nodes {
+        if n.kind == .Module && n.start_line <= r.line && n.end_line >= r.line && n.end_line - n.start_line < end - start {
+            start = n.start_line
+            end = n.end_line
+        }
+    }
+    nodes.filter { n => n.language == .Cobol && n.kind == .Function && n.start_line >= start && n.end_line <= end &&
+        std.text.eq_ignore_ascii_case(n.name, r.reference_name) }
+}
+
+priv fn cf_components(file: str, name: str, ctx: ResolutionContext) -> Vec<bloodcodegraph.model.Node>
+    needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    if name.is_empty() || name.contains("/") || name.contains(":") || name.contains("#") || name.contains("..") ||
+        name.starts_with(".") || name.ends_with(".") { return [] }
+    let path = "${name.replace(".", "/")}.cfc"
+    let local = scoped_path(file, path)
+    let classes = ctx.get_nodes_by_kind(.Class)?
+    let near = classes.filter { n => n.language == .Cfml && std.text.eq_ignore_ascii_case(n.file_path, local) }
+    if !near.is_empty() { return move near }
+    classes.filter { n => n.language == .Cfml && std.text.eq_ignore_ascii_case(n.file_path, path) }
+}
+
+priv fn cf_targets(r: UnresolvedRef, mut ctx: ResolutionContext) -> Vec<bloodcodegraph.model.Node>
+    needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let raw = bloodcodegraph.project.normalize_path(r.reference_name)
+    if r.reference_kind == .Imports {
+        if raw.starts_with("/") || raw.contains(":") || raw.contains("#") { return [] }
+        let path = scoped_path(r.file_path, raw)
+        return ctx.get_nodes_by_kind(.File)?.filter { n => n.language == .Cfml && std.text.eq_ignore_ascii_case(n.file_path, path) }
+    }
+    if r.reference_kind == .Instantiates || r.reference_kind == .Extends { return cf_components(r.file_path, raw, ctx)? }
+    if r.reference_kind != .Calls { return [] }
+    if raw.contains("::") {
+        let cut = raw.find("::") ?? return []
+        let owners = cf_components(r.file_path, raw[0..cut].clone(), ctx)?
+        if owners.len() != 1 { return [] }
+        let method = raw[cut + 2..raw.len()].clone()
+        let full = "${owners[0].qualified_name}::$method"
+        let members = ctx.get_nodes_in_file(owners[0].file_path)?
+        return members.filter { n => n.language == .Cfml && n.kind == .Method &&
+            std.text.eq_ignore_ascii_case(n.name, method) && std.text.eq_ignore_ascii_case(n.qualified_name, full) }
+    }
+    let name = raw.clone()
+    if raw.contains(".") {
+        let cut = raw.find(".") ?? return []
+        let scope = std.text.ascii_lower_str(raw[0..cut].clone())
+        if scope != "this" && scope != "variables" { return [] }
+        name = raw[cut + 1..raw.len()].clone()
+    }
+    let locals = ctx.get_nodes_in_file(r.file_path)?
+    locals.filter { n => n.language == .Cfml && (n.kind == .Method || n.kind == .Function) &&
+        std.text.eq_ignore_ascii_case(n.name, name) }
+}
