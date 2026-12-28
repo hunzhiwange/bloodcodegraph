@@ -1,0 +1,162 @@
+namespace bloodcodegraph.model
+
+test "node keeps sparse camelCase fields, signed time and Unicode" {
+    let wire = r#"{"id":"α","kind":"enum_member","name":"红","qualifiedName":"色.红","filePath":"目录/a.ts","language":"typescript","startLine":1,"endLine":1,"startColumn":0,"endColumn":3,"isExported":false,"decorators":[],"returnType":"色","updatedAt":-1}"#
+    let node = std.json.decode<Node>(wire)?
+    assert node.kind == NodeKind.EnumMember
+    assert node.updated_at == -1
+    assert std.json.encode(node) == wire
+}
+
+test "progress serializes absent currentFile as null and skips absent step" {
+    let p = std.json.decode<IndexProgress>(r#"{"phase":"parsing","current":1,"total":2}"#)?
+    assert std.json.encode(p) == r#"{"phase":"parsing","current":1,"total":2,"currentFile":null}"#
+}
+
+test "NodeKind preserves ordered storage keys and JSON" {
+    let expected = [
+        "file", "module", "class", "struct", "interface",
+        "trait", "protocol", "function", "method", "property",
+        "field", "variable", "constant", "enum", "enum_member",
+        "type_alias", "namespace", "parameter", "import", "export",
+        "route", "component",
+    ]
+    assert NODE_KINDS.len() == expected.len()
+    for i in 0..expected.len() {
+        let value = NODE_KINDS[i]
+        assert value.key() == expected[i]
+        assert NodeKind.from_key(expected[i])? == value
+        assert std.json.encode(value) == std.json.encode(expected[i])
+    }
+}
+
+test "EdgeKind preserves ordered storage keys and JSON" {
+    let expected = [
+        "contains", "calls", "imports", "exports", "extends",
+        "implements", "references", "type_of", "returns", "instantiates",
+        "overrides", "decorates",
+    ]
+    assert EDGE_KINDS.len() == expected.len()
+    for i in 0..expected.len() {
+        let value = EDGE_KINDS[i]
+        assert value.key() == expected[i]
+        assert EdgeKind.from_key(expected[i])? == value
+        assert std.json.encode(value) == std.json.encode(expected[i])
+    }
+}
+
+test "Language preserves ordered storage keys and JSON" {
+    let expected = [
+        "typescript", "javascript", "tsx", "jsx", "python",
+        "go", "rust", "java", "c", "cpp",
+        "csharp", "razor", "php", "ruby", "swift",
+        "kotlin", "dart", "svelte", "vue", "astro",
+        "liquid", "pascal", "scala", "lua", "luau",
+        "objc", "r", "yaml", "twig", "xml",
+        "properties", "nix", "terraform", "solidity", "erlang",
+        "vbnet", "cobol", "cfml", "arkts", "unknown",
+    ]
+    assert LANGUAGES.len() == expected.len()
+    for i in 0..expected.len() {
+        let value = LANGUAGES[i]
+        assert value.key() == expected[i]
+        assert Language.from_key(expected[i])? == value
+        assert std.json.encode(value) == std.json.encode(expected[i])
+    }
+}
+
+test "metadata is an object with deterministic nested keys for storage" {
+    let wire = r#"{"source":"甲","target":"乙","kind":"type_of","metadata":{"z":[{"x":null,"b":true}],"a":2},"line":1,"column":0,"provenance":"tree-sitter"}"#
+    let edge = std.json.decode<Edge>(wire)?
+    assert std.json.encode(edge) == wire
+    assert edge.metadata_key() == .Some(r#"{"a":2,"z":[{"b":true,"x":null}]}"#)
+    let empty = std.json.decode<Edge>(r#"{"source":"a","target":"b","kind":"calls","metadata":{}}"#)?
+    assert empty.metadata_key() == .Some("{}")
+    let sparse = std.json.decode<Edge>(r#"{"source":"a","target":"b","kind":"calls","metadata":null,"extra":1}"#)?
+    assert sparse.metadata_key() is .None
+    assert std.json.encode(sparse) == r#"{"source":"a","target":"b","kind":"calls"}"#
+}
+
+test "extraction preserves unresolved function references and empty collections" {
+    let wire = r#"{"nodes":[],"edges":[],"unresolvedReferences":[{"fromNodeId":"one","referenceName":"读","referenceKind":"function_ref","line":7,"column":0,"filePath":"a.rs","language":"rust","candidates":[]}],"errors":[{"message":"警告","severity":"warning"}],"durationMs":0}"#
+    let result = std.json.decode<ExtractionResult>(wire)?
+    assert std.json.encode(result) == wire
+    for kind in EDGE_KINDS {
+        assert kind.reference_kind().key() == kind.key()
+    }
+}
+
+test "file record supports full signed milliseconds and unsigned sizes" {
+    let wire = r#"{"path":"a","contentHash":"x","language":"unknown","size":18446744073709551615,"modifiedAt":-9223372036854775808,"indexedAt":9223372036854775807,"nodeCount":0,"errors":[]}"#
+    assert std.json.encode(std.json.decode<FileRecord>(wire)?) == wire
+}
+
+test "domain error tags carry typed details and stable codes" {
+    let wire = r#"{"name":"ParseError","details":{"message":"语法","filePath":"文件","line":2,"column":0}}"#
+    let error = std.json.decode<CodeGraphError>(wire)?
+    assert error.code() == "PARSE_ERROR"
+    assert error.message() == "语法"
+    assert std.json.encode(error) == wire
+    let base = r#"{"name":"CodeGraphError","details":{"message":"失败","code":"CUSTOM","context":{"a":null}}}"#
+    let custom = std.json.decode<CodeGraphError>(base)?
+    assert custom.code() == "CUSTOM"
+    assert std.json.encode(custom) == base
+}
+
+priv fn rejected<T: std.Json>(wire: str) -> bool {
+    let result = try std.json.decode<T>(wire)
+    result.is_err()
+}
+
+test "reject unknown tags, malformed metadata, invalid coordinates and overflow" {
+    assert rejected<NodeKind>(r#""enumMember""#)
+    assert rejected<EdgeKind>(r#""function_ref""#)
+    assert rejected<Language>(r#""Rust""#)
+    assert rejected<CodeGraphError>(r#"{"name":"Oops","details":{}}"#)
+    assert rejected<Edge>(r#"{"source":"a","target":"b","kind":"calls","metadata":[]}"#)
+    assert rejected<Edge>(r#"{"source":"a","target":"b","kind":"calls","line":-1}"#)
+    assert rejected<Edge>(r#"{"source":"a","target":"b","kind":"calls","column":1.5}"#)
+    assert rejected<Edge>(r#"{"source":"a","target":"b","kind":"calls","column":18446744073709551616}"#)
+    assert rejected<SchemaVersion>(r#"{"version":6,"appliedAt":9223372036854775808}"#)
+    assert rejected<ExtractionResult>(r#"{"nodes":[],"edges":[],"errors":[],"durationMs":0}"#)
+}
+
+test "facade row fallbacks are separate from strict public decoding" {
+    assert NodeKind.from_storage("future") == NodeKind.Variable
+    assert EdgeKind.from_storage("future") == EdgeKind.References
+    assert Language.from_storage("future") == Language.Unknown
+    assert Visibility.from_storage("future") is .None
+    assert EdgeProvenance.from_storage("tree_sitter") is .None
+    assert EdgeProvenance.from_storage("tree-sitter") == .Some(.TreeSitter)
+    assert Visibility.from_storage("public") == .Some(.Public)
+    assert ReferenceKind.from_key("function_ref")? == ReferenceKind.FunctionRef
+}
+
+test "public index and sync results keep required counts and nullable paths" {
+    let index = r#"{"success":true,"filesIndexed":1,"filesSkipped":0,"filesErrored":0,"nodesCreated":3,"edgesCreated":1,"errors":[],"durationMs":5}"#
+    assert std.json.encode(std.json.decode<IndexResult>(index)?) == index
+    let sync = r#"{"filesChecked":3,"filesAdded":0,"filesModified":0,"filesRemoved":0,"nodesUpdated":0,"durationMs":0,"changedFilePaths":null,"memorySkipped":false}"#
+    assert std.json.encode(std.json.decode<SyncResult>(sync)?) == sync
+}
+
+test "specialized errors preserve their names and context fields" {
+    let records = [
+        r#"{"name":"FileError","details":{"message":"x","filePath":"a","cause":"io"}}"#,
+        r#"{"name":"DatabaseError","details":{"message":"x","operation":"open"}}"#,
+        r#"{"name":"SearchError","details":{"message":"x","query":"q"}}"#,
+        r#"{"name":"VectorError","details":{"message":"x","operation":"read"}}"#,
+        r#"{"name":"ConfigError","details":{"message":"x","details":{}}}"#,
+    ]
+    let codes = ["FILE_ERROR", "DATABASE_ERROR", "SEARCH_ERROR", "VECTOR_ERROR", "CONFIG_ERROR"]
+    for i in 0..records.len() {
+        let error = std.json.decode<CodeGraphError>(records[i])?
+        assert error.message() == "x"
+        assert error.code() == codes[i]
+        assert std.json.encode(error) == records[i]
+    }
+}
+
+test "progress retains operation-specific counts and file name" {
+    let wire = r#"{"phase":"resolving","current":2,"total":4,"currentFile":"文件.rs","step":"imports"}"#
+    assert std.json.encode(std.json.decode<IndexProgress>(wire)?) == wire
+}

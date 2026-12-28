@@ -1,0 +1,318 @@
+namespace bloodcodegraph.model
+
+@derive(Copy, std.Eq, std.Hash, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum NodeKind {
+    File,
+    Module,
+    Class,
+    Struct,
+    Interface,
+    Trait,
+    Protocol,
+    Function,
+    Method,
+    Property,
+    Field,
+    Variable,
+    Constant,
+    Enum,
+    EnumMember,
+    TypeAlias,
+    Namespace,
+    Parameter,
+    Import,
+    Export,
+    Route,
+    Component,
+}
+
+pub const NODE_KINDS: [NodeKind; 22] = [
+    .File, .Module, .Class, .Struct, .Interface,
+    .Trait, .Protocol, .Function, .Method, .Property,
+    .Field, .Variable, .Constant, .Enum, .EnumMember,
+    .TypeAlias, .Namespace, .Parameter, .Import, .Export,
+    .Route, .Component,
+]
+
+@derive(Copy, std.Eq, std.Hash, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum EdgeKind {
+    Contains,
+    Calls,
+    Imports,
+    Exports,
+    Extends,
+    Implements,
+    References,
+    TypeOf,
+    Returns,
+    Instantiates,
+    Overrides,
+    Decorates,
+}
+
+pub const EDGE_KINDS: [EdgeKind; 12] = [
+    .Contains, .Calls, .Imports, .Exports, .Extends,
+    .Implements, .References, .TypeOf, .Returns, .Instantiates,
+    .Overrides, .Decorates,
+]
+
+@derive(Copy, std.Eq, std.Hash, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Language {
+    TypeScript,
+    JavaScript,
+    Tsx,
+    Jsx,
+    Python,
+    Go,
+    Rust,
+    Java,
+    C,
+    Cpp,
+    CSharp,
+    Razor,
+    Php,
+    Ruby,
+    Swift,
+    Kotlin,
+    Dart,
+    Svelte,
+    Vue,
+    Astro,
+    Liquid,
+    Pascal,
+    Scala,
+    Lua,
+    Luau,
+    ObjC,
+    R,
+    Yaml,
+    Twig,
+    Xml,
+    Properties,
+    Nix,
+    Terraform,
+    Solidity,
+    Erlang,
+    Vbnet,
+    Cobol,
+    Cfml,
+    Arkts,
+    Unknown,
+}
+
+pub const LANGUAGES: [Language; 40] = [
+    .TypeScript, .JavaScript, .Tsx, .Jsx, .Python,
+    .Go, .Rust, .Java, .C, .Cpp,
+    .CSharp, .Razor, .Php, .Ruby, .Swift,
+    .Kotlin, .Dart, .Svelte, .Vue, .Astro,
+    .Liquid, .Pascal, .Scala, .Lua, .Luau,
+    .ObjC, .R, .Yaml, .Twig, .Xml,
+    .Properties, .Nix, .Terraform, .Solidity, .Erlang,
+    .Vbnet, .Cobol, .Cfml, .Arkts, .Unknown,
+]
+
+@derive(Copy, std.Eq, std.Hash, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Visibility {
+    Public,
+    Private,
+    Protected,
+    Internal,
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum EdgeProvenance {
+    TreeSitter,
+    Scip,
+    Heuristic,
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum ExtractionSeverity {
+    Error,
+    Warning,
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ReferenceKind {
+    Contains,
+    Calls,
+    Imports,
+    Exports,
+    Extends,
+    Implements,
+    References,
+    TypeOf,
+    Returns,
+    Instantiates,
+    Overrides,
+    Decorates,
+    FunctionRef,
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum IndexPhase {
+    Scanning,
+    Parsing,
+    Storing,
+    Resolving,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Node {
+    pub id: str
+    pub kind: NodeKind
+    pub name: str
+    pub qualified_name: str
+    pub file_path: str
+    pub language: Language
+    pub start_line: u64
+    pub end_line: u64
+    pub start_column: u64
+    pub end_column: u64
+    @std.Json(omit_empty) pub docstring: Option<str> = .None
+    @std.Json(omit_empty) pub signature: Option<str> = .None
+    @std.Json(omit_empty) pub visibility: Option<Visibility> = .None
+    @std.Json(omit_empty) pub is_exported: Option<bool> = .None
+    @std.Json(omit_empty) pub is_async: Option<bool> = .None
+    @std.Json(omit_empty) pub is_static: Option<bool> = .None
+    @std.Json(omit_empty) pub is_abstract: Option<bool> = .None
+    @std.Json(omit_empty) pub decorators: Option<Vec<str>> = .None
+    @std.Json(omit_empty) pub type_parameters: Option<Vec<str>> = .None
+    @std.Json(omit_empty) pub return_type: Option<str> = .None
+    pub updated_at: i64
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Edge {
+    pub source: str
+    pub target: str
+    pub kind: EdgeKind
+    @std.Json(omit_empty) pub metadata: Option<Map<str, std.json.Value>> = .None
+    @std.Json(omit_empty) pub line: Option<u64> = .None
+    @std.Json(omit_empty) pub column: Option<u64> = .None
+    @std.Json(omit_empty) pub provenance: Option<EdgeProvenance> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct FileRecord {
+    pub path: str
+    pub content_hash: str
+    pub language: Language
+    pub size: u64
+    pub modified_at: i64
+    pub indexed_at: i64
+    pub node_count: u64
+    @std.Json(omit_empty) pub errors: Option<Vec<ExtractionError>> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ExtractionError {
+    pub message: str
+    @std.Json(omit_empty) pub file_path: Option<str> = .None
+    @std.Json(omit_empty) pub line: Option<u64> = .None
+    @std.Json(omit_empty) pub column: Option<u64> = .None
+    pub severity: ExtractionSeverity
+    @std.Json(omit_empty) pub code: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct UnresolvedReference {
+    pub from_node_id: str
+    pub reference_name: str
+    pub reference_kind: ReferenceKind
+    pub line: u64
+    pub column: u64
+    @std.Json(omit_empty) pub file_path: Option<str> = .None
+    @std.Json(omit_empty) pub language: Option<Language> = .None
+    @std.Json(omit_empty) pub candidates: Option<Vec<str>> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ExtractionResult {
+    pub nodes: Vec<Node>
+    pub edges: Vec<Edge>
+    pub unresolved_references: Vec<UnresolvedReference>
+    pub errors: Vec<ExtractionError>
+    pub duration_ms: u64
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SchemaVersion {
+    pub version: u64
+    pub applied_at: i64
+    @std.Json(omit_empty) pub description: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct NodeEdgeRef {
+    pub node: Node
+    pub edge: Edge
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct IndexProgress {
+    pub phase: str
+    pub current: u64
+    pub total: u64
+    pub current_file: Option<str> = .None
+    @std.Json(omit_empty) pub step: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct IndexResult {
+    pub success: bool
+    pub files_indexed: u64
+    pub files_skipped: u64
+    pub files_errored: u64
+    pub nodes_created: u64
+    pub edges_created: u64
+    pub errors: Vec<ExtractionError>
+    pub duration_ms: u64
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SyncResult {
+    pub files_checked: u64
+    pub files_added: u64
+    pub files_modified: u64
+    pub files_removed: u64
+    pub nodes_updated: u64
+    pub duration_ms: u64
+    pub changed_file_paths: Option<Vec<str>> = .None
+    pub memory_skipped: bool
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ChangedFiles {
+    pub added: Vec<str>
+    pub modified: Vec<str>
+    pub removed: Vec<str>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GitChanges {
+    pub added: Vec<str>
+    pub modified: Vec<str>
+    pub deleted: Vec<str>
+}

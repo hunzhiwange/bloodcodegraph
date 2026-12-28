@@ -1,0 +1,227 @@
+namespace bloodcodegraph.model
+
+pub fn NodeKind.key(value: NodeKind) -> str {
+    match value {
+        .File => "file",
+        .Module => "module",
+        .Class => "class",
+        .Struct => "struct",
+        .Interface => "interface",
+        .Trait => "trait",
+        .Protocol => "protocol",
+        .Function => "function",
+        .Method => "method",
+        .Property => "property",
+        .Field => "field",
+        .Variable => "variable",
+        .Constant => "constant",
+        .Enum => "enum",
+        .EnumMember => "enum_member",
+        .TypeAlias => "type_alias",
+        .Namespace => "namespace",
+        .Parameter => "parameter",
+        .Import => "import",
+        .Export => "export",
+        .Route => "route",
+        .Component => "component",
+    }
+}
+
+pub fn NodeKind.from_key(key: str) -> NodeKind fails { std.json.Bad } {
+    std.json.decode<NodeKind>(std.json.encode(key))?
+}
+
+pub fn EdgeKind.key(value: EdgeKind) -> str {
+    match value {
+        .Contains => "contains",
+        .Calls => "calls",
+        .Imports => "imports",
+        .Exports => "exports",
+        .Extends => "extends",
+        .Implements => "implements",
+        .References => "references",
+        .TypeOf => "type_of",
+        .Returns => "returns",
+        .Instantiates => "instantiates",
+        .Overrides => "overrides",
+        .Decorates => "decorates",
+    }
+}
+
+pub fn EdgeKind.from_key(key: str) -> EdgeKind fails { std.json.Bad } {
+    std.json.decode<EdgeKind>(std.json.encode(key))?
+}
+
+pub fn EdgeKind.reference_kind(value: EdgeKind) -> ReferenceKind {
+    match value {
+        .Contains => .Contains,
+        .Calls => .Calls,
+        .Imports => .Imports,
+        .Exports => .Exports,
+        .Extends => .Extends,
+        .Implements => .Implements,
+        .References => .References,
+        .TypeOf => .TypeOf,
+        .Returns => .Returns,
+        .Instantiates => .Instantiates,
+        .Overrides => .Overrides,
+        .Decorates => .Decorates,
+    }
+}
+
+pub fn Language.key(value: Language) -> str {
+    match value {
+        .TypeScript => "typescript",
+        .JavaScript => "javascript",
+        .Tsx => "tsx",
+        .Jsx => "jsx",
+        .Python => "python",
+        .Go => "go",
+        .Rust => "rust",
+        .Java => "java",
+        .C => "c",
+        .Cpp => "cpp",
+        .CSharp => "csharp",
+        .Razor => "razor",
+        .Php => "php",
+        .Ruby => "ruby",
+        .Swift => "swift",
+        .Kotlin => "kotlin",
+        .Dart => "dart",
+        .Svelte => "svelte",
+        .Vue => "vue",
+        .Astro => "astro",
+        .Liquid => "liquid",
+        .Pascal => "pascal",
+        .Scala => "scala",
+        .Lua => "lua",
+        .Luau => "luau",
+        .ObjC => "objc",
+        .R => "r",
+        .Yaml => "yaml",
+        .Twig => "twig",
+        .Xml => "xml",
+        .Properties => "properties",
+        .Nix => "nix",
+        .Terraform => "terraform",
+        .Solidity => "solidity",
+        .Erlang => "erlang",
+        .Vbnet => "vbnet",
+        .Cobol => "cobol",
+        .Cfml => "cfml",
+        .Arkts => "arkts",
+        .Unknown => "unknown",
+    }
+}
+
+pub fn Language.from_key(key: str) -> Language fails { std.json.Bad } {
+    std.json.decode<Language>(std.json.encode(key))?
+}
+
+pub fn Visibility.key(value: Visibility) -> str {
+    match value {
+        .Public => "public",
+        .Private => "private",
+        .Protected => "protected",
+        .Internal => "internal",
+    }
+}
+
+pub fn Visibility.from_key(key: str) -> Visibility fails { std.json.Bad } {
+    std.json.decode<Visibility>(std.json.encode(key))?
+}
+
+pub fn EdgeProvenance.key(value: EdgeProvenance) -> str {
+    match value {
+        .TreeSitter => "tree-sitter",
+        .Scip => "scip",
+        .Heuristic => "heuristic",
+    }
+}
+
+pub fn EdgeProvenance.from_key(key: str) -> EdgeProvenance fails { std.json.Bad } {
+    std.json.decode<EdgeProvenance>(std.json.encode(key))?
+}
+
+pub fn ReferenceKind.key(value: ReferenceKind) -> str {
+    match value {
+        .Contains => "contains",
+        .Calls => "calls",
+        .Imports => "imports",
+        .Exports => "exports",
+        .Extends => "extends",
+        .Implements => "implements",
+        .References => "references",
+        .TypeOf => "type_of",
+        .Returns => "returns",
+        .Instantiates => "instantiates",
+        .Overrides => "overrides",
+        .Decorates => "decorates",
+        .FunctionRef => "function_ref",
+    }
+}
+
+pub fn ReferenceKind.from_key(key: str) -> ReferenceKind fails { std.json.Bad } {
+    std.json.decode<ReferenceKind>(std.json.encode(key))?
+}
+
+// SQLite and in-memory deduplication must agree even when object insertion
+// order differs. Preserve array order and distinguish missing metadata from {}.
+pub fn Edge.metadata_key(edge: Edge) -> Option<str> {
+    let .Some(fields) = edge.metadata else { return .None }
+    .Some(std.json.encode(ordered_object(fields)))
+}
+
+priv fn ordered_object(fields: Map<str, std.json.Value>) -> std.json.Value {
+    let keys = fields.keys_view().to_vec()
+    keys.sort()
+    let out = std.json.object()
+    for key in keys {
+        if fields.get_view(key) is .Some(value) {
+            out.push(key, ordered_value(value))
+        }
+    }
+    out.finish()
+}
+
+priv fn ordered_value(value: std.json.Value) -> std.json.Value {
+    match value {
+        .Object { keys, values } => {
+            let fields = Map.new<str, std.json.Value>()
+            for i in 0..std.num.min<u64>(keys.len(), values.len()) {
+                fields.insert(keys.get(i).clone(), values.get(i).clone())
+            }
+            ordered_object(fields)
+        },
+        .List { items } => {
+            let sorted = std.buf.new<std.json.Value>()
+            for i in 0..items.len() {
+                sorted.push(ordered_value(items.get(i)))
+            }
+            .List { items: move sorted }
+        },
+        _ => value.clone(),
+    }
+}
+
+// Only facade row readers use these fallbacks. Public JSON and query
+// filters must reject unrecognized keys instead of changing their meaning.
+pub fn NodeKind.from_storage(key: str) -> NodeKind {
+    NodeKind.from_key(key) ?? NodeKind.Variable
+}
+
+pub fn EdgeKind.from_storage(key: str) -> EdgeKind {
+    EdgeKind.from_key(key) ?? EdgeKind.References
+}
+
+pub fn Language.from_storage(key: str) -> Language {
+    Language.from_key(key) ?? Language.Unknown
+}
+
+pub fn Visibility.from_storage(key: str) -> Option<Visibility> {
+    (try Visibility.from_key(key)).ok()
+}
+
+pub fn EdgeProvenance.from_storage(key: str) -> Option<EdgeProvenance> {
+    (try EdgeProvenance.from_key(key)).ok()
+}

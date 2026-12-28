@@ -1,0 +1,94 @@
+namespace bloodcodegraph.model
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct FileError {
+    pub message: str
+    pub file_path: str
+    @std.Json(omit_empty) pub cause: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ParseError {
+    pub message: str
+    pub file_path: str
+    @std.Json(omit_empty) pub line: Option<u64> = .None
+    @std.Json(omit_empty) pub column: Option<u64> = .None
+    @std.Json(omit_empty) pub cause: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct DatabaseError {
+    pub message: str
+    pub operation: str
+    @std.Json(omit_empty) pub cause: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SearchError {
+    pub message: str
+    pub query: str
+    @std.Json(omit_empty) pub cause: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct VectorError {
+    pub message: str
+    pub operation: str
+    @std.Json(omit_empty) pub cause: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ConfigError {
+    pub message: str
+    @std.Json(omit_empty) pub details: Option<Map<str, std.json.Value>> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ErrorDetails {
+    pub message: str
+    pub code: str
+    @std.Json(omit_empty) pub context: Option<Map<str, std.json.Value>> = .None
+}
+
+@derive(std.Json)
+@std.Json(tag: "name")
+pub enum CodeGraphError {
+    CodeGraphError { details: ErrorDetails },
+    FileError { details: FileError },
+    ParseError { details: ParseError },
+    DatabaseError { details: DatabaseError },
+    SearchError { details: SearchError },
+    VectorError { details: VectorError },
+    ConfigError { details: ConfigError },
+}
+
+pub fn CodeGraphError.message(error: CodeGraphError) -> str {
+    match error {
+        .CodeGraphError { details } => details.message.clone(),
+        .FileError { details } => details.message.clone(),
+        .ParseError { details } => details.message.clone(),
+        .DatabaseError { details } => details.message.clone(),
+        .SearchError { details } => details.message.clone(),
+        .VectorError { details } => details.message.clone(),
+        .ConfigError { details } => details.message.clone(),
+    }
+}
+
+pub fn CodeGraphError.code(error: CodeGraphError) -> str {
+    match error {
+        .CodeGraphError { details } => details.code.clone(),
+        .FileError { .. } => "FILE_ERROR",
+        .ParseError { .. } => "PARSE_ERROR",
+        .DatabaseError { .. } => "DATABASE_ERROR",
+        .SearchError { .. } => "SEARCH_ERROR",
+        .VectorError { .. } => "VECTOR_ERROR",
+        .ConfigError { .. } => "CONFIG_ERROR",
+    }
+}
