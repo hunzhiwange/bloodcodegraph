@@ -1,0 +1,164 @@
+namespace bloodcodegraph.install
+
+test "opencode discovers legacy only and installs into a missing global directory" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+        let target = opencode_target(.Global, home, "$home/project", "", "$home/app")
+        let path = "$home/.config/opencode/opencode.jsonc"
+        assert !target.detect()?.installed
+        assert target.print_config()?.starts_with("# Add to $path\n\n")
+        assert !std.sys.Fs.exists("$home/.config")?
+        let old = "$home/app/opencode/opencode.json"
+        atomic_write_config(old, r#"{"mcp":{"bloodcodegraph":{},"codegraph":{}}}"#)?
+        assert target.detect()?.installed && !target.detect()?.already_configured
+        let result = target.install(InstallOptions {})?
+        assert result.files[0].path == path && result.files[0].action == .Created
+        assert result.files.len() == 3 && result.files[2].action == .Removed
+        assert !has_mcp_server(old, "mcp")? && std.sys.Fs.read_text(old)?.contains("codegraph")
+        assert target.detect()?.already_configured
+        assert std.sys.Fs.read_text("$home/.config/opencode/AGENTS.md")?.contains(SECTION_START)
+        let root = parse_jsonc(std.sys.Fs.read_text(path)?)?
+        assert root.get(r#"$schema"#)?.encode() == r#""https://opencode.ai/config.json""#
+        let entry = root.get("mcp")?.get(SERVER_KEY)?
+        assert entry.get("command")?.encode() == r#"["bloodcodegraph","serve","--mcp"]"#
+        assert entry.get("type")?.encode() == r#""local""# && entry.get("enabled")?.encode() == "true"
+        assert target.uninstall()?.files[1].action == .Removed
+        assert !target.detect()?.already_configured
+    }
+}
+
+test "opencode follows XDG preferring JSONC and keeps comments and the alternate JSON intact" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+        let base = "$home/custom"
+        let target = opencode_target(.Global, home, home, base, "$base/")
+        let json = "$base/opencode/opencode.json"
+        let jsonc = "${json}c"
+        let other = r#"{"mcp":{"bloodcodegraph":{"enabled":false}}}"#
+        atomic_write_config(json, other)?
+        assert target.describe_paths()?[0] == json
+        atomic_write_config(jsonc, "{\n // 中文 }\n \"mcp\": {\"other\":{}, /* keep */},\n}\n")?
+        assert target.describe_paths()?[0] == jsonc
+        assert target.install(InstallOptions {})?.files[0].action == .Updated
+        let after = std.sys.Fs.read_text(jsonc)?
+        assert after.contains("// 中文 }") && after.contains("/* keep */")
+        assert target.install(InstallOptions {})?.files[0].action == .Unchanged
+        assert std.sys.Fs.read_text(jsonc)? == after
+        assert target.uninstall()?.files[0].action == .Removed
+        assert std.sys.Fs.read_text(json)? == other
+        let remaining = std.sys.Fs.read_text(jsonc)?
+        assert remaining.contains("/* keep */") && remaining.contains("other") && !remaining.contains(SERVER_KEY)
+    }
+}
+
+test "local opencode reuses JSON and leaves the global directory absent" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let target = opencode_target(.Local, "$dir/home", dir, "$dir/custom", "")
+        assert !target.detect()?.installed
+        atomic_write_config("$dir/opencode.json", r#"{"$schema":"custom"}"#)?
+        assert target.detect()?.installed
+        assert target.install(InstallOptions {})?.files[0].path == "$dir/opencode.json"
+        assert std.sys.Fs.read_text("$dir/opencode.json")?.contains("custom")
+        assert !std.sys.Fs.exists("$dir/opencode.jsonc")? && !std.sys.Fs.exists("$dir/custom")?
+    }
+}
+
+test "Cursor prints and installs the explicit local path and literal global placeholder" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+        let cwd = "$home/my project"
+        let local = cursor_target(.Local, home, cwd)
+        let global = cursor_target(.Global, home, cwd)
+        assert !local.detect()?.installed
+        let args = r#"["serve","--mcp","--path","{cwd}"]"#.replace("{cwd}", cwd)
+        assert local.print_config()?.contains(args)
+        assert local.install(InstallOptions {})?.files[0].action == .Created
+        assert std.sys.Fs.read_text("$cwd/.cursor/mcp.json")?.contains(args)
+        assert local.detect()?.already_configured
+        assert local.install(InstallOptions {})?.files[0].action == .Unchanged
+        assert global.describe_paths()?.len() == 1
+        let placeholder = r#"["serve","--mcp","--path","${workspaceFolder}"]"#
+        assert global.print_config()?.contains(placeholder)
+        assert global.install(InstallOptions {})?.files[0].path == "$home/.cursor/mcp.json"
+        assert std.sys.Fs.read_text("$home/.cursor/mcp.json")?.contains(placeholder)
+        assert global.uninstall()?.files[0].action == .Removed
+        assert !global.detect()?.already_configured && local.detect()?.already_configured
+    }
+}
+
+test "Cursor removes only managed local rules on reinstall and uninstall" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+        let cwd = "$home/project"
+        let target = cursor_target(.Local, home, cwd)
+        let rules = "$cwd/.cursor/rules"
+        let file = "$rules/bloodcodegraph.mdc"
+        let user = "<!-- CODEGRAPH_START -->\nkeep\n<!-- CODEGRAPH_END -->\n"
+        atomic_write_config("$rules/codegraph.mdc", user)?
+        atomic_write_config(file, "$user$INSTRUCTIONS_BLOCK\ntail\n")?
+        assert target.install(InstallOptions {})?.files[1].action == .Removed
+        assert std.sys.Fs.read_text(file)? == "${user}tail\n"
+        atomic_write_config(file, "$user$INSTRUCTIONS_BLOCK\n")?
+        assert target.uninstall()?.files[1].action == .Removed
+        assert std.sys.Fs.read_text(file)? == user
+        assert std.sys.Fs.read_text("$rules/codegraph.mdc")? == user
+        atomic_write_config(file, "---\ndescription: BloodCodeGraph MCP usage guide - when to use which tool\nalwaysApply: true\n---\n\n$INSTRUCTIONS_BLOCK\n")?
+        assert target.uninstall()?.files[1].action == .Removed
+        assert !std.sys.Fs.exists(file)?
+    }
+}
+
+test "Cursor requires explicit local cwd even for path discovery" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let target = cursor_target(.Local, tmp.path(), "")
+        assert (try target.describe_paths()).is_err()
+    }
+}
+
+test "invalid preferred opencode config never falls back or creates instructions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let target = opencode_target(.Local, dir, dir, "", "")
+        let bad = r#"{"mcp":[]}"#
+        atomic_write_config("$dir/opencode.jsonc", bad)?
+        atomic_write_config("$dir/opencode.json", "{}")?
+        assert (try target.install(InstallOptions {})).is_err()
+        assert std.sys.Fs.read_text("$dir/opencode.jsonc")? == bad
+        assert std.sys.Fs.read_text("$dir/opencode.json")? == "{}"
+        assert !std.sys.Fs.exists("$dir/AGENTS.md")?
+    }
+}
+
+test "opencode does not clean the active directory through an APPDATA alias" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+        let base = "$home/xdg"
+        std.sys.Fs.make_dir_all(base)?
+        std.sys.Fs.symlink(base, "$home/link")?
+        let target = opencode_target(.Global, home, home, base, "$home/link")
+        assert target.install(InstallOptions {})?.files.len() == 2
+        assert target.detect()?.already_configured
+        if std.sys.Fs.exists("$home/XDG")? {
+            let alias = opencode_target(.Global, home, home, base, "$home/XDG")
+            assert alias.install(InstallOptions {})?.files.len() == 2
+            assert target.detect()?.already_configured
+        }
+    }
+}

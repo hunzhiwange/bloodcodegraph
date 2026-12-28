@@ -1,0 +1,147 @@
+namespace bloodcodegraph.install
+
+pub struct EditorTarget {
+    pub id: TargetId
+    pub loc: Location
+    pub dir: str
+    priv cwd: str = ""
+    priv legacy: str = ""
+}
+
+// Inputs are supplied by the caller so detection and editing use the same environment.
+pub fn opencode_target(loc: Location, home: str, cwd: str, xdg_config_home: str, appdata: str) -> EditorTarget {
+    if loc == .Local { return EditorTarget { id: .Opencode, loc, dir: cwd.clone() } }
+    let base = if xdg_config_home.is_empty() { std.path.join(home, ".config") } else { xdg_config_home.clone() }
+    let legacy = if appdata.is_empty() { "" } else { std.path.join(appdata, "opencode") }
+    EditorTarget { id: .Opencode, loc, dir: std.path.join(base, "opencode"), legacy }
+}
+
+pub fn cursor_target(loc: Location, home: str, cwd: str) -> EditorTarget {
+    let base = if loc == .Local { cwd.clone() } else { home.clone() }
+    EditorTarget { id: .Cursor, loc, dir: std.path.join(base, ".cursor"), cwd: cwd.clone() }
+}
+
+pub fn EditorTarget.describe_paths(t: EditorTarget) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if t.id == .Cursor {
+        if t.loc == .Local && t.cwd.is_empty() { fail std.sys.io(.Invalid, "Cursor requires a working directory") }
+        let paths: Vec<str> = [std.path.join(t.dir, "mcp.json")]
+        if t.loc == .Local { paths.push(std.path.join(std.path.join(t.dir, "rules"), "bloodcodegraph.mdc")) }
+        return paths
+    }
+    let jsonc = std.path.join(t.dir, "opencode.jsonc")
+    let json = std.path.join(t.dir, "opencode.json")
+    let path = if std.sys.Fs.exists(jsonc)? || !std.sys.Fs.exists(json)? { jsonc } else { json }
+    [path, std.path.join(t.dir, "AGENTS.md")]
+}
+
+priv fn EditorTarget.wrapper(t: EditorTarget) -> str {
+    if t.id == .Cursor { "mcpServers" } else { "mcp" }
+}
+
+pub fn EditorTarget.detect(t: EditorTarget) -> DetectionResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    let paths = t.describe_paths()?
+    let installed = if t.id == .Opencode && t.loc == .Local { std.sys.Fs.exists(paths[0])? }
+        else { std.sys.Fs.exists(t.dir)? || (!t.legacy.is_empty() && std.sys.Fs.exists(t.legacy)?) }
+    DetectionResult { installed, already_configured: has_mcp_server(paths[0], t.wrapper())?, config_path: .Some(paths[0].clone()) }
+}
+
+priv fn EditorTarget.entry(t: EditorTarget) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError } {
+    if t.id == .Opencode {
+        return std.json.Value.parse(r#"{"type":"local","command":["bloodcodegraph","serve","--mcp"],"enabled":true}"#) ?? .Null
+    }
+    let path = if t.loc == .Global { r#"${workspaceFolder}"# }
+        else if std.path.is_abs_in(std.path.host_flavor(), t.cwd) { t.cwd.clone() }
+        else { std.sys.Fs.resolve(t.cwd)? }
+    let config = McpServerConfig {}
+    config.args.push("--path")
+    config.args.push(move path)
+    std.json.Value.parse(std.json.encode(config)) ?? .Null
+}
+
+priv const OPENCODE_SCHEMA: str = "https://opencode.ai/config.json"
+
+// Merge the schema and the server in memory before the single atomic write.
+priv fn with_opencode_schema(raw: str) -> str fails { std.sys.IoError } {
+    let clean = validated_object(raw)?
+    let root = object_span(clean, std.json.skip_ws(clean, 0))?
+    if root.fields.contains(r#"$schema"#) { return raw.clone() }
+    append_member(raw, root, r#"$schema"#, std.json.encode(OPENCODE_SCHEMA))?
+}
+
+pub fn EditorTarget.print_config(t: EditorTarget) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let paths = t.describe_paths()?
+    let snippet = mcp_json_snippet(t.wrapper(), t.entry()?)
+    if t.id == .Opencode { snippet = with_opencode_schema(snippet)? }
+    "# Add to ${paths[0]}\n\n$snippet\n"
+}
+
+priv fn write_opencode(path: str, entry: std.json.Value) -> FileWrite needs { std.sys.Fs } fails { std.sys.IoError } {
+    let before = read_config(path)?
+    let raw = before.clone() ?? ""
+    let source = if raw.trim().is_empty() { "{\n}\n" } else { raw.clone() }
+    let after = edit_server(with_opencode_schema(source)?, "mcp", .Some(entry.clone()), true)?
+    let _ = validated_object(after)?
+    save_change(path, before, after, false)?
+}
+
+priv fn EditorTarget.cleanup_legacy(t: EditorTarget, mut result: WriteResult) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if t.legacy.is_empty() || !std.sys.Fs.exists(t.legacy)? { return }
+    let legacy = std.sys.Fs.resolve(t.legacy)?
+    let active = std.sys.Fs.resolve(t.dir)?
+    if legacy == active { return }
+    // Case-insensitive volumes can resolve different spellings to the same directory.
+    if std.sys.Fs.exists(active)? && std.sys.Fs.stat(active)?.file_id() is .Some(id) &&
+        std.sys.Fs.stat(legacy)?.file_id() is .Some(other) && id == other { return }
+    for name in ["opencode.jsonc", "opencode.json"] {
+        let change = remove_mcp_server(std.path.join(t.legacy, name), "mcp")?
+        if change.action == .Removed { result.files.push(move change) }
+    }
+    let change = remove_instructions(std.path.join(t.legacy, "AGENTS.md"))?
+    if change.action == .Removed { result.files.push(move change) }
+}
+
+priv const CURSOR_HEADER: str = "---\ndescription: BloodCodeGraph MCP usage guide - when to use which tool\nalwaysApply: true\n---"
+
+priv fn cleanup_cursor(path: str) -> FileWrite needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = read_config(path)? ?? ""
+    let absent = FileWrite { path: path.clone(), action: .NotFound }
+    let change = if raw.contains(SECTION_START) && raw.contains(SECTION_END) {
+        remove_instructions(path)?
+    } else { absent }
+    let rest = if change.action == .Removed { read_config(path)? ?? "" } else { raw }
+    if rest.trim().replace("\r\n", "\n") == CURSOR_HEADER {
+        std.sys.Fs.remove(path)?
+        return FileWrite { path: path.clone(), action: .Removed }
+    }
+    change
+}
+
+pub fn EditorTarget.install(t: EditorTarget, opts: InstallOptions) -> WriteResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = opts
+    let paths = t.describe_paths()?
+    let result = WriteResult {}
+    if t.id == .Opencode {
+        result.files.push(write_opencode(paths[0], t.entry()?)?)
+        result.files.push(upsert_instructions(paths[1])?)
+        t.cleanup_legacy(mut result)?
+    } else {
+        result.files.push(upsert_mcp_server_under(paths[0], t.wrapper(), t.entry()?, true)?)
+        if t.loc == .Local {
+            let change = cleanup_cursor(paths[1])?
+            if change.action == .Removed { result.files.push(move change) }
+        }
+        result.notes = .Some(["Restart Cursor for MCP changes to take effect."])
+    }
+    result
+}
+
+pub fn EditorTarget.uninstall(t: EditorTarget) -> WriteResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    let paths = t.describe_paths()?
+    let result = WriteResult {}
+    result.files.push(remove_mcp_server(paths[0], t.wrapper())?)
+    if t.id == .Opencode {
+        result.files.push(remove_instructions(paths[1])?)
+        t.cleanup_legacy(mut result)?
+    } else if t.loc == .Local { result.files.push(cleanup_cursor(paths[1])?) }
+    result
+}
