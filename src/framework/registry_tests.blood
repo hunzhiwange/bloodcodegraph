@@ -1,0 +1,97 @@
+namespace bloodcodegraph.framework
+
+test "default resolver order, replacement and reset are local to one registry" {
+    let expected = ["laravel", "drupal", "express", "nestjs", "react", "svelte", "vue", "astro",
+        "django", "flask", "fastapi", "rails", "spring", "play", "go", "rust", "aspnet",
+        "swiftui", "uikit", "vapor", "swift-objc-bridge", "react-native-bridge", "expo-modules", "fabric-view"]
+    let rules = default_resolvers()
+    assert rules.names() == expected
+    for name in expected { assert rules.lookup(name) == .Some(name.clone()) }
+    assert rules.lookup("cargo-workspace") is .None
+    rules.register("express", "nestjs", .Some([.TypeScript]))
+    assert rules.names().len() == 24 && rules.names()[23] == "express"
+    assert rules.lookup("express") == .Some("nestjs")
+    assert default_resolvers().names() == expected
+    rules.reset_defaults()
+    assert rules.names() == expected && rules.lookup("express") == .Some("express")
+}
+
+test "mixed projects filter by language and detection snapshots stay isolated" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, DefaultHooks } {
+        let first = std.r#test.TempDir.new()?
+        defer first.close_quiet()
+        let second = std.r#test.TempDir.new()?
+        defer second.close_quiet()
+        let root = first.path()
+        std.sys.write_text("$root/package.json", r#"{"dependencies":{"express":"4","@nestjs/core":"10","vue":"3","svelte":"5"}}"#)?
+        std.sys.write_text("$root/requirements.txt", "django\nflask\n")?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_graph(root, "")?)
+        defer ctx.close()
+        let active = detect_frameworks(mut ctx)
+        assert active.applicable(.TypeScript) == ["express", "nestjs", "vue"]
+        assert active.applicable(.Svelte) == ["svelte", "vue"]
+        assert active.applicable(.Python) == ["vue", "django", "flask"]
+        assert active.claims_reference(.Python, "blog.urls")
+        assert !active.claims_reference(.JavaScript, "blog.urls")
+        let other = second.path()
+        std.sys.write_text("$other/Cargo.toml", "[workspace]\n")?
+        let ctx2 = bloodcodegraph.resolve.ResolutionContext.new(other, bloodcodegraph.db.open_graph(other, "")?)
+        defer ctx2.close()
+        let rust = detect_frameworks(mut ctx2)
+        assert rust.applicable(.Rust) == ["rust"]
+        assert rust.applicable(.TypeScript).is_empty() && rust.applicable(.Python).is_empty()
+        assert active.applicable(.Rust) == ["vue"]
+        assert active.post_extract(mut ctx)?.is_empty()
+    }
+}
+
+test "repeat extraction attaches one route and resolves its pending handler" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, DefaultHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let source = "function auth() {}\napp.get('/private', auth)"
+        server_fixture(db, root, "routes.js", source)?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let active = detect_frameworks(mut ctx)
+        assert active.applicable(.JavaScript) == ["express"]
+        let nodes: Vec<bloodcodegraph.model.Node> = []
+        let edges: Vec<bloodcodegraph.model.Edge> = []
+        for i in 0..2 {
+            let refs = active.append_file("routes.js", source, .JavaScript, "file:routes.js", mut nodes, mut edges)
+            assert nodes.len() == 1 && nodes[0].id == "route:routes.js:2:GET:/private"
+            assert edges.len() == 1 && edges[0].kind == .Contains
+            assert edges[0].source == "file:routes.js" && edges[0].target == nodes[0].id
+            assert edges[0].line == .Some(2) && edges[0].column == .Some(0)
+            assert refs.len() == 1 && refs[0].from_node_id == nodes[0].id && refs[0].reference_name == "auth"
+            let bound = active.resolve(refs[0], mut ctx)? ?? fail bloodcodegraph.db.bad_column(i.to_i32())
+            assert bound.target_node_id == ctx.get_nodes_by_name("auth")?[0].id && bound.confidence == 0.8
+        }
+    }
+}
+
+test "replacement dispatches by key across families and survives registry reset in a snapshot" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, DefaultHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.write_text("$root/Gemfile", "gem 'rails'")?
+        std.sys.write_text("$root/build.gradle", "implementation 'org.springframework.boot:spring-boot'")?
+        std.sys.write_text("$root/Package.swift", "import PackageDescription\n// dependencies\nlet package = \"vapor\"")?
+        std.sys.write_text("$root/package.json", r#"{"dependencies":{"react-native":"1","expo-modules-core":"1"}}"#)?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_graph(root, "")?)
+        defer ctx.close()
+        let rules = default_resolvers()
+        rules.register("express", "spring", .Some([.Kotlin]))
+        let active = rules.detect(mut ctx)
+        rules.reset_defaults()
+        assert active.applicable(.Ruby) == ["rails"]
+        assert active.applicable(.Swift) == ["vapor", "expo-modules"]
+        assert active.applicable(.TypeScript) == ["react", "react-native-bridge", "fabric-view"]
+        assert active.applicable(.Kotlin) == ["spring", "expo-modules", "fabric-view", "express"]
+        assert rules.detect(mut ctx).applicable(.Kotlin) == ["spring", "expo-modules", "fabric-view"]
+    }
+}

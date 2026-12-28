@@ -1,0 +1,139 @@
+namespace bloodcodegraph.framework
+
+// Keep the language filters owned by each module. Move the three out-of-order
+// registrations to their positions in RustCodeGraph's default_resolvers.
+priv fn move_last(mut registry: FrameworkRegistry, name: str) {
+    let rule = registry.rules.shift_remove(name) ?? return
+    registry.rules.insert(name.clone(), move rule)
+}
+
+pub fn default_resolvers() -> FrameworkRegistry {
+    let rules = FrameworkRegistry.new()
+    register_rails(mut rules)
+    register_server(mut rules)
+    register_client(mut rules)
+    move_last(mut rules, "vue")
+    move_last(mut rules, "astro")
+    register_pyweb(mut rules)
+    move_last(mut rules, "rails")
+    register_spring(mut rules)
+    register_backend(mut rules)
+    register_apple(mut rules)
+    register_mobile(mut rules)
+    move rules
+}
+
+pub fn FrameworkRegistry.reset_defaults(mut registry: FrameworkRegistry) {
+    registry = default_resolvers()
+}
+
+// Dispatch by implementation key, independent of the public registration name.
+priv enum Family { Rails, Server, Client, PyWeb, Spring, Backend, Apple, Mobile, Unknown }
+
+priv fn family(key: str) -> Family {
+    match key {
+        "laravel" | "drupal" | "rails" => .Rails,
+        "express" | "nestjs" => .Server,
+        "react" | "svelte" | "vue" | "astro" => .Client,
+        "django" | "flask" | "fastapi" => .PyWeb,
+        "spring" | "play" => .Spring,
+        "go" | "rust" | "aspnet" => .Backend,
+        "swiftui" | "uikit" | "vapor" | "swift-objc-bridge" => .Apple,
+        "react-native-bridge" | "expo-modules" | "fabric-view" => .Mobile,
+        _ => .Unknown
+    }
+}
+
+pub layer DefaultHooks: FrameworkHooks needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite } {
+    fn detect(key: str, mut ctx: bloodcodegraph.resolve.ResolutionContext) -> bool fails { bloodcodegraph.db.SqlError } {
+        match family(key) {
+            .Rails => provide { RailsHooks } { FrameworkHooks.detect(key, mut ctx)? },
+            .Server => provide { ServerHooks } { FrameworkHooks.detect(key, mut ctx)? },
+            .Client => provide { ClientHooks } { FrameworkHooks.detect(key, mut ctx)? },
+            .PyWeb => provide { PyWebHooks } { FrameworkHooks.detect(key, mut ctx)? },
+            .Spring => provide { SpringHooks } { FrameworkHooks.detect(key, mut ctx)? },
+            .Backend => provide { BackendHooks } { FrameworkHooks.detect(key, mut ctx)? },
+            .Apple => provide { AppleHooks } { FrameworkHooks.detect(key, mut ctx)? },
+            .Mobile => provide { MobileHooks } { FrameworkHooks.detect(key, mut ctx)? },
+            .Unknown => false
+        }
+    }
+
+    fn extract(key: str, path: str, source: str, language: bloodcodegraph.model.Language,
+        nodes: Vec<bloodcodegraph.model.Node>) -> bloodcodegraph.resolve.FrameworkExtractionResult {
+        match family(key) {
+            .Rails => provide { RailsHooks } { FrameworkHooks.extract(key, path, source, language, nodes) },
+            .Server => provide { ServerHooks } { FrameworkHooks.extract(key, path, source, language, nodes) },
+            .Client => provide { ClientHooks } { FrameworkHooks.extract(key, path, source, language, nodes) },
+            .PyWeb => provide { PyWebHooks } { FrameworkHooks.extract(key, path, source, language, nodes) },
+            .Spring => provide { SpringHooks } { FrameworkHooks.extract(key, path, source, language, nodes) },
+            .Backend => provide { BackendHooks } { FrameworkHooks.extract(key, path, source, language, nodes) },
+            .Apple => provide { AppleHooks } { FrameworkHooks.extract(key, path, source, language, nodes) },
+            .Mobile => provide { MobileHooks } { FrameworkHooks.extract(key, path, source, language, nodes) },
+            .Unknown => bloodcodegraph.resolve.FrameworkExtractionResult { nodes: [], references: [] }
+        }
+    }
+
+    fn claims_reference(key: str, name: str) -> bool {
+        match family(key) {
+            .Rails => provide { RailsHooks } { FrameworkHooks.claims_reference(key, name) },
+            .Server => provide { ServerHooks } { FrameworkHooks.claims_reference(key, name) },
+            .Client => provide { ClientHooks } { FrameworkHooks.claims_reference(key, name) },
+            .PyWeb => provide { PyWebHooks } { FrameworkHooks.claims_reference(key, name) },
+            .Spring => provide { SpringHooks } { FrameworkHooks.claims_reference(key, name) },
+            .Backend => provide { BackendHooks } { FrameworkHooks.claims_reference(key, name) },
+            .Apple => provide { AppleHooks } { FrameworkHooks.claims_reference(key, name) },
+            .Mobile => provide { MobileHooks } { FrameworkHooks.claims_reference(key, name) },
+            .Unknown => false
+        }
+    }
+
+    fn resolve(key: str, reference: bloodcodegraph.resolve.UnresolvedRef, mut ctx: bloodcodegraph.resolve.ResolutionContext)
+        -> Option<bloodcodegraph.resolve.ResolvedRef> fails { bloodcodegraph.db.SqlError } {
+        match family(key) {
+            .Rails => provide { RailsHooks } { FrameworkHooks.resolve(key, reference, mut ctx)? },
+            .Server => provide { ServerHooks } { FrameworkHooks.resolve(key, reference, mut ctx)? },
+            .Client => provide { ClientHooks } { FrameworkHooks.resolve(key, reference, mut ctx)? },
+            .PyWeb => provide { PyWebHooks } { FrameworkHooks.resolve(key, reference, mut ctx)? },
+            .Spring => provide { SpringHooks } { FrameworkHooks.resolve(key, reference, mut ctx)? },
+            .Backend => provide { BackendHooks } { FrameworkHooks.resolve(key, reference, mut ctx)? },
+            .Apple => provide { AppleHooks } { FrameworkHooks.resolve(key, reference, mut ctx)? },
+            .Mobile => provide { MobileHooks } { FrameworkHooks.resolve(key, reference, mut ctx)? },
+            .Unknown => .None
+        }
+    }
+
+    fn post_extract(key: str, mut ctx: bloodcodegraph.resolve.ResolutionContext)
+        -> Vec<bloodcodegraph.model.Node> fails { bloodcodegraph.db.SqlError } {
+        match family(key) {
+            .Rails => provide { RailsHooks } { FrameworkHooks.post_extract(key, mut ctx)? },
+            .Server => provide { ServerHooks } { FrameworkHooks.post_extract(key, mut ctx)? },
+            .Client => provide { ClientHooks } { FrameworkHooks.post_extract(key, mut ctx)? },
+            .PyWeb => provide { PyWebHooks } { FrameworkHooks.post_extract(key, mut ctx)? },
+            .Spring => provide { SpringHooks } { FrameworkHooks.post_extract(key, mut ctx)? },
+            .Backend => provide { BackendHooks } { FrameworkHooks.post_extract(key, mut ctx)? },
+            .Apple => provide { AppleHooks } { FrameworkHooks.post_extract(key, mut ctx)? },
+            .Mobile => provide { MobileHooks } { FrameworkHooks.post_extract(key, mut ctx)? },
+            .Unknown => []
+        }
+    }
+}
+
+pub fn detect_frameworks(mut ctx: bloodcodegraph.resolve.ResolutionContext) -> DetectedFrameworks
+    needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite } {
+    provide { DefaultHooks } { default_resolvers().detect(mut ctx) }
+}
+
+// Only newly appended nodes gain a file edge. Keep references even when
+// another resolver already supplied the node.
+pub fn DetectedFrameworks.append_file(active: DetectedFrameworks, path: str, source: str,
+    language: bloodcodegraph.model.Language, file_id: str, mut nodes: Vec<bloodcodegraph.model.Node>,
+    mut edges: Vec<bloodcodegraph.model.Edge>) -> Vec<bloodcodegraph.resolve.UnresolvedRef> needs { FrameworkHooks } {
+    let start = nodes.len()
+    let pending = active.extract(path, source, language, mut nodes)
+    for i in start..nodes.len() {
+        edges.push(bloodcodegraph.model.Edge { source: file_id.clone(), target: nodes[i].id.clone(),
+            kind: .Contains, line: .Some(nodes[i].start_line), column: .Some(0) })
+    }
+    move pending
+}
