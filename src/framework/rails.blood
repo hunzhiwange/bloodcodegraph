@@ -1,0 +1,438 @@
+namespace bloodcodegraph.framework
+
+pub fn register_rails(mut rules: FrameworkRegistry) {
+    rules.register("laravel", "laravel", .Some([.Php]))
+    rules.register("drupal", "drupal", .Some([.Php, .Yaml]))
+    rules.register("rails", "rails", .Some([.Ruby]))
+}
+
+pub layer RailsHooks: FrameworkHooks needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite } {
+    fn detect(key: str, mut ctx: bloodcodegraph.resolve.ResolutionContext) -> bool fails { bloodcodegraph.db.SqlError } {
+        if key == "laravel" { return ctx.file_exists("artisan") || ctx.file_exists("app/Http/Kernel.php") }
+        if key == "rails" {
+            let gems = ctx.read_file("Gemfile") ?? ""
+            return gems.contains("'rails'") || gems.contains("\"rails\"") || ctx.file_exists("config/application.rb")
+                || ctx.file_exists("app/controllers/application_controller.rb") || ctx.file_exists("config/routes.rb")
+        }
+        if key != "drupal" { return false }
+        let composer = ctx.read_file("composer.json") ?? ""
+        if composer.contains("\"drupal/") || (composer.contains("\"type\"") && composer.contains("drupal-")) { return true }
+        let info = false
+        let module_file = false
+        for path in ctx.get_all_files()? {
+            if path.ends_with(".info.yml") { info = true }
+            if path.ends_with(".routing.yml") || (drupal_file(path) && !path.ends_with(".inc")) { module_file = true }
+        }
+        info && module_file
+    }
+
+    fn claims_reference(key: str, name: str) -> bool {
+        if key == "drupal" {
+            if name.starts_with("hook_") || name.contains("\\") || name.contains("::") { return true }
+            let i = std.text.rfind(name, ":") ?? return false
+            return i > 0 && i + 1 < name.len()
+        }
+        let parts = name.split(if key == "rails" { "#" } else { "@" })
+        if parts.len() != 2 || parts[0].is_empty() || !mvc_ident(parts[1]) { return false }
+        key == "rails" || (key == "laravel" && parts[0].ends_with("Controller") && mvc_ident(parts[0]))
+    }
+
+    fn extract(key: str, path: str, source: str, language: bloodcodegraph.model.Language,
+        nodes: Vec<bloodcodegraph.model.Node>) -> bloodcodegraph.resolve.FrameworkExtractionResult {
+        let result = bloodcodegraph.resolve.FrameworkExtractionResult { nodes: [], references: [] }
+        if key == "laravel" && language == .Php && path.ends_with(".php") && source.contains("Route::") {
+            laravel_routes(path, bloodcodegraph.extract.strip_comments_for_regex(source, .Php), mut result)
+        } else if key == "rails" && language == .Ruby && path.ends_with(".rb") {
+            rails_routes(path, bloodcodegraph.extract.strip_comments_for_regex(source, .Ruby), mut result)
+        } else if key == "drupal" {
+            if language == .Yaml && path.ends_with(".routing.yml") { drupal_routes(path, source, mut result) }
+            if language == .Php && (drupal_file(path) || (path.ends_with(".php") && source.contains("Implements"))) {
+                drupal_hooks(path, source, nodes, mut result)
+            }
+        }
+        move result
+    }
+
+    fn resolve(key: str, reference: bloodcodegraph.resolve.UnresolvedRef, mut ctx: bloodcodegraph.resolve.ResolutionContext)
+        -> Option<bloodcodegraph.resolve.ResolvedRef> fails { bloodcodegraph.db.SqlError } {
+        if key == "drupal" { return drupal_bind(reference, mut ctx)? }
+        if key == "laravel" { return laravel_bind(reference, mut ctx)? }
+        if key == "rails" { return rails_bind(reference, mut ctx)? }
+        .None
+    }
+
+    fn post_extract(key: str, mut ctx: bloodcodegraph.resolve.ResolutionContext)
+        -> Vec<bloodcodegraph.model.Node> fails { bloodcodegraph.db.SqlError } { [] }
+}
+
+priv fn mvc_ident(s: str) -> bool {
+    if s.is_empty() || std.text.is_ascii_digit(s.byte(0)) { return false }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_alnum(s.byte(i)) && s.byte(i) != 95 { return false }
+    }
+    true
+}
+
+priv fn mvc_last(s: str, sep: str) -> str {
+    let parts = s.split(sep)
+    parts[parts.len() - 1].clone()
+}
+
+priv fn mvc_matches(pattern: str, source: str) -> Vec<regex.Captures> {
+    let matcher = regex.Matcher.compile(pattern, regex.CompileOptions { ucp: true, budget: .Runtime }) catch { regex.Refused { from: _, to: _, why: _ } => return [] }
+    matcher.captures_all(source)
+}
+
+priv fn mvc_reference(mut result: bloodcodegraph.resolve.FrameworkExtractionResult, node: bloodcodegraph.model.Node,
+    name: str, kind: bloodcodegraph.model.ReferenceKind) {
+    result.references.push(bloodcodegraph.resolve.UnresolvedRef { from_node_id: node.id.clone(),
+        reference_name: name.clone(), reference_kind: kind, line: node.start_line, column: 0,
+        file_path: node.file_path.clone(), language: node.language })
+}
+
+priv fn mvc_route(mut result: bloodcodegraph.resolve.FrameworkExtractionResult, path: str,
+    lang: bloodcodegraph.model.Language, line: u64, verb: str, key: str, display: str, handler: str) needs { std.sys.Clock } {
+    let node = route_node(path, lang, line, verb, key, std.sys.Clock.wall().ns / 1000000)
+    node.qualified_name = "$path::route:$key"
+    node.name = display.clone()
+    node.end_column = display.len()
+    if !handler.is_empty() {
+        mvc_reference(mut result, node, handler, if verb == "RESOURCE" { .Imports } else { .References })
+    }
+    result.nodes.push(move node)
+}
+
+priv fn laravel_handler(expr: str) -> str {
+    let value = expr.trim()
+    for pattern in [r"^\[\s*([A-Za-z_\\][\w\\]*)::class\s*,\s*['\x22]([^'\x22]+)['\x22]\s*\]",
+        r"^['\x22]([^'\x22@]+)@([^'\x22]+)['\x22]$", r"^([A-Za-z_\\][\w\\]*)::class"] {
+        for cap in mvc_matches(pattern, value) {
+            let ctrl = mvc_last(cap.text(value, 1) ?? "", "\\")
+            let method = cap.text(value, 2) ?? return ctrl
+            return "$ctrl@$method"
+        }
+    }
+    ""
+}
+
+priv fn laravel_routes(path: str, code: str, mut result: bloodcodegraph.resolve.FrameworkExtractionResult) needs { std.sys.Clock } {
+    let index = bloodcodegraph.model.LineIndex.new(code)
+    for pattern in [r"Route::(get|post|put|patch|delete|options|any)\s*\(\s*['\x22]([^'\x22]+)['\x22]\s*,\s*([^)]+)\)",
+        r"Route::(resource|apiResource)\s*\(\s*['\x22]([^'\x22]+)['\x22]\s*(?:,\s*([^)]+))?\)"] {
+        for cap in mvc_matches(pattern, code) {
+            let span = cap.get(0) ?? continue
+            let method = cap.text(code, 1) ?? continue
+            let url = cap.text(code, 2) ?? continue
+            let resource = method == "resource" || method == "apiResource"
+            let verb = if resource { "RESOURCE" } else { method.ascii_upper_str() }
+            let display = if resource { "resource:$url" } else { "$verb $url" }
+            mvc_route(mut result, path, .Php, index.position(span.lo).line, verb, url, display,
+                laravel_handler(cap.text(code, 3) ?? ""))
+        }
+    }
+}
+
+priv fn rails_plural(word: str) -> str {
+    if word.ends_with("y") {
+        let base = word[0..word.len() - 1].clone()
+        if !base.ends_with("a") && !base.ends_with("e") && !base.ends_with("i") && !base.ends_with("o") && !base.ends_with("u") {
+            return "${base}ies"
+        }
+    }
+    for suffix in ["s", "x", "z", "ch", "sh"] {
+        if word.ends_with(suffix) { return "${word}es" }
+    }
+    "${word}s"
+}
+
+priv fn rails_list(tail: str, key: str) -> Option<Vec<str>> {
+    let start = tail.find(key) ?? return .None
+    let options = tail[start..tail.len()].clone()
+    let left = options.find("[") ?? return .None
+    let list = options[left + 1..options.len()].clone()
+    let right = list.find("]") ?? return .None
+    let actions: Vec<str> = []
+    for item in list[0..right].clone().split(",") {
+        let token = item.trim()
+        let i: u64 = 0
+        while i < token.len() && token.byte(i) == 58 { i += 1 }
+        if i < token.len() { actions.push(token[i..token.len()].clone()) }
+    }
+    .Some(move actions)
+}
+
+priv fn rails_routes(path: str, code: str, mut result: bloodcodegraph.resolve.FrameworkExtractionResult) needs { std.sys.Clock } {
+    let index = bloodcodegraph.model.LineIndex.new(code)
+    let pattern = r"\b(get|post|put|patch|delete|match)\s+['\x22]([^'\x22]+)['\x22]\s*(?:,\s*to:\s*|=>\s*)['\x22]([^#'\x22]+#[^'\x22]+)['\x22]"
+    for cap in mvc_matches(pattern, code) {
+        let span = cap.get(0) ?? continue
+        let verb = (cap.text(code, 1) ?? "").ascii_upper_str()
+        let url = cap.text(code, 2) ?? continue
+        mvc_route(mut result, path, .Ruby, index.position(span.lo).line, verb, url, "$verb $url", cap.text(code, 3) ?? "")
+    }
+    for cap in mvc_matches(r"\b(resources?)\s+:(\w+)([^\n]*)", code) {
+        let span = cap.get(0) ?? continue
+        let plural = (cap.text(code, 1) ?? "") == "resources"
+        let name = cap.text(code, 2) ?? continue
+        let ctrl = if plural { name.clone() } else { rails_plural(name) }
+        let tail = cap.text(code, 3) ?? ""
+        let only = rails_list(tail, "only:")
+        let except = rails_list(tail, "except:") ?? []
+        for action in ["index", "create", "new", "show", "edit", "update", "destroy"] {
+            if !plural && action == "index" { continue }
+            if only is .Some(items) {
+                if !items.contains(action) { continue }
+            } else if except.contains(action) { continue }
+            let verb = match action { "create" => "POST", "update" => "PATCH", "destroy" => "DELETE", _ => "GET" }
+            let suffix = match action { "index" | "create" => "", "new" => "/new", "edit" => "/:id/edit", _ => "/:id" }
+            let handler = "$ctrl#$action"
+            mvc_route(mut result, path, .Ruby, index.position(span.lo).line, verb, handler, "$verb /$name$suffix", handler)
+        }
+    }
+}
+
+priv fn drupal_file(path: str) -> bool {
+    path.ends_with(".module") || path.ends_with(".install") || path.ends_with(".theme") || path.ends_with(".inc")
+}
+
+priv struct DrupalRoute {
+    priv key: str
+    priv line: u64
+    priv url: Option<str> = .None
+    priv methods: Vec<str> = []
+    priv handlers: Vec<str> = []
+}
+
+priv fn DrupalRoute.emit(route: DrupalRoute, path: str, mut result: bloodcodegraph.resolve.FrameworkExtractionResult)
+    needs { std.sys.Clock } {
+    let url = route.url ?? return
+    if route.line == 0 { return }
+    let line = route.line
+    let key = route.key
+    let methods = std.text.join(route.methods, ",")
+    let name = if methods.is_empty() { url.clone() } else { "$url [$methods]" }
+    let node = bloodcodegraph.model.Node { id: "route:$path:$line:$url", kind: .Route, name: name.clone(),
+        qualified_name: "$path::$key", file_path: path.clone(), language: .Yaml, start_line: line, end_line: line,
+        start_column: 0, end_column: name.len(), is_exported: .Some(true), updated_at: std.sys.Clock.wall().ns / 1000000 }
+    for handler in route.handlers { mvc_reference(mut result, node, handler, .References) }
+    result.nodes.push(move node)
+}
+
+priv fn drupal_routes(path: str, source: str, mut result: bloodcodegraph.resolve.FrameworkExtractionResult) needs { std.sys.Clock } {
+    let route = DrupalRoute { key: "", line: 0 }
+    let line: u64 = 0
+    for raw in source.split("\n") {
+        line += 1
+        let s = raw.trim()
+        if s.is_empty() || s.starts_with("#") { continue }
+        if s.ends_with(":") && !std.text.is_ascii_space(raw.byte(0)) {
+            route.emit(path, mut result)
+            route = DrupalRoute { key: s[0..s.len() - 1].clone(), line }
+            continue
+        }
+        let i = s.find(":") ?? continue
+        let key = s[0..i].clone()
+        let scalar = s[i + 1..s.len()].clone().split("#")[0].trim()
+        let value = std.text.trim_matches(std.text.trim_matches(scalar, "'"), "\"")
+        if key == "path" { route.url = .Some(value.clone()) }
+        else if key == "methods" {
+            route.methods = []
+            let list = std.text.trim_matches(std.text.trim_matches(value, "["), "]")
+            for item in list.split(",") {
+                if !item.trim().is_empty() { route.methods.push(item.trim().ascii_upper_str()) }
+            }
+        } else if key == "_controller" || key == "_form" || key == "_entity_form" ||
+            key == "_entity_list" || key == "_entity_view" { route.handlers.push(value.clone()) }
+    }
+    route.emit(path, mut result)
+}
+
+priv fn drupal_doc(code: str, offset: u64) -> Option<str> {
+    let end = offset
+    while end > 0 && std.text.is_ascii_space(code.byte(end - 1)) { end -= 1 }
+    if end < 4 || code[end - 2..end] != "*/" { return .None }
+    let start = std.text.rfind(code[0..end - 2], "/*") ?? return .None
+    let doc = code[start + 2..end - 2].clone()
+    if !doc.starts_with("*") { return .None }
+    for cap in mvc_matches(r"(?:@|\*\s+)Implements\s+(hook_\w+)\s*\(\)", doc) { return cap.text(doc, 1) }
+    .None
+}
+
+priv fn drupal_hooks(path: str, code: str, nodes: Vec<bloodcodegraph.model.Node>,
+    mut result: bloodcodegraph.resolve.FrameworkExtractionResult) {
+    let base = mvc_last(path, "/").split(".")[0].clone()
+    let prefix = "${base}_"
+    let functions = Map.new<str, u64>()
+    for i in 0..nodes.len() {
+        if nodes[i].kind != .Function || nodes[i].file_path != path { continue }
+        let name = nodes[i].name
+        let line = nodes[i].start_line
+        functions.insert("$name:$line", i)
+    }
+    let index = bloodcodegraph.model.LineIndex.new(code)
+    for cap in mvc_matches(r"(?m)^function\s+(\w+)\s*\(", code) {
+        let span = cap.get(0) ?? continue
+        let name = cap.text(code, 1) ?? continue
+        let line = index.position(span.lo).line
+        let i = functions.get("$name:$line") ?? continue
+        if drupal_doc(code, span.lo) is .Some(hook) {
+            mvc_reference(mut result, nodes[i], hook, .References)
+        } else if drupal_file(path) && !base.is_empty() && name.starts_with(prefix) && name.len() > prefix.len() {
+            mvc_reference(mut result, nodes[i], "hook_${name[prefix.len()..name.len()]}", .References)
+        }
+    }
+}
+
+priv fn mvc_bound(r: bloodcodegraph.resolve.UnresolvedRef, node: bloodcodegraph.model.Node, confidence: f64)
+    -> Option<bloodcodegraph.resolve.ResolvedRef> {
+    .Some(bloodcodegraph.resolve.ResolvedRef { original: r.clone(), target_node_id: node.id.clone(),
+        confidence, resolved_by: .Framework })
+}
+
+priv fn mvc_method(r: bloodcodegraph.resolve.UnresolvedRef, path: str, method: str,
+    mut ctx: bloodcodegraph.resolve.ResolutionContext) -> Option<bloodcodegraph.resolve.ResolvedRef>
+    needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let ruby = r.language == .Ruby
+    for node in ctx.get_nodes_in_file(path)? {
+        if node.name == method && (node.kind == .Method || (ruby && node.kind == .Function)) {
+            return mvc_bound(r, node, if ruby { 0.85 } else { 0.9 })
+        }
+    }
+    .None
+}
+
+priv fn drupal_bind(r: bloodcodegraph.resolve.UnresolvedRef, mut ctx: bloodcodegraph.resolve.ResolutionContext)
+    -> Option<bloodcodegraph.resolve.ResolvedRef> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let name = r.reference_name.clone()
+    let sep = if name.contains("::") { "::" } else { ":" }
+    if (try std.text.rfind(name, sep)) is .Ok(i) {
+        let cls = mvc_last(name[0..i].clone(), "\\")
+        for node in ctx.get_nodes_by_name(cls)? {
+            if node.kind != .Class { continue }
+            let method = mvc_method(r, node.file_path, name[i + sep.len()..name.len()].clone(), mut ctx)?
+            if method is .Some(_) { return move method }
+            return mvc_bound(r, node, 0.7)
+        }
+    } else if std.text.trim_matches(name, "\\").contains("\\") {
+        for node in ctx.get_nodes_by_name(mvc_last(name.trim(), "\\"))? {
+            if node.kind == .Class { return mvc_bound(r, node, 0.85) }
+        }
+    }
+    if name.starts_with("hook_") {
+        let suffix = name[4..name.len()].clone()
+        for node in ctx.get_nodes_by_kind(.Function)? {
+            if node.name.ends_with(suffix) && drupal_file(node.file_path) { return mvc_bound(r, node, 0.75) }
+        }
+    }
+    .None
+}
+
+priv fn mvc_controller(r: bloodcodegraph.resolve.UnresolvedRef, path: str, cls: str, action: str,
+    mut ctx: bloodcodegraph.resolve.ResolutionContext) -> Option<bloodcodegraph.resolve.ResolvedRef>
+    needs { std.sys.Fs, bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    if ctx.file_exists(path) {
+        let direct = mvc_method(r, path, action, mut ctx)?
+        if direct is .Some(_) { return move direct }
+    }
+    for node in ctx.get_nodes_by_name(cls)? {
+        if node.kind != .Class || (r.language == .Php && !node.file_path.contains("Controllers")) { continue }
+        let method = mvc_method(r, node.file_path, action, mut ctx)?
+        if method is .Some(_) { return move method }
+    }
+    .None
+}
+
+priv fn laravel_bind(r: bloodcodegraph.resolve.UnresolvedRef, mut ctx: bloodcodegraph.resolve.ResolutionContext)
+    -> Option<bloodcodegraph.resolve.ResolvedRef> needs { std.sys.Fs, bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let name = r.reference_name.clone()
+    let i = name.find("::") ?? name.len()
+    if i < name.len() {
+        if i == 0 || !std.text.is_ascii_upper(name.byte(0)) { return .None }
+        let cls = name[0..i].clone()
+        let method = name[i + 2..name.len()].clone()
+        // Facades are excluded from model lookup. Dynamic dispatch is handled separately.
+        for facade in ["Auth", "Cache", "Config", "DB", "Event", "File", "Gate", "Hash", "Log", "Mail", "Queue", "Redis",
+            "Request", "Response", "Route", "Session", "Storage", "URL", "Validator", "View"] {
+            if facade == cls { return .None }
+        }
+        for path in ["app/Models/$cls.php", "app/$cls.php"] {
+            if !ctx.file_exists(path) { continue }
+            let nodes = ctx.get_nodes_in_file(path)?
+            for node in nodes {
+                if node.kind == .Method && node.name == method { return mvc_bound(r, node, 0.85) }
+            }
+            for node in nodes {
+                if node.kind == .Class && node.name == cls { return mvc_bound(r, node, 0.85) }
+            }
+        }
+        return .None
+    }
+    let at = name.find("@") ?? return .None
+    let cls = name[0..at].clone()
+    if !cls.ends_with("Controller") { return .None }
+    mvc_controller(r, "app/Http/Controllers/$cls.php", cls, name[at + 1..name.len()].clone(), mut ctx)?
+}
+
+priv fn rails_class(r: bloodcodegraph.resolve.UnresolvedRef, snake: str, dirs: Vec<str>, fallback: str,
+    kind: bloodcodegraph.model.NodeKind, score: f64, mut ctx: bloodcodegraph.resolve.ResolutionContext)
+    -> Option<bloodcodegraph.resolve.ResolvedRef> needs { std.sys.Fs, bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    for dir in dirs {
+        let path = "app/$dir/$snake.rb"
+        if !ctx.file_exists(path) { continue }
+        for node in ctx.get_nodes_in_file(path)? {
+            if node.kind == kind && node.name == r.reference_name { return mvc_bound(r, node, score) }
+        }
+    }
+    if !fallback.is_empty() {
+        for node in ctx.get_nodes_by_name(r.reference_name)? {
+            if node.kind == kind && node.file_path.contains(fallback) { return mvc_bound(r, node, score) }
+        }
+    }
+    .None
+}
+
+priv fn rails_bind(r: bloodcodegraph.resolve.UnresolvedRef, mut ctx: bloodcodegraph.resolve.ResolutionContext)
+    -> Option<bloodcodegraph.resolve.ResolvedRef> needs { std.sys.Fs, bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let name = r.reference_name.clone()
+    if name.is_empty() { return .None }
+    let hash = name.find("#") ?? name.len()
+    if hash < name.len() {
+        let ctrl = name[0..hash].clone()
+        let parts: Vec<str> = []
+        for part in mvc_last(ctrl, "/").split("_") {
+            if part.is_empty() { continue }
+            if part.byte(0) >= 128 { parts.push(part.clone()) }
+            else {
+                parts.push(part[0..1].clone().ascii_upper_str())
+                parts.push(part[1..part.len()].clone())
+            }
+        }
+        parts.push("Controller")
+        return mvc_controller(r, "app/controllers/${ctrl}_controller.rb",
+            std.text.join(parts, ""), name[hash + 1..name.len()].clone(), mut ctx)?
+    }
+    let pascal = std.text.is_ascii_upper(name.byte(0))
+    let pieces: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..name.len() {
+        if !std.text.is_ascii_alpha(name.byte(i)) { pascal = false }
+        if i > 0 && std.text.is_ascii_upper(name.byte(i)) {
+            pieces.push(name[start..i].clone())
+            start = i
+        }
+    }
+    pieces.push(name[start..name.len()].clone())
+    let snake = std.text.join(pieces, "_").ascii_lower_str()
+    if pascal {
+        let model = rails_class(r, snake, ["models", "models/concerns"], "app/models/", .Class, 0.8, mut ctx)?
+        if model is .Some(_) { return move model }
+    }
+    if name.ends_with("Controller") {
+        return rails_class(r, snake, ["controllers", "controllers/api", "controllers/api/v1"], "controllers/", .Class, 0.85, mut ctx)?
+    }
+    if name.ends_with("Helper") { return rails_class(r, snake, ["helpers"], "", .Module, 0.8, mut ctx)? }
+    if name.ends_with("Service") || name.ends_with("Job") {
+        return rails_class(r, snake, ["services", "jobs", "workers"], "", .Class, 0.8, mut ctx)?
+    }
+    .None
+}

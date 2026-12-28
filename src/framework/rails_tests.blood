@@ -1,0 +1,187 @@
+namespace bloodcodegraph.framework
+
+priv fn mvc_rules() -> FrameworkRegistry {
+    let rules = FrameworkRegistry.new()
+    register_rails(mut rules)
+    move rules
+}
+
+priv fn mvc_file(db: bloodcodegraph.db.Connection, root: str, path: str, source: str)
+    needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { std.sys.IoError, bloodcodegraph.db.SqlError } {
+    let dir = std.path.parent(path) ?? ""
+    std.sys.Fs.make_dir_all("$root/$dir")?
+    std.sys.write_text("$root/$path", source)?
+    let ruby = path.ends_with(".rb")
+    let result = if ruby { bloodcodegraph.extract.extract_ruby(path, source) }
+        else { bloodcodegraph.extract.extract_php(path, source) }
+    assert result.errors.is_empty()
+    db.upsert_file(bloodcodegraph.model.FileRecord { path: path.clone(), content_hash: source.clone(),
+        language: if ruby { .Ruby } else { .Php }, size: source.len(), modified_at: 1, indexed_at: 1,
+        node_count: result.nodes.len() })?
+    for node in result.nodes { db.insert_node(node)? }
+}
+
+test "unmarked project ignores framework syntax" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, RailsHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, move db)
+        defer ctx.close()
+        let active = mvc_rules().detect(mut ctx)
+        assert active.applicable(.Php).is_empty() && active.applicable(.Ruby).is_empty()
+        let nodes: Vec<bloodcodegraph.model.Node> = []
+        assert active.extract("x.routing.yml", "page:\n  path: /x", .Yaml, mut nodes).is_empty()
+        assert nodes.is_empty()
+    }
+}
+
+test "Laravel controller paths, resource imports and facade exclusions" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, RailsHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.write_text("$root/artisan", "")?
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let path = "app/Http/Controllers/UserController.php"
+        let code = "<?php class UserController { public function show() {} }"
+        mvc_file(db, root, "other/UserController.php", code)?
+        mvc_file(db, root, path, code)?
+        mvc_file(db, root, "app/Models/User.php", "<?php class User { public function find() {} }")?
+        mvc_file(db, root, "app/Models/Auth.php", "<?php class Auth {}")?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let active = mvc_rules().detect(mut ctx)
+        assert active.applicable(.Php) == ["laravel"]
+        let nodes: Vec<bloodcodegraph.model.Node> = []
+        let source = "// Route::get('/bad', 'BadController@show');\nRoute::get('/u', [App\\UserController::class, 'show']);\nRoute::post('/u', 'UserController@save');\nRoute::apiResource('users', UserController::class);"
+        let refs = active.extract("web.php", source, .Php, mut nodes)
+        assert nodes.len() == 3 && refs.len() == 3
+        assert nodes[0].id == "route:web.php:2:GET:/u" && nodes[0].qualified_name == "web.php::route:/u"
+        assert refs[0].reference_name == "UserController@show" && refs[0].line == 2
+        assert refs[1].reference_name == "UserController@save"
+        assert refs[2].reference_kind == .Imports && refs[2].reference_name == "UserController"
+        assert nodes[2].name == "resource:users" && refs[2].from_node_id == nodes[2].id
+        assert active.claims_reference(.Php, refs[0].reference_name)
+        let target = active.resolve(refs[0], mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
+        let method = ctx.get_node_by_id(target.target_node_id)? ?? fail bloodcodegraph.db.bad_column(0)
+        assert method.file_path == path && method.name == "show" && target.confidence == 0.9
+        let ref = refs[0].clone()
+        ref.reference_name = "Auth::find"
+        assert active.resolve(ref, mut ctx)? is .None
+        ref.reference_name = "User::find"
+        let model = active.resolve(ref, mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
+        assert model.target_node_id == ctx.get_nodes_by_name("find")?[0].id && model.confidence == 0.85
+    }
+}
+
+test "Rails prioritizes namespaced controllers and filters REST actions" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, RailsHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.write_text("$root/Gemfile", "gem 'rails'")?
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let path = "app/controllers/admin/users_controller.rb"
+        let code = "class UsersController\n  def show\n  end\nend"
+        mvc_file(db, root, "app/controllers/users_controller.rb", code)?
+        mvc_file(db, root, path, code)?
+        mvc_file(db, root, "app/jobs/send_job.rb", "class SendJob\nend")?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let active = mvc_rules().detect(mut ctx)
+        assert active.applicable(.Ruby) == ["rails"]
+        let nodes: Vec<bloodcodegraph.model.Node> = []
+        let source = "# resources :bad\nget '/u', to: 'admin/users#show'\npost '/u' => 'users#create'\nresources :users, only: [:update, :index]\nresource :category, except: [:create,:new,:edit,:update,:destroy]"
+        let refs = active.extract("routes.rb", source, .Ruby, mut nodes)
+        assert nodes.len() == 5 && refs.len() == 5
+        assert nodes[0].id == "route:routes.rb:2:GET:/u" && refs[0].reference_name == "admin/users#show"
+        assert refs[1].reference_name == "users#create" && refs[1].line == 3
+        assert nodes[2].id == "route:routes.rb:4:GET:users#index"
+        assert nodes[3].name == "PATCH /users/:id"
+        assert nodes[4].qualified_name == "routes.rb::route:categories#show" && nodes[4].name == "GET /category/:id"
+        assert active.claims_reference(.Ruby, refs[0].reference_name)
+        let target = active.resolve(refs[0], mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
+        let method = ctx.get_node_by_id(target.target_node_id)? ?? fail bloodcodegraph.db.bad_column(0)
+        assert method.file_path == path && method.name == "show" && target.confidence == 0.85
+        let ref = refs[0].clone()
+        ref.reference_name = "SendJob"
+        let job = active.resolve(ref, mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
+        assert job.target_node_id == ctx.get_nodes_by_name("SendJob")?[0].id && job.confidence == 0.8
+    }
+}
+
+test "Drupal named YAML routes and hooks bind indexed PHP declarations" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, RailsHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.write_text("$root/composer.json", "{\"require\":{\"drupal/core\":\"*\"}}")?
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let code = "<?php class PageController { public function show() {} }"
+        mvc_file(db, root, "a.php", code)?
+        mvc_file(db, root, "b.php", code)?
+        mvc_file(db, root, "form.php", "<?php class PageForm {}")?
+        let php = "<?php\n/** Implements hook_init(). */\nfunction demo_other() {}\nfunction demo_init() {}\n/*\nfunction demo_fake() {}\n*/"
+        mvc_file(db, root, "demo.module", php)?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let active = mvc_rules().detect(mut ctx)
+        assert active.applicable(.Php) == ["drupal"] && active.applicable(.Yaml) == ["drupal"]
+        let nodes: Vec<bloodcodegraph.model.Node> = []
+        let source = "# fake:\ndemo.page:\n  path: '/page'\n  methods: [get, post]\n  defaults:\n    _controller: '\\Drupal\\PageController::show'\n    # _form: Fake\ndemo.edit:\n  path: /edit\n  _form: '\\Drupal\\PageForm'\n  _entity_view: node.full"
+        let refs = active.extract("demo.routing.yml", source, .Yaml, mut nodes)
+        assert nodes.len() == 2 && refs.len() == 3
+        assert nodes[0].id == "route:demo.routing.yml:2:/page" && nodes[0].name == "/page [GET,POST]"
+        assert nodes[1].qualified_name == "demo.routing.yml::demo.edit" && refs[1].line == 8
+        assert refs[0].reference_name == "\\Drupal\\PageController::show" && refs[0].from_node_id == nodes[0].id
+        assert active.claims_reference(.Yaml, refs[0].reference_name) && !active.claims_reference(.Yaml, "node.full")
+        let target = active.resolve(refs[0], mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
+        let method = ctx.get_node_by_id(target.target_node_id)? ?? fail bloodcodegraph.db.bad_column(0)
+        assert method.file_path == ctx.get_nodes_by_name("PageController")?[0].file_path && method.name == "show"
+        let form = active.resolve(refs[1], mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
+        assert form.target_node_id == ctx.get_nodes_by_name("PageForm")?[0].id && form.confidence == 0.85
+        let decls = ctx.get_nodes_in_file("demo.module")?
+        let hooks = active.extract("demo.module", php, .Php, mut decls)
+        assert hooks.len() == 2 && hooks[0].reference_name == "hook_init" && hooks[1].reference_name == "hook_init"
+        assert hooks[0].from_node_id == ctx.get_nodes_by_name("demo_other")?[0].id && hooks[0].line == 3
+        let hook = active.resolve(hooks[0], mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
+        assert hook.target_node_id == hooks[1].from_node_id && hook.confidence == 0.75
+    }
+}
+
+test "Drupal requires paired markers and resolves service handlers with class fallback" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, RailsHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        mvc_file(db, root, "Page.php", "<?php class Page { public function load() {} }")?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let source = "example.home:\n  path: /home\n  _controller: Page:load\nexample.missing:\n  path: /missing\n  _controller: Page::unknown"
+        for path in ["example.info.yml", "example.routing.yml"] {
+            let content = if path.ends_with(".info.yml") { "type: module" } else { source.clone() }
+            std.sys.write_text("$root/$path", content)?
+            db.upsert_file(bloodcodegraph.model.FileRecord { path: path.clone(), content_hash: content.clone(),
+                language: .Yaml, size: content.len(), modified_at: 1, indexed_at: 1, node_count: 0 })?
+            if path.ends_with(".info.yml") { assert mvc_rules().detect(mut ctx).applicable(.Yaml).is_empty() }
+        }
+        let active = mvc_rules().detect(mut ctx)
+        assert active.applicable(.Yaml) == ["drupal"]
+        let nodes: Vec<bloodcodegraph.model.Node> = []
+        let refs = active.extract("example.routing.yml", source, .Yaml, mut nodes)
+        assert refs.len() == 2 && active.claims_reference(.Yaml, "Page:load")
+        let method = active.resolve(refs[0], mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
+        let cls = active.resolve(refs[1], mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
+        assert method.target_node_id == ctx.get_nodes_by_name("load")?[0].id && method.confidence == 0.9
+        assert cls.target_node_id == ctx.get_nodes_by_name("Page")?[0].id && cls.confidence == 0.7
+        assert active.extract("example.module", "function example_init() {}", .Php, mut nodes).is_empty()
+    }
+}
