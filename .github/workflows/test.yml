@@ -16,9 +16,25 @@ jobs:
       BLOOD_NO_VERDICT_CACHE: '1'
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: true
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+      - name: Check grammar submodules against the lock
+        run: |
+          set -eu
+          while read -r kind name rev url rest; do
+            [ "$kind" = vendor ] || continue
+            echo "Checking vendor/$name at $rev"
+            test "$(git -C "vendor/$name" rev-parse HEAD)" = "$rev"
+            test "$(git config -f .gitmodules --get "submodule.vendor/$name.url")" = "$url"
+          done < tools/grammars.lock
       - name: Restore locked local inputs
         run: |
           set -eu
+          unset BLOODCODEGRAPH_GRAMMAR_CACHE BLOODCODEGRAPH_GRAMMAR_VENDOR
           blood --version | grep -F '0.0.23'
           mkdir -p target
           cp "$BCG_INPUTS/blood-6397dbfa7800c6ea624bf0cdf3f4ba4e861b9e18.tar" "$BCG_INPUTS/libsqlite3-sys-0.35.0.crate" target/
@@ -33,6 +49,7 @@ jobs:
           if [ "$RUNNER_OS" = macOS ]; then export MACOSX_DEPLOYMENT_TARGET=15.0; fi
           blood run bcgprep.main -- grammars
           blood check src tools
+          blood test --engine native tools/grammars_tests.blood tools/parsers_tests.blood
       - name: Build and test native delivery
         run: |
           set -eu

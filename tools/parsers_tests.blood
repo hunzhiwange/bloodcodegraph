@@ -13,13 +13,14 @@ test "native registry matches RustCodeGraph with one auxiliary CFScript grammar"
     }
 }
 
+@timeout(ms: 180_000)
 test "damaged CFScript scanner invalidates previous success before compilation" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("parser-input")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = std.r#test.TempDir.path(tmp)
-        let cache = std.sys.Env.var("BLOODCODEGRAPH_GRAMMAR_CACHE") ?? "../rustcodegraph/.grammar-build"
-        assert bcgprep.prepare_grammars(cache, root) == ""
+        let cache = std.sys.Env.var("BLOODCODEGRAPH_GRAMMAR_CACHE") ?? ""
+        assert bcgprep.stage_grammars(cache, root) == ""
         std.sys.write_text("$root/cfml/cfscript/src/scanner.c", "broken")?
         std.sys.Fs.make_dir_all("$root/out")?
         std.sys.write_text("$root/out/.prepared", "stale")?

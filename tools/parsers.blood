@@ -69,12 +69,7 @@ pub fn build_parsers(out: str, cache: str) needs { std.sys.Fs, std.sys.Process, 
     let sources = std.r#test.TempDir.with_prefix("grammar-vendor")?
     defer std.r#test.TempDir.close_quiet(move sources)
     let vendor = std.r#test.TempDir.path(sources)
-    if cache.is_empty() {
-        let src = std.sys.Env.var("BLOODCODEGRAPH_GRAMMAR_VENDOR") ?? "../rustcodegraph/vendor"
-        require_sources(generate_grammars(src, std.sys.Env.var("BLOODCODEGRAPH_TREE_SITTER") ?? "", vendor))?
-    } else {
-        require_sources(prepare_grammars(cache, vendor))?
-    }
+    require_sources(stage_grammars(cache, vendor))?
     require_sources(check_grammars(vendor))?
     std.sys.Fs.make_dir_all("$stage/packages")?
     stage_packages("$stage/packages")?
@@ -91,7 +86,7 @@ pub fn build_parsers(out: str, cache: str) needs { std.sys.Fs, std.sys.Process, 
 pub fn prepare_parsers() -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     let target = grammar_command(".", "cc", ["-dumpmachine"])?.trim()
     let out = "target/grammars/$target"
-    let cache = std.sys.Env.var("BLOODCODEGRAPH_GRAMMAR_CACHE") ?? "../rustcodegraph/.grammar-build"
+    let cache = std.sys.Env.var("BLOODCODEGRAPH_GRAMMAR_CACHE") ?? ""
     // Blood requires package-local library paths, independent of the host triple.
     let link = "src/native/grammars"
     std.sys.Fs.make_dir_all(link)?

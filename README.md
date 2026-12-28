@@ -50,7 +50,7 @@ bloodcodegraph serve --mcp --no-watch -p "$project"
 
 1. 按 [Blood 包恢复](docs/dependencies.md) 将锁定 tar 放入 target，执行其中的“空缓存自举”。缺少 pkg 时直接运行工作区命令会装载失败。
 2. 将 [SQLite 归档](docs/sqlite.md) libsqlite3-sys-0.35.0.crate 放入 target。缺省位置没有文件时会尝试联网，离线时可显式指定 BLOODCODEGRAPH_SQLITE_ARCHIVE。
-3. 按 [语法输入](docs/grammars.md) 和 [原生构建](docs/native-build.md) 设置 BLOODCODEGRAPH_GRAMMAR_REGISTRY、BLOODCODEGRAPH_GRAMMAR_NIX、BLOODCODEGRAPH_GRAMMAR_CACHE，分别指向解包根、固定 Nix 检出和带指纹的语法缓存。也可按说明从锁定 vendor 重建。校验失败请恢复原始输入。
+3. 联网时运行 `git -c core.autocrlf=false submodule update --init`，检出 `vendor/` 下的 7 个语法仓库。准备 Node.js 18+ 和 Tree-sitter CLI 0.25.10，按[语法输入](docs/grammars.md)准备注册表包及 Nix 源码。默认从本仓库子模块生成语法，无需 RustCodeGraph。已有校验过的预生成缓存时，可按[原生构建](docs/native-build.md)指定缓存路径。
 
 ```sh
 (
@@ -80,4 +80,4 @@ dist 只打包本机可执行文件、文档和许可证，拒绝覆盖 target/d
 | Linux | 尚无本次原生运行记录 |
 | Windows | 尚未实测。Blood 支持为实验状态，SQLite 探测与目录交换仍有限制。程序名使用 bloodcodegraph.exe，端口占用需在 Windows 验证 |
 
-手动 CI 使用带 blood-0.0.23 标签的自托管原生运行器。仅运行可信分支，预装 Bash、Blood 和上述工具，设置三个语法变量及 BCG_INPUTS（含两个归档的绝对目录）。检查不上传制品。差分范围见 [对照记录](docs/parity.md)。
+手动 CI 使用带 blood-0.0.23 标签的自托管原生运行器。仅运行可信分支，预装 Bash、Blood 和上述工具，设置 `BCG_INPUTS`（含两个归档的绝对目录）。运行器需提供 CLI 及注册表和 Nix 输入。CI 直接检出子模块并从源码重建，忽略外部 vendor 和语法缓存路径。检查不上传制品。差分范围见 [对照记录](docs/parity.md)。

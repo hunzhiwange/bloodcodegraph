@@ -2,6 +2,8 @@
 
 在[工作区](build.md)根目录使用 Blood 0.0.23、支持 C11 和 GNU11 的 `cc` 及 `ar`。探测程序需要在本机运行。当前已验证 Apple Silicon macOS。
 
+首次使用先按[语法输入](grammars.md)初始化 7 个子模块并准备 Tree-sitter CLI、注册表包和 Nix。默认从 `vendor/` 重建，在系统临时目录内应用补丁，不改动子模块。
+
 ```sh
 set -eu
 export BLOOD_NO_VERDICT_CACHE=1
@@ -16,16 +18,15 @@ Blood 清单的库搜索目录须位于包内。准备命令会将当前目标�
 
 ## 离线输入
 
-默认读取相邻基准的 `.grammar-build`、Cargo 注册表解包目录和固定的 Nix 检出目录。无需 Rust 可执行文件。独立构建按[原生输入](grammars.md)恢复源码、补丁及许可证，再指定路径。多个注册表共存时请明确选择包含全部锁定包的目录。
+注册表包和固定提交的 Nix 默认从本机 Cargo 缓存读取，无需 Rust 可执行文件。也可单独解包并指定以下路径。多个注册表共存时请明确选择包含全部锁定包的目录。
 
 ```sh
 export BLOODCODEGRAPH_GRAMMAR_REGISTRY=/path/to/unpacked-crates
 export BLOODCODEGRAPH_GRAMMAR_NIX=/path/to/tree-sitter-nix
-export BLOODCODEGRAPH_GRAMMAR_CACHE=/path/to/.grammar-build
 "$BLOOD" run bcgprep.main -- grammars
 ```
 
-没有预生成缓存时，将 `BLOODCODEGRAPH_GRAMMAR_CACHE` 显式设为空串，设置 `BLOODCODEGRAPH_GRAMMAR_VENDOR` 和 `BLOODCODEGRAPH_TREE_SITTER`，再运行同一准备命令。此模式在系统临时目录重建补丁产物。破坏性测试需要已准备的缓存副本作为输入。
+如需跳过生成，可将 `BLOODCODEGRAPH_GRAMMAR_CACHE` 设为 `generate_grammars` 生成的完整目录。此缓存仅替代 7 个子模块的生成步骤，仍需注册表和 Nix 输入。缓存缺失或损坏会使构建失败。取消设置或设为空串即可恢复源码构建。需要使用独立源码目录时设置 `BLOODCODEGRAPH_GRAMMAR_VENDOR`。
 
 ## 链接与验收
 

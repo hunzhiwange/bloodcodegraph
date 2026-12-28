@@ -1,4 +1,3 @@
-baseline https://github.com/hunzhiwange/rustcodegraph d27ec27940225d253312b2c6df5116aa622c4e27 MIT
 generator tree-sitter-cli 0.25.10 da6fe9beb4f7f67beb75914ca8e0d48ae48d6406 MIT
 codegraph 15483713763f344ff30fb7df92bcf091c7bd9758 MIT LICENSE-CodeGraph
 patch e6d98f98c666bebe065ac2492a0a19232cc318d4d67bac3ca42ffb77bacc8809 LICENSE-CodeGraph

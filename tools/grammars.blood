@@ -1,7 +1,7 @@
 namespace bcgprep
 
 // Authenticate the file inventory before using any of its paths, including on cache hits.
-priv const GRAMMAR_LOCK: str = "f92d76784e2cfd5a46a54cb6230edf35cecfb5e0b8ad4a322d8f66c23aac8d17"
+priv const GRAMMAR_LOCK: str = "63bbf7bd335fc865843dd44f7fc46d314d751b80b9ed4053e5141235e8536d11"
 
 priv fn grammar_manifest() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
     let data = std.sys.Fs.read("tools/grammars.lock")?
@@ -143,6 +143,12 @@ priv fn stage_vendor(lines: Vec<str>, vendor: str, out: str)
     needs { std.sys.Fs } fails { std.sys.IoError } {
     for line in lines {
         let f = line.split(" ")
+        if f[0] == "vendor" && vendor == "vendor" {
+            let dir = "$vendor/${f[1]}"
+            if !std.sys.Fs.exists(dir)? || std.sys.Fs.list(dir)?.is_empty() {
+                fail std.sys.io(.Invalid, "missing $dir: run git submodule update --init")
+            }
+        }
         if f[0] != "unit" && f[0] != "raw" { continue }
         let path = f[2]
         let name = path.split("/")[0]
@@ -163,6 +169,13 @@ priv fn stage_vendor(lines: Vec<str>, vendor: str, out: str)
             grammar_file("$src/$file", "$out/$path", f[1], false)?
         }
     }
+}
+
+/// An explicitly selected cache must pass verification. Never fall back on a bad cache.
+pub fn stage_grammars(cache: str, out: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if !cache.is_empty() { return prepare_grammars(cache, out) }
+    let vendor = std.sys.Env.var("BLOODCODEGRAPH_GRAMMAR_VENDOR") ?? "vendor"
+    generate_grammars(vendor, std.sys.Env.var("BLOODCODEGRAPH_TREE_SITTER") ?? "", out)
 }
 
 /// Use an empty system TempDir outside a Git checkout. No fetch or submodule update.

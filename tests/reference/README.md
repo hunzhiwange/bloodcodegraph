@@ -4,11 +4,10 @@
 
 ## 回放
 
-在仓库根核对基准。使用与该提交对应的干净构建。
+仅手工重新采样时需要与上述提交对应的干净构建。将 `REF` 设为基准可执行文件的绝对路径，日常构建和测试无需此文件。
 
 ```sh
-export REF="$PWD/../rustcodegraph/target-dir/debug/rustcodegraph"
-test "$(git -C ../rustcodegraph rev-parse HEAD)" = d27ec27940225d253312b2c6df5116aa622c4e27
+test -x "$REF"
 test "$("$REF" --version)" = 2.9.13
 unset RUSTCODEGRAPH_DIR
 ```
