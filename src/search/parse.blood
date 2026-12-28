@@ -1,0 +1,136 @@
+namespace bloodcodegraph.search
+
+/// Each filter family is an OR group. Bind values separately from MATCH.
+pub struct ParsedQuery {
+    pub text: str = ""
+    pub kinds: Vec<bloodcodegraph.model.NodeKind> = []
+    pub languages: Vec<bloodcodegraph.model.Language> = []
+    pub path_filters: Vec<str> = []
+    pub name_filters: Vec<str> = []
+}
+
+pub fn ParsedQuery.has_filters(q: ParsedQuery) -> bool {
+    !q.kinds.is_empty() || !q.languages.is_empty() ||
+        !q.path_filters.is_empty() || !q.name_filters.is_empty()
+}
+
+/// Call after merging any explicit kind and language options.
+pub fn ParsedQuery.is_filtered_listing(q: ParsedQuery) -> bool {
+    q.text.is_empty() && q.has_filters()
+}
+
+priv fn take_filter(mut q: ParsedQuery, token: str) -> bool {
+    let colon = token.find(":") ?? 0
+    if colon == 0 || colon + 1 == token.len() { return false }
+    let key = std.text.ascii_lower_str(token[0..colon].clone())
+    let raw = token[colon + 1..token.len()].clone()
+    let value = if raw.len() >= 2 && raw.starts_with("\"") && raw.ends_with("\"") {
+        raw[1..raw.len() - 1].clone()
+    } else { raw.clone() }
+    if value.is_empty() { return false }
+    match key {
+        "kind" => {
+            let kind = bloodcodegraph.model.NodeKind.from_key(value) catch { std.json.Bad {} => return false }
+            q.kinds.push(kind)
+        },
+        "lang" | "language" => {
+            let lang = bloodcodegraph.model.Language.from_key(std.text.ascii_lower_str(value)) catch { std.json.Bad {} => return false }
+            q.languages.push(lang)
+        },
+        "path" => q.path_filters.push(move value),
+        "name" => q.name_filters.push(move value),
+        _ => return false,
+    }
+    true
+}
+
+// Quotes only group whitespace during field parsing. A dangling quote
+// consumes the rest of the input, including any subsequent field prefixes.
+priv fn words(raw: str, group_quotes: bool, fts: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let quoted = false
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        let d = std.text.decode_char(raw, i)
+        if group_quotes && d.c == '"' { quoted = !quoted }
+        let reserved = fts && (d.c == 0 || "'\"*():^".contains(raw[i..i + d.len]))
+        if !quoted && (std.text.is_whitespace(d.c) || reserved) {
+            if start < i { out.push(raw[start..i].clone()) }
+            start = i + d.len
+        }
+        i += d.len
+    }
+    if start < i { out.push(raw[start..i].clone()) }
+    out
+}
+
+pub fn parse_query(raw: str) -> ParsedQuery {
+    let q = ParsedQuery {}
+    for token in words(raw, true, false) {
+        if !take_filter(mut q, token) {
+            if !q.text.is_empty() { q.text.push(" ") }
+            q.text.push(token)
+        }
+    }
+    // Only an unfinished quote can leave trailing whitespace.
+    let end = q.text.len()
+    while end > 0 {
+        let i = std.text.char_start_before(q.text, end)
+        if !std.text.is_whitespace(std.text.decode_char(q.text, i).c) { break }
+        end = i
+    }
+    if end < q.text.len() { q.text = q.text[0..end].clone() }
+    q
+}
+
+pub fn ParsedQuery.exact_terms(q: ParsedQuery) -> Vec<str> {
+    words(q.text, false, false).filter { term => term.len() >= 2 }
+}
+
+pub fn ParsedQuery.prefix_terms(q: ParsedQuery) -> Vec<str> {
+    words(q.text, false, true).filter { term =>
+        match std.text.ascii_lower_str(term) {
+            "and" | "or" | "not" | "near" => false,
+            _ => true,
+        }
+    }
+}
+
+/// Bind to MATCH ?. None skips FTS. Only empty text with explicit filters
+/// can request a filtered listing.
+pub fn ParsedQuery.match_param(q: ParsedQuery) -> Option<str> {
+    let param = ""
+    for term in q.prefix_terms() {
+        if !param.is_empty() { param.push(" OR ") }
+        param.push("\"$term\"*")
+    }
+    if param.is_empty() { .None } else { .Some(move param) }
+}
+
+pub fn bounded_edit_distance(a: str, b: str, max_dist: u64) -> u64 {
+    if a == b { return 0 }
+    let al = std.text.char_count(a)
+    let bl = std.text.char_count(b)
+    if al < bl { return bounded_edit_distance(b, a, max_dist) }
+    if al - bl > max_dist { return max_dist + 1 }
+    if bl == 0 { return al }
+    let row: Vec<u64> = []
+    for j in 0..=bl { row.push(j) }
+    for x in a.chars() {
+        let diagonal = row[0]
+        row[0] += 1
+        let best = row[0]
+        let j: u64 = 1
+        for y in b.chars() {
+            let above = row[j]
+            let cost: u64 = if x == y { 0 } else { 1 }
+            row[j] = std.num.min(diagonal + cost, std.num.min(above, row[j - 1]) + 1)
+            best = std.num.min(best, row[j])
+            diagonal = above
+            j += 1
+        }
+        if best > max_dist { return max_dist + 1 }
+    }
+    row[bl]
+}

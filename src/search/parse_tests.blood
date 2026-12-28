@@ -1,0 +1,113 @@
+namespace bloodcodegraph.search
+
+test "plain text and Unicode whitespace" {
+    let q = parse_query("  authenticate　 user\t")
+    assert q.text == "authenticate user"
+    assert !q.has_filters()
+    assert q.exact_terms() == ["authenticate", "user"]
+}
+
+test "repeat filters preserve OR order and language aliases" {
+    let q = parse_query("KIND:function kind:method lang:TypeScript language:rust auth")
+    assert q.text == "auth"
+    assert q.kinds == [bloodcodegraph.model.NodeKind.Function, .Method]
+    assert q.languages == [bloodcodegraph.model.Language.TypeScript, .Rust]
+}
+
+test "filtered listing keeps literal values" {
+    let q = parse_query("kind:function lang:typescript path:src/api name:Handler")
+    assert q.text == ""
+    assert q.is_filtered_listing()
+    assert q.match_param().is_none()
+    assert q.path_filters == ["src/api"]
+    assert q.name_filters == ["Handler"]
+}
+
+test "unknown and incomplete fields remain text" {
+    let raw = "http://example.com TODO: needs review kind: foo kind:invalid kind:Function lang:xx :bar name:\"\""
+    let q = parse_query(raw)
+    assert q.text == raw
+    assert !q.has_filters()
+}
+
+test "quoted paths and unmatched quotes" {
+    let q = parse_query("path:\"my dir/file\" foo name:\"未 完 path:src")
+    assert q.path_filters == ["my dir/file"]
+    assert q.name_filters == ["\"未 完 path:src"]
+    assert q.text == "foo"
+}
+
+test "qualified names retain exact forms and split safe prefixes" {
+    let q = parse_query("path:\"源 码\" name:O'Reilly 数据::Vec<T> AND foo* x")
+    assert q.path_filters == ["源 码"]
+    assert q.name_filters == ["O'Reilly"]
+    assert q.exact_terms() == ["数据::Vec<T>", "AND", "foo*"]
+    assert q.prefix_terms() == ["数据", "Vec<T>", "foo", "x"]
+    assert q.match_param() == .Some("\"数据\"* OR \"Vec<T>\"* OR \"foo\"* OR \"x\"*")
+}
+
+test "nested quotes and reserved syntax" {
+    let q = parse_query("\"one \"two\" three\" (OR)^not Near a'b")
+    assert q.match_param() == .Some("\"one\"* OR \"two\"* OR \"three\"* OR \"a\"* OR \"b\"*")
+}
+
+test "empty conditions never request a listing" {
+    for raw in ["", "   ", "\"\" :: ** ^ () '", "And OR not NEAR"] {
+        let q = parse_query(raw)
+        assert !q.has_filters()
+        assert !q.is_filtered_listing()
+        assert q.match_param().is_none()
+    }
+}
+
+test "long input retains all tokens" {
+    let raw = ""
+    for i in 0..5000 { raw.push("foo ") }
+    assert parse_query(raw).text == raw.trim()
+}
+
+test "bounded distance counts Unicode scalars and basic edits" {
+    assert bounded_edit_distance("user", "user", 2) == 0
+    assert bounded_edit_distance("user", "usar", 2) == 1
+    assert bounded_edit_distance("user", "users", 2) == 1
+    assert bounded_edit_distance("users", "user", 2) == 1
+    assert bounded_edit_distance("confg", "configX", 2) == 2
+    assert bounded_edit_distance("Foo", "foo", 2) == 1
+    assert bounded_edit_distance("用户", "用法", 1) == 1
+}
+
+test "bounded distance shortcuts and empty inputs" {
+    assert bounded_edit_distance("foo", "completely-different", 2) == 3
+    assert bounded_edit_distance("a", "aaaaaaa", 2) == 3
+    assert bounded_edit_distance("", "", 2) == 0
+    assert bounded_edit_distance("a", "", 2) == 1
+    assert bounded_edit_distance("", "abc", 2) == 3
+    assert bounded_edit_distance("aaaaa", "bbbbb", 2) == 3
+}
+
+test "identifier terms before components and stems" {
+    assert normalize_name_token("猫-API_42") == "api42"
+    assert extract_search_terms("how HTTPServer foo_bar HTTPServer", false) == ["httpserver", "foo_bar", "http", "server", "foo", "bar"]
+    assert extract_search_terms("running runs", true) == ["running", "runs", "runn", "runne", "run"]
+    assert get_stem_variants("tried") == ["trie", "tri"]
+    assert get_stem_variants("carried") == ["carrie", "carri", "carry"]
+}
+
+test "missing MATCH with residual text is not a listing" {
+    let q = parse_query("kind:function OR *")
+    assert q.has_filters()
+    assert q.match_param().is_none()
+    assert !q.is_filtered_listing()
+    assert parse_query("  \"未完成　 \t").text == "\"未完成"
+}
+
+test "suffix families and short stems" {
+    assert get_stem_variants("creation") == ["creat"]
+    assert get_stem_variants("extension") == ["extens"]
+    assert get_stem_variants("deployment") == ["deploy"]
+    assert get_stem_variants("stories") == ["story"]
+    assert get_stem_variants("boxes") == ["box"]
+    assert get_stem_variants("runner") == ["runn", "runne", "run"]
+    assert get_stem_variants("class").is_empty()
+    assert get_stem_variants("speed").is_empty()
+}
