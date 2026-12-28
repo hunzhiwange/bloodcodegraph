@@ -1,0 +1,140 @@
+namespace bloodcodegraph.dispatch
+
+priv fn template_file(db: bloodcodegraph.db.Connection, root: str, path: str, source: str)
+    -> Vec<bloodcodegraph.model.Node>
+    needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { std.sys.IoError, bloodcodegraph.db.SqlError } {
+    std.sys.Fs.make_dir_all("$root/${std.path.parent(path) ?? ""}")?
+    std.sys.write_text("$root/$path", source)?
+    let result = bloodcodegraph.extract.extract_file(root, path)
+    assert result.errors.is_empty() && !result.nodes.is_empty()
+    db.replace_file_nodes(bloodcodegraph.model.FileRecord { path: path.clone(), content_hash: source.clone(),
+        language: result.nodes[0].language, size: source.len(), modified_at: 1, indexed_at: 1,
+        node_count: result.nodes.len() }, .None, result.nodes)?
+    result.nodes
+}
+
+priv fn template_id(nodes: Vec<bloodcodegraph.model.Node>, name: str) -> str {
+    for n in nodes { if n.name == name { return n.id.clone() } }
+    ""
+}
+
+priv fn expect_template(edges: Vec<bloodcodegraph.model.Edge>, src: str, dst: str,
+    kind: bloodcodegraph.model.EdgeKind, line: u64, meta: str) {
+    assert !src.is_empty() && !dst.is_empty()
+    for e in edges {
+        if e.source != src || e.target != dst { continue }
+        assert e.kind == kind && e.line == .Some(line) && e.provenance == .Some(.Heuristic)
+        assert e.metadata_key() == .Some(meta.clone())
+        return
+    }
+    assert false
+}
+
+test "Vue deduplicates tags, prefers local handlers and follows a composable alias" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let button = template_file(db, root, "components/ui/Button.vue", "<template/>")?
+        let lib = template_file(db, root, "lib.js", "export function useEdit() {}\nexport const save = 1;\nfunction click() {}")?
+        let page = template_file(db, root, "Page.vue", r#"<template>
+<ui-button @click.stop="click()"/>
+<UiButton v-on:submit="submit"/>
+<Page @blur="x => click(x)" @focus="$event"/>
+</template>
+<script setup>
+function click() {}
+const { save: submit } = useEdit()
+</script>"#)?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root,
+            bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let edges = vue_template_edges(mut ctx)?
+        assert edges.len() == 3
+        expect_template(edges, page[0].id, button[0].id, .Calls, 1,
+            r#"{"registeredAt":"Page.vue:2","synthesizedBy":"jsx-render","via":"ui-button"}"#)
+        expect_template(edges, page[0].id, template_id(page,"click"), .Calls, 1,
+            r#"{"event":"click","registeredAt":"Page.vue:2","synthesizedBy":"vue-handler"}"#)
+        expect_template(edges, page[0].id, template_id(lib,"save"), .Calls, 1,
+            r#"{"event":"submit","registeredAt":"Page.vue:3","synthesizedBy":"vue-handler","via":"useEdit"}"#)
+        let _ = template_file(db, root, "Page.vue", "<template><div/></template>")?
+        ctx.clear_caches()
+        assert vue_template_edges(mut ctx)?.is_empty()
+    }
+}
+
+test "SvelteKit page and layout reference only sibling hooks with matching prefix" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let page = template_file(db, root, "a/+page.svelte", "<h1>A</h1>")?
+        let other = template_file(db, root, "b/+page.svelte", "<h1>B</h1>")?
+        let other_hooks = template_file(db, root, "b/+page.server.js", "export function load() {}")?
+        let layout = template_file(db, root, "a/+layout.svelte", "<slot/>")?
+        let hooks = template_file(db, root, "a/+page.server.js", "function ignored() {}\nexport function load() {}")?
+        let data = template_file(db, root, "a/+layout.ts", "export const actions = {};")?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root,
+            bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let edges = svelte_kit_load_edges(mut ctx)?
+        assert edges.len() == 3
+        expect_template(edges, other[0].id, template_id(other_hooks,"load"), .References, 1,
+            r#"{"registeredAt":"b/+page.server.js:1","synthesizedBy":"sveltekit-load","via":"load"}"#)
+        expect_template(edges, page[0].id, template_id(hooks,"load"), .References, 1,
+            r#"{"registeredAt":"a/+page.server.js:2","synthesizedBy":"sveltekit-load","via":"load"}"#)
+        expect_template(edges, layout[0].id, template_id(data,"actions"), .References, 1,
+            r#"{"registeredAt":"a/+layout.ts:1","synthesizedBy":"sveltekit-load","via":"actions"}"#)
+        std.sys.Fs.remove("$root/a/+page.server.js")?
+        db.delete_file("a/+page.server.js")?
+        ctx.clear_caches()
+        let remaining = svelte_kit_load_edges(mut ctx)?
+        assert remaining.len() == 2
+        expect_template(remaining, other[0].id, template_id(other_hooks,"load"), .References, 1,
+            r#"{"registeredAt":"b/+page.server.js:1","synthesizedBy":"sveltekit-load","via":"load"}"#)
+        expect_template(remaining, layout[0].id, template_id(data,"actions"), .References, 1,
+            r#"{"registeredAt":"a/+layout.ts:1","synthesizedBy":"sveltekit-load","via":"actions"}"#)
+    }
+}
+
+test "Delphi pairs sibling forms and resolves control events within the form class" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let form = "object Main: TMain\n  object Btn: TButton\n    OnClick = clicked\n  end\nend"
+        let dfm = template_file(db, root, "a/UI.dfm", form)?
+        let _ = template_file(db, root, "b/UI.dfm", form)?
+        let fmx = template_file(db, root, "a/UI.fmx", "object Main: TMain\nend")?
+        let unit = template_file(db, root, "a/UI.pas", "unit UI;\ninterface\ntype\n TOther = class procedure Clicked; end;\n TMain = class(TForm)\n procedure Clicked;\n end;\nimplementation\nend.")?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root,
+            bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let edges = pascal_form_edges(mut ctx)?
+        assert edges.len() == 3
+        for target in [dfm[0].id.clone(), fmx[0].id.clone()] {
+            expect_template(edges, unit[0].id, target, .References, 1,
+                r#"{"registeredAt":"a/UI.pas:1","synthesizedBy":"pascal-form"}"#)
+        }
+        let method = ""
+        for n in unit { if n.qualified_name == "UI.pas::TMain::Clicked" { method = n.id.clone() } }
+        expect_template(edges, template_id(dfm,"Btn"), method, .References, 3,
+            r#"{"registeredAt":"a/UI.dfm:3","synthesizedBy":"pascal-form","via":"clicked"}"#)
+        let _ = template_file(db, root, "a/UI.dfm", form.replace("clicked", "Renamed"))?
+        ctx.clear_caches()
+        let pairs = pascal_form_edges(mut ctx)?
+        assert pairs.len() == 2
+        for e in pairs { assert e.source == unit[0].id && (e.target == dfm[0].id || e.target == fmx[0].id) }
+        std.sys.Fs.remove("$root/a/UI.pas")?
+        db.delete_file("a/UI.pas")?
+        ctx.clear_caches()
+        assert pascal_form_edges(mut ctx)?.is_empty()
+    }
+}

@@ -1,0 +1,225 @@
+namespace bloodcodegraph.dispatch
+
+priv fn template_root(nodes: Vec<bloodcodegraph.model.Node>, kind: bloodcodegraph.model.NodeKind)
+    -> Option<bloodcodegraph.model.Node> {
+    for node in nodes { if node.kind == kind { return .Some(node.clone()) } }
+    .None
+}
+
+priv fn template_files(ctx: bloodcodegraph.resolve.ResolutionContext) -> Set<str>
+    needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let files: Set<str> = Set.new()
+    for path in ctx.get_all_files()? { files.insert(path.clone()) }
+    move files
+}
+
+pub fn svelte_kit_load_edges(mut ctx: bloodcodegraph.resolve.ResolutionContext)
+    -> Vec<bloodcodegraph.model.Edge> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let out: Vec<bloodcodegraph.model.Edge> = []
+    let files = template_files(ctx)?
+    for file in files.items_view() {
+        if !file.ends_with("/+page.svelte") && !file.ends_with("/+layout.svelte") { continue }
+        let .Some(page) = template_root(ctx.get_nodes_in_file(file)?, .Component) else { continue }
+        let stem = file[0..file.len() - ".svelte".len()].clone()
+        for ext in [".server.ts", ".server.js", ".ts", ".js"] {
+            let path = "$stem$ext"
+            if !files.contains(path) { continue }
+            for hook in ctx.get_nodes_in_file(path)? {
+                if hook.name != "load" && hook.name != "actions" { continue }
+                if hook.kind != .Function && hook.kind != .Method && hook.kind != .Constant && hook.kind != .Variable { continue }
+                let site = Registration { file: path.clone(), line: hook.start_line }
+                let meta: Map<str, std.json.Value> = Map.new()
+                meta.insert("via", .Str(hook.name.clone()))
+                if edge(page.id, hook.id, .References, .Some(page.start_line), "sveltekit-load", .Some(site), meta) is .Some(e) {
+                    out.push(move e)
+                }
+            }
+        }
+    }
+    move out
+}
+
+pub fn pascal_form_edges(mut ctx: bloodcodegraph.resolve.ResolutionContext)
+    -> Vec<bloodcodegraph.model.Edge> needs { bloodcodegraph.db.Sqlite, std.sys.Fs, std.sys.Clock }
+    fails { bloodcodegraph.db.SqlError } {
+    let out: Vec<bloodcodegraph.model.Edge> = []
+    let files = template_files(ctx)?
+    for file in files.items_view() {
+        if !file.ends_with(".dfm") && !file.ends_with(".fmx") { continue }
+        let pas = "${file[0..file.len() - 4]}.pas"
+        if !files.contains(pas) { continue }
+        let forms = ctx.get_nodes_in_file(file)?
+        let nodes = ctx.get_nodes_in_file(pas)?
+        let .Some(form) = template_root(forms, .File) else { continue }
+        let .Some(unit) = template_root(nodes, .File) else { continue }
+        let site = Registration { file: pas.clone(), line: unit.start_line }
+        if edge(unit.id, form.id, .References, .Some(unit.start_line), "pascal-form", .Some(site), Map.new()) is .Some(e) {
+            out.push(move e)
+        }
+        // Static resolution may already have consumed the pending references.
+        // Recover control ownership from the designer, restricted to indexed nodes.
+        let .Some(source) = ctx.read_file(file) else { continue }
+        let parsed = bloodcodegraph.extract.extract_dfm(file, source)
+        let .Some(root) = template_root(parsed.nodes, .Component) else { continue }
+        let .Some(owner) = root.signature else { continue }
+        let controls: Set<str> = Set.new()
+        for n in forms { if n.kind == .Component { controls.insert(n.id.clone()) } }
+        let methods: Map<str, str> = Map.new()
+        for n in nodes {
+            if n.kind != .Method { continue }
+            let suffix = "::${owner}::${n.name}".ascii_lower_str()
+            if !n.qualified_name.ascii_lower_str().ends_with(suffix) { continue }
+            let key = n.name.ascii_lower_str()
+            // A designer binding contains no signature to disambiguate overloads.
+            if methods.contains(key) { methods.insert(key, "") }
+            else { methods.insert(key, n.id.clone()) }
+        }
+        for ref in parsed.unresolved_references {
+            if !controls.contains(ref.from_node_id) { continue }
+            let target = methods.get(ref.reference_name.ascii_lower_str()) ?? continue
+            if target.is_empty() { continue }
+            let at = Registration { file: file.clone(), line: ref.line }
+            let meta: Map<str, std.json.Value> = Map.new()
+            meta.insert("via", .Str(ref.reference_name.clone()))
+            if edge(ref.from_node_id, target, .References, .Some(ref.line), "pascal-form", .Some(at), meta) is .Some(e) {
+                out.push(move e)
+            }
+        }
+    }
+    move out
+}
+
+priv fn vue_pascal(name: str) -> str {
+    let out = ""
+    for part in name.split("-") {
+        if part.is_empty() { continue }
+        let end = std.text.decode_char(part, 0).len
+        out.push(part[0..end].clone().ascii_upper_str())
+        out.push(part[end..part.len()].clone())
+    }
+    out
+}
+
+priv fn vue_nuxt(path: str) -> Option<str> {
+    let marker = std.text.rfind(path, "components/") catch { std.NotFound {} => return .None }
+    let rel = path[marker + "components/".len()..path.len()].clone()
+    for ext in [".vue", ".tsx", ".ts", ".jsx", ".js"] {
+        if rel.ends_with(ext) { rel = rel[0..rel.len() - ext.len()].clone() }
+    }
+    if !rel.contains("/") { return .None }
+    let out = ""
+    let prev = ""
+    for part in rel.split("/") {
+        if part.is_empty() { continue }
+        let segment = vue_pascal(part)
+        if !segment.starts_with(prev) { out.push(prev) }
+        prev = segment
+    }
+    .Some("$out$prev")
+}
+
+priv fn vue_symbol(mut ctx: bloodcodegraph.resolve.ResolutionContext, file: str, name: str, tag: bool)
+    -> Option<bloodcodegraph.model.Node> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let first: Option<bloodcodegraph.model.Node> = .None
+    for n in ctx.get_nodes_by_name(name)? {
+        if tag {
+            if n.kind != .Component && n.kind != .Function && n.kind != .Class { continue }
+        } else if n.kind != .Method && n.kind != .Function { continue }
+        if n.file_path == file { return .Some(n.clone()) }
+        if first is .None { first = .Some(n.clone()) }
+    }
+    move first
+}
+
+priv fn vue_pattern(pattern: str) -> regex.Matcher fails { regex.Refused } {
+    regex.Matcher.compile(pattern, regex.CompileOptions { ucp: true, budget: .Runtime })?
+}
+
+priv fn vue_bindings(script: str, pattern: regex.Matcher) -> Map<str, (str, str)> {
+    let bindings: Map<str, (str, str)> = Map.new()
+    for hit in pattern.captures_all(script) {
+        let hook = hit.text(script, 2) ?? continue
+        if !hook.starts_with("use") { continue }
+        let fields = hit.text(script, 1) ?? continue
+        for field in fields.split(",") {
+            let pair = field.split(":")
+            let key = pair[0].trim()
+            if key.is_empty() || pair.len() > 2 { continue }
+            bindings.insert(pair[pair.len() - 1].trim(), (hook.clone(), key.clone()))
+        }
+    }
+    move bindings
+}
+
+priv fn vue_call(mut out: Vec<bloodcodegraph.model.Edge>, mut seen: Set<str>, page: bloodcodegraph.model.Node,
+    target: str, line: u64, event: str, via: str) {
+    let stage = if event.is_empty() { "jsx-render" } else { "vue-handler" }
+    if page.id == target || !seen.insert("$stage>$target") { return }
+    let meta: Map<str, std.json.Value> = Map.new()
+    if !event.is_empty() { meta.insert("event", .Str(event.clone())) }
+    if !via.is_empty() { meta.insert("via", .Str(via.clone())) }
+    let site = Registration { file: page.file_path.clone(), line }
+    if edge(page.id, target, .Calls, .Some(page.start_line), stage, .Some(site), meta) is .Some(e) { out.push(move e) }
+}
+
+pub fn vue_template_edges(mut ctx: bloodcodegraph.resolve.ResolutionContext)
+    -> Vec<bloodcodegraph.model.Edge> needs { std.sys.Fs, bloodcodegraph.db.Sqlite }
+    fails { bloodcodegraph.db.SqlError, regex.Refused } {
+    let template = vue_pattern(r"(?is)<template[^>]*>(.*)</template>")?
+    let script = vue_pattern(r"(?is)<script[^>]*>(.*?)</script>")?
+    let destructure = vue_pattern(r"(?:const|let|var)\s*\{([^}]+)\}\s*=\s*(\w+)\s*\(")?
+    let kebab = vue_pattern(r"<([a-z][a-z0-9]*(?:-[a-z0-9]+)+)[\s/>]")?
+    let pascal = vue_pattern(r"<([A-Z][A-Za-z0-9]*)[\s/>]")?
+    let handler = vue_pattern(r#"(?:@|v-on:)([a-zA-Z][\w-]*)(?:\.[\w]+)*\s*=\s*"([^"]+)""#)?
+    let ident = vue_pattern(r"^[a-zA-Z0-9_]+")?
+    let tags = [move kebab, move pascal]
+    let out: Vec<bloodcodegraph.model.Edge> = []
+    let nuxt: Map<str, str> = Map.new()
+    for c in ctx.get_nodes_by_kind(.Component)? {
+        if vue_nuxt(c.file_path) is .Some(name) && !nuxt.contains(name) { nuxt.insert(name.clone(), c.id.clone()) }
+    }
+    for file in ctx.get_all_files()? {
+        if !file.ends_with(".vue") { continue }
+        let .Some(page) = template_root(ctx.get_nodes_in_file(file)?, .Component) else { continue }
+        let .Some(source) = ctx.read_file(file) else { continue }
+        let .Some(block) = template.captures(source) else { continue }
+        let .Some(span) = block.get(1) else { continue }
+        let body = source[span.lo..span.hi].clone()
+        let lines = bloodcodegraph.model.LineIndex.new(source)
+        let seen: Set<str> = Set.new()
+        for pattern in tags {
+            for hit in pattern.captures_all(body) {
+                let raw = hit.text(body, 1) ?? continue
+                let name = vue_pascal(raw)
+                let target = if vue_symbol(mut ctx, file, name, true)? is .Some(n) { n.id.clone() }
+                    else { nuxt.get(name) ?? continue }
+                let .Some(pos) = hit.get(0) else { continue }
+                vue_call(mut out, mut seen, page, target, lines.position(span.lo + pos.lo).line, "", raw)
+            }
+        }
+        let code = if script.captures(source) is .Some(s) { s.text(source, 1) ?? "" } else { "" }
+        let bindings = vue_bindings(code, destructure)
+        for hit in handler.captures_all(body) {
+            let event = hit.text(body, 1) ?? continue
+            let expr = (hit.text(body, 2) ?? "").trim()
+            if expr.contains("=>") { continue }
+            let .Some(prefix) = ident.captures(expr) else { continue }
+            let name = prefix.text(expr, 0) ?? continue
+            let .Some(pos) = hit.get(0) else { continue }
+            let line = lines.position(span.lo + pos.lo).line
+            if vue_symbol(mut ctx, file, name, false)? is .Some(n) {
+                vue_call(mut out, mut seen, page, n.id, line, event, "")
+                continue
+            }
+            let pair = bindings.get(name) ?? continue
+            let .Some(hook) = vue_symbol(mut ctx, file, pair.0, false)? else { continue }
+            for n in ctx.get_nodes_by_name(pair.1)? {
+                if n.file_path != hook.file_path { continue }
+                if n.kind != .Method && n.kind != .Function && n.kind != .Variable && n.kind != .Constant { continue }
+                vue_call(mut out, mut seen, page, n.id, line, event, pair.0)
+                break
+            }
+        }
+    }
+    move out
+}
