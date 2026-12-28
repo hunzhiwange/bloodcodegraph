@@ -173,8 +173,6 @@ pub fn command_project(args: CliArgs) -> u8
 priv fn watch_project(mut g: bloodcodegraph.api.CodeGraph, args: CliArgs, p: IndexProgressRenderer) -> u8
     needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Signals, std.os.Libc, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
     fails { bloodcodegraph.api.ProjectError, std.sys.IoError, bloodcodegraph.db.SqlError, regex.Refused } {
-    let signals = std.sys.Signals.open([.Int, .Term])?
-    defer { std.sys.Signals.close(move signals) ?? () }
     defer g.unwatch()
     let root = g.get_project_root()
     let t = bloodcodegraph.watch.watch_timing()
@@ -194,6 +192,10 @@ priv fn watch_project(mut g: bloodcodegraph.api.CodeGraph, args: CliArgs, p: Ind
         return cli_error("failed to start file watcher: $reason")
     }
     let initial = g.try_sync_with_progress { event => p.on_progress(event) }?
+    // The signal receiver is polled only in the watch loop. During initial
+    // sync keep normal CLI signal handling so a long index can be interrupted.
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer { std.sys.Signals.close(move signals) ?? () }
     p.step("Finalizing index", "Closing database")
     p.finish()
     std.sys.Stdio.write_out(sync_summary(initial))?
