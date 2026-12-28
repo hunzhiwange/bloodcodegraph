@@ -1,0 +1,195 @@
+namespace bloodcodegraph.api
+
+pub fn CodeGraph.get_node(g: CodeGraph, id: str) -> Option<bloodcodegraph.model.Node>
+    needs { bloodcodegraph.db.Sqlite } {
+    let db = g.connection() catch { _ => return .None }
+    db.get_node_by_id(id) catch { _ => .None }
+}
+
+priv fn sort_symbols(mut rows: Vec<bloodcodegraph.model.Node>, by_kind: bool) {
+    rows.sort_by({ a, b =>
+        if a.file_path != b.file_path { return std.text.cmp(a.file_path, b.file_path) }
+        if a.start_line != b.start_line { return a.start_line.cmp(b.start_line) }
+        if by_kind { return std.text.cmp(a.kind.key(), b.kind.key()) }
+        std.text.cmp(a.name, b.name)
+    })
+}
+
+pub fn CodeGraph.get_nodes_in_file(g: CodeGraph, path: str) -> Vec<bloodcodegraph.model.Node>
+    needs { bloodcodegraph.db.Sqlite } {
+    let db = g.connection() catch { _ => return [] }
+    let rows = db.get_nodes_by_file(path) catch { _ => return [] }
+    sort_symbols(mut rows, false)
+    move rows
+}
+
+pub fn CodeGraph.get_nodes_by_kind(g: CodeGraph, kind: bloodcodegraph.model.NodeKind) -> Vec<bloodcodegraph.model.Node>
+    needs { bloodcodegraph.db.Sqlite } {
+    let db = g.connection() catch { _ => return [] }
+    let rows = db.get_nodes_by_kind(kind) catch { _ => return [] }
+    sort_symbols(mut rows, false)
+    move rows
+}
+
+pub fn CodeGraph.get_nodes_by_name(g: CodeGraph, name: str) -> Vec<bloodcodegraph.model.Node>
+    needs { bloodcodegraph.db.Sqlite } {
+    let db = g.connection() catch { _ => return [] }
+    let rows = db.get_nodes_by_name(name) catch { _ => return [] }
+    sort_symbols(mut rows, true)
+    move rows
+}
+
+pub fn CodeGraph.get_file(g: CodeGraph, path: str) -> Option<bloodcodegraph.model.FileRecord>
+    needs { bloodcodegraph.db.Sqlite } {
+    let db = g.connection() catch { _ => return .None }
+    db.get_file_by_path(path) catch { _ => .None }
+}
+
+pub fn CodeGraph.get_files(g: CodeGraph) -> Vec<bloodcodegraph.model.FileRecord>
+    needs { bloodcodegraph.db.Sqlite } {
+    let db = g.connection() catch { _ => return [] }
+    db.get_all_files() catch { _ => [] }
+}
+
+pub fn CodeGraph.get_outgoing_edges(g: CodeGraph, id: str) -> Vec<bloodcodegraph.model.Edge>
+    needs { bloodcodegraph.db.Sqlite } {
+    let db = g.connection() catch { _ => return [] }
+    db.get_outgoing_edges(id, .None, .None) catch { _ => [] }
+}
+
+pub fn CodeGraph.get_incoming_edges(g: CodeGraph, id: str) -> Vec<bloodcodegraph.model.Edge>
+    needs { bloodcodegraph.db.Sqlite } {
+    let db = g.connection() catch { _ => return [] }
+    db.get_incoming_edges(id, .None) catch { _ => [] }
+}
+
+pub fn CodeGraph.get_last_indexed_at(g: CodeGraph) -> Option<i64>
+    needs { bloodcodegraph.db.Sqlite } {
+    let db = g.connection() catch { _ => return .None }
+    db.get_last_indexed_at() catch { _ => .None }
+}
+
+pub fn CodeGraph.get_top_route_file(g: CodeGraph) -> Option<bloodcodegraph.db.TopRouteFile>
+    needs { bloodcodegraph.db.Sqlite } {
+    let db = g.connection() catch { _ => return .None }
+    db.get_top_route_file() catch { _ => .None }
+}
+
+pub fn CodeGraph.get_routing_manifest(g: CodeGraph, limit: Option<u64>) -> Option<bloodcodegraph.db.RoutingManifest>
+    needs { bloodcodegraph.db.Sqlite } {
+    let db = g.connection() catch { _ => return .None }
+    db.get_routing_manifest(limit) catch { _ => .None }
+}
+
+pub fn CodeGraph.search_nodes(g: CodeGraph, query: str, options: Option<bloodcodegraph.search.SearchOptions>) -> Vec<bloodcodegraph.search.SearchResult>
+    needs { bloodcodegraph.db.Sqlite } {
+    let db = g.connection() catch { _ => return [] }
+    bloodcodegraph.search.search_nodes(db, query, options ?? bloodcodegraph.search.SearchOptions {}) catch { _ => [] }
+}
+
+priv fn qualifier(raw: str) -> str {
+    std.text.ascii_lower_str(raw.replace("::", ".").replace("/", "."))
+}
+
+priv fn matches_symbol(node: bloodcodegraph.model.Node, symbol: str) -> bool {
+    let name = qualifier(node.qualified_name)
+    let target = qualifier(symbol)
+    node.name == symbol || name == target || name.ends_with(".$target")
+}
+
+pub fn CodeGraph.find_symbol_matches(g: CodeGraph, raw: str) -> Vec<bloodcodegraph.model.Node>
+    needs { bloodcodegraph.db.Sqlite } {
+    let symbol = raw.trim()
+    if symbol.is_empty() { return [] }
+    let parts = symbol.replace("::", ".").replace("/", ".").split(".")
+    let exact = g.get_nodes_by_name(parts[parts.len() - 1])
+    if parts.len() == 1 {
+        if !exact.is_empty() { return move exact }
+        let hits = g.search_nodes(symbol, .None)
+        if hits.is_empty() { return [] }
+        return [hits[0].node.clone()]
+    }
+    let rows = exact.filter { node => matches_symbol(node, symbol) }
+    if rows.is_empty() {
+        for hit in g.search_nodes(symbol, .None) {
+            if matches_symbol(hit.node, symbol) { rows.push(hit.node.clone()) }
+        }
+        sort_symbols(mut rows, false)
+    }
+    move rows
+}
+
+pub fn CodeGraph.find_symbol_matches_at(g: CodeGraph, symbol: str, file: Option<str>, line: Option<u64>)
+    -> Vec<bloodcodegraph.model.Node> needs { bloodcodegraph.db.Sqlite } {
+    let rows = g.find_symbol_matches(symbol)
+    let hint = bloodcodegraph.project.normalize_path((file ?? "").trim())
+    if !hint.is_empty() {
+        let prefix = "$(g.project_root)/"
+        if hint.starts_with(prefix) { hint = hint[prefix.len()..hint.len()].clone() }
+        while hint.starts_with("./") { hint = hint[2..hint.len()].clone() }
+        let exact = rows.filter { n => n.file_path == hint }
+        if exact.is_empty() { rows = rows.filter { n => n.file_path.ends_with("/$hint") } }
+        else { rows = move exact }
+    }
+    let .Some(at) = line else { return move rows }
+    if rows.len() <= 1 { return move rows }
+    let covering = rows.filter { n => n.start_line <= at && at <= std.num.max(n.start_line,n.end_line) }
+    if !covering.is_empty() { return move covering }
+    let best: u64 = 0
+    let distance = std.u64.MAX
+    for i in 0..rows.len() {
+        let start = rows[i].start_line
+        let delta = if start > at { start - at } else { at - start }
+        if delta < distance {
+            best = i
+            distance = delta
+        }
+    }
+    [rows[best].clone()]
+}
+
+priv fn project_text(root: str, file: str) -> str needs { std.sys.Fs } {
+    let .Ready(path) = bloodcodegraph.project.within_root(root, file) else { return "" }
+    let info = std.sys.Fs.stat(path) catch { _ => return "" }
+    if !(info.kind is .File) { return "" }
+    std.sys.Fs.read_text(path) catch { _ => "" }
+}
+
+priv fn add_project_token(mut tokens: Vec<str>, raw: str) {
+    let parts = raw.split("/")
+    let token = bloodcodegraph.search.normalize_name_token(parts[parts.len() - 1])
+    if token.len() >= 5 && !tokens.contains(token) { tokens.push(move token) }
+}
+
+@derive(std.Json)
+priv struct PackageName { pub name: str }
+
+pub fn CodeGraph.get_project_name_tokens(g: CodeGraph) -> Vec<str>
+    needs { std.sys.Fs, bloodcodegraph.db.Sqlite } {
+    if g.get_last_indexed_at().is_none() { return [] }
+    let tokens: Vec<str> = []
+    for line in project_text(g.project_root, "go.mod").split("\n") {
+        if line.trim().starts_with("module ") {
+            let words = std.text.split_whitespace(line)
+            if words.len() > 1 { add_project_token(mut tokens, words[1]) }
+            break
+        }
+    }
+    let pkg = project_text(g.project_root, "package.json")
+    if (try std.json.decode<PackageName>(pkg)).ok() is .Some(p) { add_project_token(mut tokens, p.name) }
+    add_project_token(mut tokens, g.project_root)
+    move tokens
+}
+
+pub fn CodeGraph.get_detected_frameworks(g: CodeGraph) -> Vec<str> needs { bloodcodegraph.db.Sqlite } {
+    if g.get_last_indexed_at().is_none() { return [] }
+    let db = g.connection() catch { _ => return [] }
+    let rows = db.graph_strings("SELECT value FROM project_metadata WHERE key='detected_frameworks'") catch { _ => return [] }
+    if rows.is_empty() { return [] }
+    let names = std.json.decode<Vec<str>>(rows[0]) catch { _ => return [] }
+    let result: Vec<str> = []
+    for name in names {
+        if !name.is_empty() && !result.contains(name) { result.push(name.clone()) }
+    }
+    move result
+}

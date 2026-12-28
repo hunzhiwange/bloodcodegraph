@@ -1,0 +1,105 @@
+namespace bloodcodegraph.api
+
+test "symbol hints respect file boundaries, containing ranges and nearest starts" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let g = CodeGraph.init_sync(tmp.path(), "")?
+        defer g.destroy()
+        g.connection()?.exec(r#"
+            INSERT INTO nodes(id,kind,name,qualified_name,file_path,language,start_line,end_line,start_column,end_column,updated_at) VALUES
+            ('b','function','load','B.load','other/src/a.ts','typescript',10,11,0,0,1),
+            ('c','function','load','A.load','src/a.ts','typescript',30,32,0,0,1),
+            ('a','function','load','A.load','src/a.ts','typescript',1,24,0,0,1);
+            INSERT INTO edges(source,target,kind) VALUES('a','c','calls');
+        "#)?
+        assert g.get_node("b") is .Some(b) && b.file_path == "other/src/a.ts"
+        assert g.get_nodes_in_file("src/a.ts")[0].id == "a"
+        assert g.get_nodes_by_kind(.Function)[0].id == "b"
+        assert g.get_nodes_by_name("load").len() == 3
+        assert g.find_symbol_matches_at("load", .Some("src/a.ts"), .None).len() == 2
+        assert g.find_symbol_matches_at("load", .Some("rc/a.ts"), .None).len() == 0
+        assert g.find_symbol_matches_at("load", .Some("./src/a.ts"), .Some(23))[0].id == "a"
+        assert g.find_symbol_matches_at("A::load", .Some("a.ts"), .Some(28))[0].id == "c"
+        assert g.get_outgoing_edges("a")[0].target == "c"
+        assert g.get_incoming_edges("c")[0].source == "a"
+        assert g.search_nodes("load", .Some(bloodcodegraph.search.SearchOptions { limit: .Some(1), offset: 1 })).len() == 1
+        g.close()
+        assert g.get_nodes_by_name("load").len() == 0
+    }
+}
+
+test "project tokens and recorded frameworks require indexed files" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let g = CodeGraph.init_sync(root, "")?
+        defer g.destroy()
+        std.sys.write_text("$root/go.mod", "module example.org/My-App\n")?
+        std.sys.write_text("$root/package.json", r#"{"name":"@org/Widget-Kit"}"#)?
+        g.connection()?.exec(r#"INSERT INTO project_metadata VALUES('detected_frameworks','["express","express","vue"]',1)"#)?
+        assert g.get_project_name_tokens().len() == 0 && g.get_detected_frameworks().len() == 0
+        g.connection()?.exec("INSERT INTO files VALUES('a.rs','abc','rust',1,10,NULL,42,1,NULL)")?
+        assert g.get_files().len() == 1 && g.get_file("a.rs") is .Some(f) && f.path == "a.rs"
+        let tokens = g.get_project_name_tokens()
+        assert tokens[0] == "myapp" && tokens[1] == "widgetkit"
+        assert tokens == g.get_project_name_tokens()
+        assert g.get_detected_frameworks() == ["express","vue"]
+    }
+}
+
+test "route pairs count once before limit and exclude generated and test endpoints" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let g = CodeGraph.init_sync(tmp.path(), "")?
+        defer g.destroy()
+        let db = g.connection()?
+        db.exec(r#"
+            INSERT INTO nodes(id,kind,name,qualified_name,file_path,language,start_line,end_line,start_column,end_column,updated_at) VALUES
+            ('h','method','show','A.show','app.ts','typescript',9,10,0,0,1),
+            ('x','class','X','X','x.gen.ts','typescript',9,10,0,0,1),
+            ('t','route','/test','t','tests/a.ts','typescript',1,1,0,0,1),
+            ('b','route','/b','b','routes.ts','typescript',2,2,0,0,1),
+            ('a','route','/a','a','routes.ts','typescript',1,1,0,0,1);
+            INSERT INTO edges(source,target,kind) VALUES('a','h','calls'),('a','h','references'),
+            ('b','h','calls'),('b','x','calls'),('t','h','calls');
+        "#)?
+        assert g.get_top_route_file().is_none() && g.get_routing_manifest(.None).is_none()
+        db.exec(r#"
+            INSERT INTO nodes(id,kind,name,qualified_name,file_path,language,start_line,end_line,start_column,end_column,updated_at)
+            VALUES('c','route','/c','c','routes.ts','typescript',3,3,0,0,1);
+            INSERT INTO edges(source,target,kind) VALUES('c','h','references');
+        "#)?
+        let .Some(top) = g.get_top_route_file() else { fail bloodcodegraph.db.bad_column(0) }
+        assert top.file_path == "routes.ts" && top.route_count == 3 && top.total_routes == 3
+        let .Some(m) = g.get_routing_manifest(.Some(1)) else { fail bloodcodegraph.db.bad_column(0) }
+        assert m.total_routes == 3 && m.top_handler_file == .Some("app.ts") && m.top_handler_file_count == 3
+        assert m.entries.len() == 1 && m.entries[0].url == "/a"
+        assert m.entries[0].handler == "show" && m.entries[0].handler_kind == "method" && m.entries[0].handler_line == 9
+        assert g.get_routing_manifest(.Some(0)).is_none()
+    }
+}
+
+test "route concentration includes thirty percent and breaks ties by file path" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let g = CodeGraph.init_sync(tmp.path(), "")?
+        defer g.destroy()
+        let db = g.connection()?
+        db.exec(r#"
+            WITH routes(id,file) AS (VALUES ('1','b'),('2','b'),('3','b'),('4','a'),('5','a'),('6','a'),
+                ('7','c'),('8','c'),('9','d'),('10','d'))
+            INSERT INTO nodes(id,kind,name,qualified_name,file_path,language,start_line,end_line,start_column,end_column,updated_at)
+            SELECT id,'route',id,id,file,'rust',1,1,0,0,1 FROM routes;
+        "#)?
+        assert g.get_top_route_file() is .Some(top) && top.file_path == "a" && top.total_routes == 10
+        db.exec(r#"
+            INSERT INTO nodes(id,kind,name,qualified_name,file_path,language,start_line,end_line,start_column,end_column,updated_at)
+            VALUES('11','route','11','11','e','rust',1,1,0,0,1);
+        "#)?
+        assert g.get_top_route_file().is_none()
+    }
+}

@@ -1,0 +1,96 @@
+namespace bloodcodegraph.db
+
+pub struct TopRouteFile {
+    pub file_path: str
+    pub route_count: u64
+    pub total_routes: u64
+}
+
+pub struct RoutingManifestEntry {
+    pub url: str
+    pub handler: str
+    pub handler_file: str
+    pub handler_line: u64
+    pub handler_kind: str
+}
+
+pub struct RoutingManifest {
+    pub entries: Vec<RoutingManifestEntry> = []
+    pub top_handler_file: Option<str> = .None
+    pub top_handler_file_count: u64 = 0
+    pub total_routes: u64 = 0
+}
+
+// Route summaries use a narrower test-file filter than search ranking.
+priv fn low_value_file(path: str) -> bool {
+    let p = std.text.ascii_lower_str(path)
+    for dir in ["test", "tests", "spec"] {
+        if p.starts_with("$dir/") || p.contains("/$dir/") { return true }
+    }
+    if p.contains("/__test__/") || p.contains("/__tests__/") { return true }
+    let parts = p.split("/")
+    let name = parts[parts.len() - 1]
+    if name.starts_with("test_") && name.ends_with(".py") { return true }
+    for suffix in ["_test.go","_test.py","_spec.rb","_test.rb","tests.swift","_test.dart"] {
+        if name.ends_with(suffix) { return true }
+    }
+    for ext in ["ts","tsx","js","jsx"] {
+        if name.ends_with(".test.$ext") || name.ends_with(".spec.$ext") { return true }
+    }
+    for ext in ["java","kt","scala","cs"] {
+        if name.ends_with("test.$ext") || name.ends_with("tests.$ext") || name.ends_with("spec.$ext") { return true }
+    }
+    bloodcodegraph.extract.is_generated_file(path)
+}
+
+pub fn Connection.get_top_route_file(db: Connection) -> Option<TopRouteFile> needs { Sqlite } fails { SqlError } {
+    let s = db.prepare("SELECT file_path,COUNT(*) FROM nodes WHERE kind='route' GROUP BY file_path ORDER BY COUNT(*) DESC,file_path")?
+    defer s.finalize()
+    let top = TopRouteFile { file_path: "", route_count: 0, total_routes: 0 }
+    while s.step()? {
+        let path = s.graph_text(0)?
+        if low_value_file(path) { continue }
+        let count = s.graph_uint(1)?
+        if top.route_count == 0 {
+            top.file_path = path.clone()
+            top.route_count = count
+        }
+        top.total_routes += count
+    }
+    if top.route_count < 3 || top.route_count * 10 < top.total_routes * 3 { return .None }
+    .Some(move top)
+}
+
+pub fn Connection.get_routing_manifest(db: Connection, limit: Option<u64>) -> Option<RoutingManifest>
+    needs { Sqlite } fails { SqlError } {
+    let cap = limit ?? 40
+    if cap == 0 { return .None }
+    // DISTINCT includes both identities so overloads survive duplicate call/reference links.
+    let s = db.prepare(r#"
+        SELECT DISTINCT r.id,r.file_path,r.start_line,h.id,r.name,h.name,h.file_path,h.start_line,h.kind
+        FROM nodes r JOIN edges e ON e.source=r.id JOIN nodes h ON h.id=e.target
+        WHERE r.kind='route' AND e.kind IN ('calls','references') AND h.kind IN ('method','function','class')
+        ORDER BY r.file_path,r.start_line,r.id,h.file_path,h.start_line,h.id
+    "#)?
+    defer s.finalize()
+    let counts: Map<str,u64> = Map.new()
+    let result = RoutingManifest {}
+    while s.step()? {
+        let file = s.graph_text(6)?
+        if low_value_file(s.graph_text(1)?) || low_value_file(file) { continue }
+        result.total_routes += 1
+        let n = (counts.get(file) ?? 0) + 1
+        counts.insert(file.clone(), n)
+        if n > result.top_handler_file_count ||
+            (n == result.top_handler_file_count && std.text.cmp(file, result.top_handler_file ?? "") is .Less) {
+            result.top_handler_file_count = n
+            result.top_handler_file = .Some(file.clone())
+        }
+        if result.entries.len() < cap {
+            result.entries.push(RoutingManifestEntry { url: s.graph_text(4)?, handler: s.graph_text(5)?,
+                handler_file: file.clone(), handler_line: s.graph_uint(7)?, handler_kind: s.graph_text(8)? })
+        }
+    }
+    if result.total_routes < 3 { return .None }
+    .Some(move result)
+}
