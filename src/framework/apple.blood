@@ -1,0 +1,229 @@
+namespace bloodcodegraph.framework
+
+pub fn register_apple(mut rules: FrameworkRegistry) {
+    for key in ["swiftui", "uikit", "vapor"] { rules.register(key, key, .Some([.Swift])) }
+    rules.register("swift-objc-bridge", "swift-objc-bridge", .Some([.Swift, .ObjC]))
+}
+
+pub layer AppleHooks: FrameworkHooks needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite } {
+    fn detect(key: str, mut ctx: bloodcodegraph.resolve.ResolutionContext) -> bool fails { bloodcodegraph.db.SqlError } {
+        if key == "vapor" {
+            let manifest = ctx.read_file("Package.swift") ?? ""
+            if bloodcodegraph.extract.strip_comments_for_regex(manifest, .Swift).contains("vapor") { return true }
+        }
+        let swift = false
+        let objc = false
+        for path in ctx.get_all_files()? {
+            if key == "swift-objc-bridge" {
+                swift = swift || path.ends_with(".swift")
+                objc = objc || path.ends_with(".m") || path.ends_with(".mm")
+                if swift && objc { return true }
+                continue
+            }
+            if key == "swiftui" && (path.ends_with(".xcodeproj") || path.ends_with(".xcworkspace")) { return true }
+            if !path.ends_with(".swift") { continue }
+            let code = bloodcodegraph.extract.mask_non_code(ctx.read_file(path) ?? continue, .Swift)
+            if key == "swiftui" && code.contains("import SwiftUI") { return true }
+            if key == "uikit" && (code.contains("import UIKit") || code.contains("UIView")) { return true }
+            if key == "vapor" && code.contains("import Vapor") { return true }
+        }
+        false
+    }
+
+    fn extract(key: str, path: str, source: str, language: bloodcodegraph.model.Language,
+        nodes: Vec<bloodcodegraph.model.Node>) -> bloodcodegraph.resolve.FrameworkExtractionResult {
+        let result = bloodcodegraph.resolve.FrameworkExtractionResult { nodes: [], references: [] }
+        if language != .Swift || !path.ends_with(".swift") || key == "swift-objc-bridge" { return move result }
+        if key == "vapor" {
+            vapor_routes(path, bloodcodegraph.extract.strip_comments_for_regex(source, .Swift), mut result)
+        } else {
+            let code = bloodcodegraph.extract.mask_non_code(source, .Swift)
+            let index = bloodcodegraph.model.LineIndex.new(code)
+            if key == "swiftui" {
+                apple_types(path, code, index, r"struct\s+(\w+)\s*:\s*(?:\w+\s*,\s*)*View", "view", .Component, mut result)
+                apple_types(path, code, index, r"@main\s+struct\s+(\w+)\s*:\s*App", "app", .Class, mut result)
+            } else if key == "uikit" {
+                apple_types(path, code, index, r"class\s+(\w+)\s*:\s*(?:\w+\s*,\s*)*UIViewController", "viewcontroller", .Class, mut result)
+                apple_types(path, code, index, r"class\s+(\w+)\s*:\s*(?:\w+\s*,\s*)*UIView[^C]", "uiview", .Class, mut result)
+            }
+        }
+        move result
+    }
+
+    fn claims_reference(key: str, name: str) -> bool { key == "swift-objc-bridge" && name.contains(":") }
+
+    fn resolve(key: str, reference: bloodcodegraph.resolve.UnresolvedRef, mut ctx: bloodcodegraph.resolve.ResolutionContext)
+        -> Option<bloodcodegraph.resolve.ResolvedRef> fails { bloodcodegraph.db.SqlError } {
+        let name = reference.reference_name.clone()
+        let upper = !name.is_empty() && name.byte(0) >= 'A' && name.byte(0) <= 'Z'
+        let pascal = upper
+        for i in 0..name.len() {
+            if !std.text.is_ascii_alpha(name.byte(i)) { pascal = false }
+        }
+        let target: Option<str> = .None
+        let confidence: f64 = 0.85
+        if key == "swift-objc-bridge" {
+            confidence = 0.6
+            target = apple_bridge_target(reference, mut ctx)?
+        } else if reference.language != .Swift { return .None }
+        else if key == "swiftui" {
+            if upper && name.ends_with("View") {
+                target = swift_type(mut ctx, name, [.Struct, .Component], ["/Views/", "/View/", "/Screens/", "/Components/", "/UI/"])?
+            } else if name.ends_with("ViewModel") || name.ends_with("Store") || name.ends_with("Manager") {
+                target = swift_type(mut ctx, name, [.Class], ["/ViewModels/", "/ViewModel/", "/Stores/", "/Managers/", "/Services/"])?
+            }
+            if target is .None && pascal {
+                confidence = 0.7
+                target = swift_type(mut ctx, name, [.Struct, .Class], ["/Models/", "/Model/", "/Entities/", "/Domain/"])?
+            }
+        } else if key == "uikit" {
+            if name.ends_with("ViewController") {
+                target = swift_type(mut ctx, name, [.Class], ["/ViewControllers/", "/ViewController/", "/Controllers/", "/Screens/"])?
+            } else if name.ends_with("View") {
+                confidence = 0.8
+                target = swift_type(mut ctx, name, [.Class], ["/Views/", "/View/", "/UI/", "/Components/"])?
+            } else if name.ends_with("Cell") {
+                target = swift_type(mut ctx, name, [.Class], ["/Cells/", "/Cell/", "/Views/", "/TableViewCells/", "/CollectionViewCells/"])?
+            } else if name.ends_with("Delegate") || name.ends_with("DataSource") {
+                confidence = 0.8
+                target = swift_type(mut ctx, name, [.Protocol, .Interface], [])?
+            }
+        } else if key == "vapor" {
+            if name.ends_with("Controller") {
+                target = swift_type(mut ctx, name, [.Class, .Struct], ["/Controllers/", "/Controller/", "/Routes/"])?
+            }
+            if target is .None && pascal {
+                confidence = 0.75
+                target = swift_type(mut ctx, name, [.Class], ["/Models/", "/Model/", "/Entities/", "/Database/"])?
+            }
+            if target is .None && name.ends_with("Middleware") {
+                confidence = 0.8
+                target = swift_type(mut ctx, name, [.Class, .Struct], ["/Middleware/", "/Middlewares/"])?
+            }
+        }
+        let id = target ?? return .None
+        .Some(bloodcodegraph.resolve.ResolvedRef { original: reference.clone(), target_node_id: id.clone(),
+            confidence, resolved_by: .Framework })
+    }
+
+    fn post_extract(key: str, mut ctx: bloodcodegraph.resolve.ResolutionContext)
+        -> Vec<bloodcodegraph.model.Node> fails { bloodcodegraph.db.SqlError } { [] }
+}
+
+// Apply directory preference only within Swift, even in mixed-language targets.
+priv fn swift_type(mut ctx: bloodcodegraph.resolve.ResolutionContext, name: str,
+    kinds: Vec<bloodcodegraph.model.NodeKind>, dirs: Vec<str>) -> Option<str>
+    needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let first: Option<str> = .None
+    for node in ctx.get_nodes_by_name(name)? {
+        if node.language != .Swift || !kinds.contains(node.kind) { continue }
+        if first is .None { first = .Some(node.id.clone()) }
+        for dir in dirs {
+            if node.file_path.contains(dir) { return .Some(node.id.clone()) }
+        }
+    }
+    move first
+}
+
+priv fn apple_matches(pattern: str, code: str) -> Vec<regex.Captures> {
+    let matcher = regex.Matcher.compile(pattern, regex.CompileOptions { ucp: true, budget: .Runtime }) catch { _ => return [] }
+    matcher.captures_all(code)
+}
+
+priv fn apple_types(path: str, code: str, index: bloodcodegraph.model.LineIndex, pattern: str, prefix: str,
+    kind: bloodcodegraph.model.NodeKind, mut result: bloodcodegraph.resolve.FrameworkExtractionResult) needs { std.sys.Clock } {
+    for cap in apple_matches(pattern, code) {
+        let name = cap.text(code, 1) ?? continue
+        let span = cap.get(0) ?? continue
+        let line = index.position(span.lo).line
+        result.nodes.push(bloodcodegraph.model.Node { id: "$prefix:$path:$name:$line", kind, name: name.clone(),
+            qualified_name: "$path::$name", file_path: path.clone(), language: .Swift, start_line: line, end_line: line,
+            start_column: 0, end_column: name.len(), is_exported: .Some(true), updated_at: std.sys.Clock.wall().ns / 1000000 })
+    }
+}
+
+priv fn vapor_path(prefixes: Map<str, str>, parent: str, args: str) -> str {
+    let path = prefixes.get_cloned(parent) ?? ""
+    for segment in apple_matches("\"([^\"]*)\"", args) {
+        path.push("/")
+        path.push(segment.text(args, 1) ?? "")
+    }
+    move path
+}
+
+priv fn vapor_routes(path: str, code: str, mut result: bloodcodegraph.resolve.FrameworkExtractionResult) needs { std.sys.Clock } {
+    let prefixes: Map<str, str> = Map.new()
+    for cap in apple_matches(r"\blet\s+(\w+)\s*=\s*(\w+)\.grouped\s*\(([^)]*)\)", code) {
+        let prefix = vapor_path(prefixes, cap.text(code, 2) ?? continue, cap.text(code, 3) ?? "")
+        prefixes.insert(cap.text(code, 1) ?? continue, move prefix)
+    }
+    for cap in apple_matches(r"\b(\w+)\.group\s*\(([^)]*)\)\s*\{\s*(\w+)\s+in", code) {
+        let prefix = vapor_path(prefixes, cap.text(code, 1) ?? continue, cap.text(code, 2) ?? "")
+        prefixes.insert(cap.text(code, 3) ?? continue, move prefix)
+    }
+    let index = bloodcodegraph.model.LineIndex.new(code)
+    let pattern = r"\b(\w+)\.(get|post|put|patch|delete|head|options)\s*\(\s*((?:[^,()]+,\s*)*)use:\s*([A-Za-z_][\w.]*)"
+    for cap in apple_matches(pattern, code) {
+        let span = cap.get(0) ?? continue
+        let line = index.position(span.lo).line
+        let method = (cap.text(code, 2) ?? continue).ascii_upper_str()
+        let route = vapor_path(prefixes, cap.text(code, 1) ?? continue, cap.text(code, 3) ?? "")
+        if route.is_empty() { route = "/" }
+        let node = route_node(path, .Swift, line, method, route, std.sys.Clock.wall().ns / 1000000)
+        node.qualified_name = "$path::route:$route"
+        let handler = apple_leaf(cap.text(code, 4) ?? "")
+        if !handler.is_empty() {
+            result.references.push(bloodcodegraph.resolve.UnresolvedRef { from_node_id: node.id.clone(),
+                reference_name: handler.clone(), reference_kind: .References, line, column: 0, file_path: path.clone(), language: .Swift })
+        }
+        result.nodes.push(move node)
+    }
+}
+
+priv fn apple_leaf(name: str) -> str {
+    let dot = std.text.rfind(name, ".") ?? return name.clone()
+    name[dot + 1..name.len()].clone()
+}
+
+priv fn apple_bridge_names(selector: str) -> Vec<str> {
+    let trimmed = std.text.trim_matches(selector, ":")
+    if trimmed.is_empty() { return [] }
+    let first = trimmed[0..(trimmed.find(":") ?? trimmed.len())].clone()
+    let names: Vec<str> = [first.clone()]
+    for prep in ["With", "By", "For", "From", "To", "In", "On"] {
+        let at = first.find(prep) ?? continue
+        if at > 0 { names.push(first[0..at].clone()) }
+    }
+    names.sort()
+    move names
+}
+
+priv fn apple_bridge_target(reference: bloodcodegraph.resolve.UnresolvedRef, mut ctx: bloodcodegraph.resolve.ResolutionContext)
+    -> Option<str> needs { std.sys.Fs, bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let raw = apple_leaf(reference.reference_name)
+    if reference.language == .Swift {
+        let generic: Vec<str> = ["init", "description", "debugDescription", "hash", "isEqual", "isEqualTo", "copy", "mutableCopy",
+            "class", "self", "count", "length", "value", "name", "data", "string", "object", "add", "remove", "update",
+            "load", "save", "reload", "cancel", "start", "stop", "pause", "resume", "close", "open", "show", "hide",
+            "toString", "dealloc", "release", "retain", "autorelease"]
+        if generic.contains(raw) { return .None }
+        for node in ctx.get_nodes_by_kind(.Method)? {
+            if node.language == .ObjC && apple_bridge_names(node.name).contains(raw) { return .Some(node.id.clone()) }
+        }
+    } else if reference.language == .ObjC && raw.contains(":") {
+        for name in apple_bridge_names(raw) {
+            for node in ctx.get_nodes_by_name(name)? {
+                if node.language != .Swift || (node.kind != .Method && node.kind != .Function) { continue }
+                // Probe the declaration and at most three preceding lines.
+                let code = bloodcodegraph.extract.mask_non_code(ctx.read_file(node.file_path) ?? continue, .Swift)
+                let index = bloodcodegraph.model.LineIndex.new(code)
+                let start = if node.start_line > 3 { node.start_line - 3 } else { 1 }
+                let lo = index.offset(start, 0) ?? continue
+                let hi = index.offset(node.start_line + 1, 0) ?? code.len()
+                let window = code[lo..hi].clone()
+                if window.contains("@objc") && !window.contains("@nonobjc") { return .Some(node.id.clone()) }
+            }
+        }
+    }
+    .None
+}

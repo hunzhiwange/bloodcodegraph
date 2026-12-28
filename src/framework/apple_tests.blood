@@ -1,0 +1,205 @@
+namespace bloodcodegraph.framework
+
+priv fn apple_fixture(db: bloodcodegraph.db.Connection, root: str, path: str, source: str)
+    needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { std.sys.IoError, bloodcodegraph.db.SqlError } {
+    std.sys.Fs.make_dir_all("$root/${std.path.parent(path) ?? ""}")?
+    std.sys.write_text("$root/$path", source)?
+    let lang: bloodcodegraph.model.Language = if path.ends_with(".swift") { .Swift } else { .ObjC }
+    let result = if lang == .Swift { bloodcodegraph.extract.extract_swift(path, source) }
+        else { bloodcodegraph.extract.extract_objc(path, source) }
+    assert result.errors.is_empty()
+    db.upsert_file(bloodcodegraph.model.FileRecord { path: path.clone(), content_hash: source.clone(),
+        language: lang, size: source.len(), modified_at: 1, indexed_at: 1, node_count: result.nodes.len() })?
+    for node in result.nodes { db.insert_node(node)? }
+}
+
+priv fn apple_ref(name: str, language: bloodcodegraph.model.Language) -> bloodcodegraph.resolve.UnresolvedRef {
+    bloodcodegraph.resolve.UnresolvedRef { from_node_id: "caller", reference_name: name.clone(),
+        reference_kind: .Calls, line: 4, column: 3, file_path: if language == .Swift { "A.swift" } else { "B.m" }, language }
+}
+
+test "commented markers and declarations do not activate Apple frameworks" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, AppleHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let rules = FrameworkRegistry.new()
+        register_apple(mut rules)
+        apple_fixture(db, root, "Package.swift", "// vapor import SwiftUI\n/* import UIKit import Vapor */\nstruct FakeView: View {}")?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        assert rules.detect(mut ctx).applicable(.Swift).is_empty()
+    }
+}
+
+test "SwiftUI prefers Swift view structs and preserves main annotation lines" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, AppleHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let rules = FrameworkRegistry.new()
+        register_apple(mut rules)
+        let source = "import SwiftUI\n// struct Fake: View {}\n@main\nstruct Demo: App {}\nstruct HomeView: Hashable, View {}\nclass HomeStore {}"
+        apple_fixture(db, root, "App/Views/Home.swift", source)?
+        apple_fixture(db, root, "App/Models/Other.swift", "struct HomeView {}")?
+        apple_fixture(db, root, "A.m", "@interface HomeStore : NSObject\n@end")?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let active = rules.detect(mut ctx)
+        assert active.applicable(.Swift) == ["swiftui", "swift-objc-bridge"]
+        let nodes: Vec<bloodcodegraph.model.Node> = []
+        assert active.extract("App/Views/Home.swift", source, .Swift, mut nodes).is_empty()
+        assert nodes.len() == 2 && nodes[0].id == "view:App/Views/Home.swift:HomeView:5"
+        assert nodes[0].kind == .Component && nodes[0].qualified_name == "App/Views/Home.swift::HomeView"
+        assert nodes[1].id == "app:App/Views/Home.swift:Demo:3" && nodes[1].kind == .Class
+        for name in ["HomeStore", "HomeView"] {
+            let resolved = active.resolve(apple_ref(name, .Swift), mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
+            assert resolved.confidence == 0.85 && resolved.resolved_by == .Framework
+            assert resolved.target_node_id == ctx.get_nodes_by_qualified_name("Home.swift::$name")?[0].id
+        }
+    }
+}
+
+test "UIKit separates controllers views cells and delegate protocols" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, AppleHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let rules = FrameworkRegistry.new()
+        register_apple(mut rules)
+        let source = "/* class Fake: UIView {} */\nclass CardView: UIView {}\nclass ListViewController: UIViewController {}\nclass ListCell: UITableViewCell {}\nprotocol ListDelegate {}"
+        apple_fixture(db, root, "A.swift", source)?
+        apple_fixture(db, root, "App/Views/Card.m", "@interface CardView : UIView\n@end")?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let active = rules.detect(mut ctx)
+        assert active.applicable(.Swift) == ["uikit", "swift-objc-bridge"]
+        let nodes: Vec<bloodcodegraph.model.Node> = []
+        assert active.extract("A.swift", source, .Swift, mut nodes).is_empty()
+        assert nodes.len() == 2 && nodes[0].id == "viewcontroller:A.swift:ListViewController:3"
+        assert nodes[1].id == "uiview:A.swift:CardView:2" && nodes[1].qualified_name == "A.swift::CardView"
+        for name in ["CardView", "ListViewController", "ListCell", "ListDelegate"] {
+            let resolved = active.resolve(apple_ref(name, .Swift), mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
+            assert resolved.target_node_id == ctx.get_nodes_by_qualified_name("A.swift::$name")?[0].id
+            assert resolved.confidence == (if name == "CardView" || name == "ListDelegate" { 0.8 } else { 0.85 })
+        }
+    }
+}
+
+test "Vapor composes literal group paths and binds controller references" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, AppleHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let rules = FrameworkRegistry.new()
+        register_apple(mut rules)
+        std.sys.write_text("$root/Package.swift", "let url = \"https://github.com/vapor/vapor\"")?
+        let source = "struct TodoController {}\nlet api = app.grouped(\"api\", \"v1\")\nlet todos = api.grouped(\"todos\")\ntodos.get(use: index)\ntodos.group(\":id\") { todo in\n todo.delete(use: self.remove)\n}\nrouter.post(\"users\", User.parameter, \"edit\", use: self.edit)\napp.head(use: check)\nEnvironment.get(\"DATABASE_HOST\")\n// app.get(use: fake)"
+        apple_fixture(db, root, "A.swift", source)?
+        apple_fixture(db, root, "App/Controllers/B.m", "@interface TodoController : NSObject\n@end")?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let active = rules.detect(mut ctx)
+        assert active.applicable(.Swift) == ["vapor", "swift-objc-bridge"]
+        let nodes: Vec<bloodcodegraph.model.Node> = []
+        let refs = active.extract("A.swift", source, .Swift, mut nodes)
+        assert nodes.len() == 4 && refs.len() == 4
+        assert nodes[0].id == "route:A.swift:4:GET:/api/v1/todos"
+        assert nodes[1].qualified_name == "A.swift::route:/api/v1/todos/:id"
+        let names = ["GET /api/v1/todos", "DELETE /api/v1/todos/:id", "POST /users/edit", "HEAD /"]
+        let handlers = ["index", "remove", "edit", "check"]
+        let lines: Vec<u64> = [4, 6, 8, 9]
+        for i in 0..4 {
+            assert nodes[i].name == names[i] && nodes[i].start_line == lines[i]
+            assert refs[i].reference_name == handlers[i] && refs[i].from_node_id == nodes[i].id
+            assert refs[i].line == lines[i] && refs[i].column == 0 && refs[i].reference_kind == .References
+        }
+        let resolved = active.resolve(apple_ref("TodoController", .Swift), mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
+        assert resolved.target_node_id == ctx.get_nodes_by_qualified_name("A.swift::TodoController")?[0].id
+        assert resolved.confidence == 0.85
+    }
+}
+
+test "Swift ObjC bridge checks selector direction exposure and generic names" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, AppleHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let rules = FrameworkRegistry.new()
+        register_apple(mut rules)
+        apple_fixture(db, root, "A.swift", "class Chart {\n@objc\nfunc animate() {}\n\n\n\n// @objc\nfunc hidden() {}\n@objc func visible() {}\n@nonobjc func secret() {}\nfunc fetchEntry() {}\n}")?
+        apple_fixture(db, root, "B.mm", "@implementation Cache\n- (id)fetchEntryForKey:(id)x { return x; }\n- (id)initWithFrame:(id)x { return x; }\n- (void)animate:(id)x {}\n@end")?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let active = rules.detect(mut ctx)
+        assert active.applicable(.ObjC) == ["swift-objc-bridge"] && active.applicable(.JavaScript).is_empty()
+        assert active.claims_reference(.Swift, "tableView:didSelectRowAtIndexPath:")
+        assert !active.claims_reference(.ObjC, "animate")
+        let objc = active.resolve(apple_ref("cache.fetchEntry", .Swift), mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
+        assert objc.target_node_id == ctx.get_nodes_by_qualified_name("B.mm::Cache::fetchEntryForKey:")?[0].id
+        let swift = active.resolve(apple_ref("chart.animateWithDuration:delay:", .ObjC), mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
+        assert swift.target_node_id == ctx.get_nodes_by_qualified_name("A.swift::Chart::animate")?[0].id
+        assert swift.confidence == 0.6 && objc.confidence == 0.6
+        assert active.resolve(apple_ref("init", .Swift), mut ctx)? is .None
+        for name in ["animate", "hidden:", "secret:", "unknown:"] {
+            assert active.resolve(apple_ref(name, .ObjC), mut ctx)? is .None
+        }
+    }
+}
+
+test "Swift imports activate Vapor and UIKit without a manifest and filter non Swift inputs" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, AppleHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let rules = FrameworkRegistry.new()
+        register_apple(mut rules)
+        apple_fixture(db, root, "A.swift", "import Vapor\nimport UIKit\nstruct AuthMiddleware {}\nclass User {}")?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let active = rules.detect(mut ctx)
+        assert active.applicable(.Swift) == ["uikit", "vapor"] && active.applicable(.ObjC).is_empty()
+        let source = "app.get(\"users\", use: listUsers)"
+        let nodes: Vec<bloodcodegraph.model.Node> = []
+        assert active.extract("A.m", source, .Swift, mut nodes).is_empty()
+        assert active.extract("A.swift", source, .ObjC, mut nodes).is_empty()
+        assert nodes.is_empty()
+        let refs = active.extract("A.swift", source, .Swift, mut nodes)
+        assert nodes.len() == 1 && nodes[0].name == "GET /users" && refs[0].reference_name == "listUsers"
+        for name in ["AuthMiddleware", "User"] {
+            let resolved = active.resolve(apple_ref(name, .Swift), mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
+            assert resolved.target_node_id == ctx.get_nodes_by_qualified_name("A.swift::$name")?[0].id
+            assert resolved.confidence == (if name == "User" { 0.75 } else { 0.8 })
+        }
+    }
+}
+
+test "Xcode workspace activates SwiftUI without imports" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, AppleHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        db.upsert_file(bloodcodegraph.model.FileRecord { path: "Demo.xcworkspace", content_hash: "workspace",
+            language: .Swift, size: 0, modified_at: 1, indexed_at: 1, node_count: 0 })?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let rules = FrameworkRegistry.new()
+        register_apple(mut rules)
+        assert rules.detect(mut ctx).applicable(.Swift) == ["swiftui"]
+    }
+}
