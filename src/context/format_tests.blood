@@ -1,0 +1,149 @@
+namespace bloodcodegraph.api
+
+test "reports preserve graph locations, fenced source and call direction" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let g = CodeGraph.init_sync(tmp.path(), "")?
+        defer g.destroy()
+        std.sys.write_text("${tmp.path()}/a.ts","header\n函数\n```\nfinish()")?
+        g.connection()?.exec(r#"
+            INSERT INTO nodes(id,kind,name,qualified_name,file_path,language,start_line,end_line,start_column,end_column,updated_at) VALUES
+            ('a','function','startFlow','startFlow','a.ts','typescript',2,3,0,0,1),
+            ('b','method','bridge','bridge','b.ts','typescript',7,9,0,0,1),
+            ('c','function','endFlow','endFlow','a.ts','typescript',4,4,0,0,1);
+            INSERT INTO edges(source,target,kind,line) VALUES ('a','b','calls',3),('b','c','calls',8);
+        "#)?
+        let input = TaskInput.Details(TaskInputDetails { title: "startFlow", description: .Some("endFlow") })
+        let .Formatted(md) = g.build_context(input,.None) else { assert false; return }
+        assert md.contains("**Query:** startFlow: endFlow")
+        assert md.contains("**startFlow** (function) - a.ts:2") && md.contains("**endFlow** (function) - a.ts:4")
+        assert md.contains("b.ts: bridge:7") && md.contains("startFlow → bridge → endFlow")
+        assert md.contains("````typescript\n函数\n```\n````")
+        let .Formatted(raw) = g.build_context(input,.Some(BuildContextOptions { format: .Json })) else { assert false; return }
+        let report = std.json.decode<ContextReport>(raw)?
+        assert report.query == "startFlow: endFlow" && report.stats.node_count == 3
+        assert report.related_files == ["a.ts","b.ts"] && report.nodes[2].name == "bridge"
+        assert report.nodes[0].start_line == 2 && report.nodes[1].start_line == 4 && report.nodes[2].start_line == 7
+        assert report.edges.len() == 2
+        for e in report.edges {
+            assert (e.source == "a" && e.target == "b" && e.line == .Some(3)) ||
+                (e.source == "b" && e.target == "c" && e.line == .Some(8))
+        }
+        assert report.stats.total_code_size == 18 && !raw.contains("Call paths")
+        let small = g.build_context_struct(.Query("startFlow"),.Some(BuildContextOptions {
+            max_nodes: 1, max_code_blocks: 1, max_code_block_size: 4 }))?
+        assert small.code_blocks[0].content == "函\n... (truncated) ..."
+        assert small.stats.edge_count == 0 && build_call_paths_section(small.subgraph).is_empty()
+        let .Formatted(plain) = g.build_context(input,.Some(BuildContextOptions { include_code: false })) else { assert false; return }
+        assert !plain.contains("### Code")
+    }
+}
+
+priv fn report_graph() -> ContextSubgraph {
+    let graph = ContextSubgraph { roots: ["a","c"], confidence: .Some(.Low) }
+    for id in ["a","b","c","d","e"] {
+        graph.nodes.insert(id.clone(),bloodcodegraph.model.Node { id: id.clone(), name: id.clone(), kind: .Function,
+            qualified_name: id.clone(), file_path: "src/$id.ts", language: .TypeScript, start_line: 1,
+            end_line: 2, start_column: 0, end_column: 0, updated_at: 0 })
+    }
+    let meta = Map.new<str,std.json.Value>()
+    meta.insert("synthesizedBy",.Str("callback"))
+    meta.insert("via",.Str("on"))
+    meta.insert("registeredAt",.Str("src/a.ts:2"))
+    graph.edges = [
+        bloodcodegraph.model.Edge { source: "a", target: "b", kind: .Calls, provenance: .Some(.Heuristic), metadata: .Some(move meta) },
+        bloodcodegraph.model.Edge { source: "b", target: "c", kind: .Calls },
+        bloodcodegraph.model.Edge { source: "c", target: "a", kind: .Calls },
+        bloodcodegraph.model.Edge { source: "b", target: "missing", kind: .Calls },
+        bloodcodegraph.model.Edge { source: "a", target: "e", kind: .References }]
+    move graph
+}
+
+test "call chains stop at cycles, require two roots and annotate only dynamic hops" {
+    let graph = report_graph()
+    let paths = build_call_paths_section(graph)
+    assert paths.contains("- a →[callback via `on` @src/a.ts:2] b → c\n")
+    assert !paths.contains("missing") && !paths.contains(" → e") && !paths.contains("b → c → a")
+    let note = build_low_confidence_note(get_entry_points(graph))
+    assert note.starts_with("\n\n### ⚠️ Low-confidence match") && note.contains("a likely area: `src`\n")
+    graph.roots = ["a","d"]
+    assert build_call_paths_section(graph).is_empty()
+    graph.roots = []
+    assert build_call_paths_section(graph).is_empty()
+}
+
+test "tree groups outgoing relations and abbreviates large groups" {
+    let graph = report_graph()
+    let tree = format_subgraph_tree(graph,get_entry_points(graph))
+    assert tree.contains("function: a (src/a.ts:1)\n  └── calls → b\n  └── references → e")
+    assert tree.contains("Other relevant symbols:\n  function: d") && !tree.contains("missing")
+    for id in ["c","d","e"] {
+        graph.edges.push(bloodcodegraph.model.Edge { source: "a", target: id.clone(), kind: .Calls })
+    }
+    assert format_subgraph_tree(graph,get_entry_points(graph)).contains("├── calls: b, c, d and 1 more")
+    assert format_bytes(1023) == "1023 bytes" && format_bytes(1536) == "1.5 KB" && format_bytes(1048576) == "1.0 MB"
+}
+
+test "empty and clipped graphs produce parseable reports without dangling associations" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let g = CodeGraph.init_sync(tmp.path(),"")?
+        defer g.destroy()
+        let ctx = g.compose_context("文\"字",report_graph(),BuildContextOptions { include_code: false })
+        let raw = format_context_as_json(ctx)
+        let report = std.json.decode<ContextReport>(raw)?
+        assert report.edges.len() == 4 && report.stats.edge_count == 4 && report.query == "文\"字"
+        assert !raw.contains("missing") && !raw.contains("metadata") && !raw.contains("provenance")
+        assert !raw.contains(LOW_CONFIDENCE_MARKER) && raw.contains("\"entryPoints\"")
+        let .Formatted(empty) = g.build_context(.Query(""),.Some(BuildContextOptions { format: .Json, max_nodes: 0 })) else { assert false; return }
+        let parsed = std.json.decode<ContextReport>(empty)?
+        assert parsed.nodes.is_empty() && parsed.edges.is_empty() && parsed.stats.total_code_size == 0
+    }
+}
+
+test "query failures stay distinct from an empty match" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let g = CodeGraph.init_sync(tmp.path(),"")?
+        defer g.destroy()
+        let .Formatted(none) = g.build_context(.Query("unknownFlow"),.None) else { assert false; return }
+        assert none == "## Code Context\n\n**Query:** unknownFlow\n"
+        g.connection()?.exec("DROP TABLE nodes")?
+        let .Formatted(error) = g.build_context(.Query("unknownFlow"),.None) else { assert false; return }
+        assert error.is_empty()
+    }
+}
+
+test "low confidence guidance is confined to the markdown builder" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let g = CodeGraph.init_sync(tmp.path(),"")?
+        defer g.destroy()
+        g.connection()?.exec(r#"
+            INSERT INTO nodes(id,kind,name,qualified_name,file_path,language,start_line,end_line,start_column,end_column,updated_at)
+            VALUES ('flat','constant','FLAT','FLAT','src/constants.ts','typescript',1,1,0,0,1)
+        "#)?
+        let input = TaskInput.Query("flat object thing")
+        let .Formatted(md) = g.build_context(input,.None) else { assert false; return }
+        assert md.contains(LOW_CONFIDENCE_MARKER) && md.contains("`bloodcodegraph_files` a likely area: `src`")
+        let .Formatted(json) = g.build_context(input,.Some(BuildContextOptions { format: .Json })) else { assert false; return }
+        let report = std.json.decode<ContextReport>(json)?
+        assert report.entry_points[0].id == "flat" && !json.contains(LOW_CONFIDENCE_MARKER)
+    }
+}
+
+test "call path ranking drops suffixes and limits output to three chains" {
+    let graph = report_graph()
+    graph.roots = ["a","b","c"]
+    graph.edges = []
+    for pair in ["ab","bc","cd","ce","bd","be"] {
+        graph.edges.push(bloodcodegraph.model.Edge { source: pair[0..1].clone(), target: pair[1..2].clone(), kind: .Calls })
+    }
+    let paths = build_call_paths_section(graph)
+    assert paths.contains("- a → b → c → d\n- a → b → c → e\n- a → b → d\n")
+    assert !paths.contains("- b →") && !paths.contains("- a → b → e")
+}

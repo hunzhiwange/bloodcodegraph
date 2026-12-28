@@ -1,0 +1,392 @@
+namespace bloodcodegraph.api
+
+pub const LOW_CONFIDENCE_MARKER: str = "### ⚠️ Low-confidence match"
+
+// The report deliberately omits storage fields, column spans and internal evidence.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ReportNode {
+    id: str
+    kind: bloodcodegraph.model.NodeKind
+    name: str
+    qualified_name: str
+    file_path: str
+    language: bloodcodegraph.model.Language
+    start_line: u64
+    end_line: u64
+    @std.Json(omit_empty) signature: Option<str> = .None
+    @std.Json(omit_empty) docstring: Option<str> = .None
+    @std.Json(omit_empty) visibility: Option<bloodcodegraph.model.Visibility> = .None
+    @std.Json(omit_empty) is_exported: Option<bool> = .None
+    @std.Json(omit_empty) is_async: Option<bool> = .None
+    @std.Json(omit_empty) is_static: Option<bool> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ReportBlock {
+    file_path: str
+    start_line: u64
+    end_line: u64
+    language: bloodcodegraph.model.Language
+    content: str
+    @std.Json(omit_empty) node_name: Option<str> = .None
+    @std.Json(omit_empty) node_kind: Option<bloodcodegraph.model.NodeKind> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ContextReport {
+    query: str
+    summary: str
+    entry_points: Vec<ReportNode> = []
+    nodes: Vec<ReportNode> = []
+    edges: Vec<bloodcodegraph.model.Edge> = []
+    code_blocks: Vec<ReportBlock> = []
+    related_files: Vec<str>
+    stats: TaskContextStats
+}
+
+priv fn report_node(n: bloodcodegraph.model.Node) -> ReportNode {
+    ReportNode { id: n.id.clone(), kind: n.kind, name: n.name.clone(), qualified_name: n.qualified_name.clone(),
+        file_path: n.file_path.clone(), language: n.language, start_line: n.start_line, end_line: n.end_line,
+        signature: n.signature.clone(), docstring: n.docstring.clone(), visibility: n.visibility,
+        is_exported: n.is_exported, is_async: n.is_async, is_static: n.is_static }
+}
+
+priv fn ordered_nodes(graph: ContextSubgraph) -> Vec<bloodcodegraph.model.Node> {
+    let rows: Vec<bloodcodegraph.model.Node> = []
+    for id in graph.nodes.keys() {
+        if graph.nodes.lookup(id) is .Some(n) { rows.push(n.clone()) }
+    }
+    rows.sort_by({ a,b => source_order(a,b) })
+    move rows
+}
+
+priv fn internal_edge(graph: ContextSubgraph, e: bloodcodegraph.model.Edge) -> bool {
+    graph.nodes.contains(e.source) && graph.nodes.contains(e.target)
+}
+
+pub fn format_context_as_json(ctx: TaskContext) -> str {
+    let report = ContextReport { query: ctx.query.clone(), summary: ctx.summary.clone(),
+        related_files: ctx.related_files.clone(), stats: ctx.stats.clone() }
+    for n in ctx.entry_points { report.entry_points.push(report_node(n)) }
+    for n in ordered_nodes(ctx.subgraph) { report.nodes.push(report_node(n)) }
+    for e in ctx.subgraph.edges {
+        if internal_edge(ctx.subgraph,e) {
+            report.edges.push(bloodcodegraph.model.Edge { source: e.source.clone(), target: e.target.clone(),
+                kind: e.kind, line: e.line, column: e.column })
+        }
+    }
+    report.stats.edge_count = report.edges.len()
+    for b in ctx.code_blocks {
+        let block = ReportBlock { file_path: b.file_path.clone(), start_line: b.start_line,
+            end_line: b.end_line, language: b.language, content: b.content.clone() }
+        if b.node is .Some(n) {
+            block.node_name = .Some(n.name.clone())
+            block.node_kind = .Some(n.kind)
+        }
+        report.code_blocks.push(move block)
+    }
+    std.json.encode_pretty(report)
+}
+
+priv fn context_location(n: bloodcodegraph.model.Node) -> str {
+    if n.start_line == 0 { return n.file_path.clone() }
+    "${n.file_path}:${n.start_line}"
+}
+
+priv fn code_fence(content: str) -> str {
+    let fence = "```"
+    let run: u64 = 0
+    for i in 0..content.len() {
+        if content.byte(i) == 96 {
+            run += 1
+            if run >= fence.len() { fence.push("`") }
+        } else { run = 0 }
+    }
+    move fence
+}
+
+pub fn format_context_as_markdown(ctx: TaskContext) -> str {
+    let lines: Vec<str> = ["## Code Context\n","**Query:** ${ctx.query}\n"]
+    let entries = Set.new<str>()
+    if !ctx.entry_points.is_empty() {
+        lines.push("### Entry Points\n")
+        for generated in [false,true] {
+            for n in ctx.entry_points {
+                if bloodcodegraph.extract.is_generated_file(n.file_path) != generated { continue }
+                let _ = entries.insert(n.id.clone())
+                lines.push("- **${n.name}** (${n.kind.key()}) - ${context_location(n)}")
+                if n.signature is .Some(sig) { lines.push("  `$sig`") }
+            }
+        }
+        lines.push("")
+    }
+    let count: u64 = 0
+    let file = ""
+    let names: Vec<str> = []
+    for n in ordered_nodes(ctx.subgraph) {
+        if entries.contains(n.id) || bloodcodegraph.extract.is_generated_file(n.file_path) { continue }
+        if count == 0 { lines.push("### Related Symbols\n") }
+        if file != n.file_path {
+            if !names.is_empty() { lines.push("- $file: ${std.text.join(names,", ")}") }
+            names = []
+            file = n.file_path.clone()
+        }
+        names.push("${n.name}:${n.start_line}")
+        count += 1
+        if count == 10 { break }
+    }
+    if count > 0 {
+        lines.push("- $file: ${std.text.join(names,", ")}")
+        lines.push("")
+    }
+    if !ctx.code_blocks.is_empty() {
+        lines.push("### Code\n")
+        for generated in [false,true] {
+            for b in ctx.code_blocks {
+                if bloodcodegraph.extract.is_generated_file(b.file_path) != generated { continue }
+                let name = if b.node is .Some(n) { n.name.clone() } else { "Unknown" }
+                let fence = code_fence(b.content)
+                lines.push("#### $name (${b.file_path}:${b.start_line})\n")
+                lines.push("$fence${b.language.key()}")
+                lines.push(b.content.clone())
+                lines.push("$fence\n")
+            }
+        }
+    }
+    std.text.join(lines,"\n")
+}
+
+pub fn build_low_confidence_note(entries: Vec<bloodcodegraph.model.Node>) -> str {
+    let dirs: Vec<str> = []
+    for n in entries {
+        let path = n.file_path
+        let slash = std.text.rfind(path,"/") ?? 0
+        let dir = if slash > 0 { path[0..slash].clone() } else { path.clone() }
+        let quoted = "`$dir`"
+        if !dirs.contains(quoted) { dirs.push(move quoted) }
+        if dirs.len() == 4 { break }
+    }
+    let out = "\n\n$LOW_CONFIDENCE_MARKER\n\nThis query matched mostly on common words, so the entry points above may be off-target — treat them as a starting point, not a complete answer. For a reliable result:\n- `bloodcodegraph_explore` with the **exact symbol names** you are after (class / function / method names), or\n- `bloodcodegraph_search <name>` for one specific symbol"
+    if !dirs.is_empty() { out.push("\n- `bloodcodegraph_files` a likely area: ${std.text.join(dirs,", ")}") }
+    out.push("\n\nDo not assume the list above is comprehensive.")
+    move out
+}
+
+priv fn evidence(fields: Map<str,std.json.Value>, key: str) -> Option<str> {
+    let .Some(v) = fields.lookup(key) else { return .None }
+    if v is .Str(s) { return .Some(s.clone()) }
+    .Some(std.json.encode(v))
+}
+
+priv fn hop_label(e: bloodcodegraph.model.Edge) -> Option<str> {
+    if e.provenance != .Some(.Heuristic) { return .None }
+    let .Some(fields) = e.metadata else { return .None }
+    let .Some(kind) = evidence(fields,"synthesizedBy") else { return .None }
+    let at = if evidence(fields,"registeredAt") is .Some(s) { " @$s" } else { "" }
+    let via = evidence(fields,"via")
+    let event = evidence(fields,"event")
+    match kind {
+        "callback" => {
+            let name = if via is .Some(s) { "`$s`" } else { "registrar" }
+            .Some("callback via $name$at")
+        },
+        "react-render" => .Some("React re-render via setState$at"),
+        "jsx-render" => .Some("renders <${via ?? "child"}>"),
+        "vue-handler" => .Some("Vue @${event ?? "event"} handler"),
+        _ => {
+            let name = if event is .Some(s) { "`$s`" } else { "" }
+            .Some("event $name$at")
+        }
+    }
+}
+
+priv struct CallChain {
+    ids: Vec<str>
+    roots: u64
+    order: u64
+}
+
+priv struct ChainSearch {
+    remaining: u64 = 2000
+    chains: Vec<CallChain> = []
+}
+
+priv fn collect_chains(mut search: ChainSearch, adj: Map<str,Vec<str>>, roots: Vec<str>, path: Vec<str>, hits: u64) {
+    if search.remaining == 0 { return }
+    search.remaining -= 1
+    let leaf = true
+    if path.len() < 6 && adj.lookup(path[path.len()-1]) is .Some(next) {
+        for id in next {
+            if search.remaining == 0 { return }
+            if path.contains(id) { continue }
+            leaf = false
+            let branch = path.clone()
+            branch.push(id.clone())
+            let count = hits
+            if roots.contains(id) { count += 1 }
+            collect_chains(mut search,adj,roots,branch,count)
+        }
+    }
+    if leaf && path.len() >= 3 && hits >= 2 {
+        let order = search.chains.len()
+        search.chains.push(CallChain { ids: path.clone(), roots: hits, order })
+    }
+}
+
+priv fn covered_chain(kept: Vec<CallChain>, ids: Vec<str>) -> bool {
+    for chain in kept {
+        if chain.ids.len() < ids.len() { continue }
+        for i in 0..=(chain.ids.len()-ids.len()) {
+            let same = true
+            for j in 0..ids.len() {
+                if chain.ids[i+j] != ids[j] { same = false; break }
+            }
+            if same { return true }
+        }
+    }
+    false
+}
+
+pub fn build_call_paths_section(graph: ContextSubgraph) -> str {
+    if graph.roots.len() < 2 { return "" }
+    let adj: Map<str,Vec<str>> = Map.new()
+    let labels: Map<str,str> = Map.new()
+    for e in graph.edges {
+        if e.kind != .Calls || !internal_edge(graph,e) { continue }
+        let targets = adj.remove(e.source) ?? []
+        targets.push(e.target.clone())
+        adj.insert(e.source.clone(),move targets)
+        if hop_label(e) is .Some(label) { labels.insert("${e.source.len()}:${e.source}${e.target}",label.clone()) }
+    }
+    let search = ChainSearch {}
+    let starts: u64 = 0
+    for id in graph.roots {
+        if !adj.contains(id) { continue }
+        collect_chains(mut search,adj,graph.roots,[id.clone()],1)
+        starts += 1
+        if starts == 5 { break }
+    }
+    search.chains.sort_by({ a,b =>
+        if a.roots != b.roots { return b.roots.cmp(a.roots) }
+        if a.ids.len() != b.ids.len() { return b.ids.len().cmp(a.ids.len()) }
+        a.order.cmp(b.order)
+    })
+    if search.chains.is_empty() { return "" }
+    let out = "\n\n## Call paths\n\nExecution flow among the key symbols (traced through the call graph):\n\n"
+    let kept: Vec<CallChain> = []
+    let dynamic = false
+    for chain in search.chains {
+        if covered_chain(kept,chain.ids) { continue }
+        kept.push(chain.clone())
+        out.push("- ")
+        for i in 0..chain.ids.len() {
+            let id = chain.ids[i]
+            if i > 0 {
+                let key = "${chain.ids[i-1].len()}:${chain.ids[i-1]}$id"
+                if labels.lookup(key) is .Some(label) {
+                    out.push(" →[$label] ")
+                    dynamic = true
+                } else { out.push(" → ") }
+            }
+            if graph.nodes.lookup(id) is .Some(n) { out.push(n.name) }
+        }
+        out.push("\n")
+        if kept.len() == 3 { break }
+    }
+    if dynamic {
+        out.push("\n_Hops marked `[callback/event …]` are dynamic dispatch bridged by bloodcodegraph (with the registration site); the rest are direct calls. bloodcodegraph_node any symbol for its body._\n")
+    } else {
+        out.push("\n_bloodcodegraph_node any symbol above for its source + its own callers/callees._\n")
+    }
+    move out
+}
+
+priv fn tree_signature(sig: str) -> str {
+    let prefix = ""
+    let count: u64 = 0
+    for c in sig.chars() {
+        if count == 50 { return "$prefix..." }
+        if count < 47 { std.text.push_scalar(mut prefix,c) }
+        count += 1
+    }
+    sig.clone()
+}
+
+priv fn tree_symbol(n: bloodcodegraph.model.Node) -> str {
+    "${n.kind.key()}: ${n.name} (${context_location(n)})"
+}
+
+priv fn tree_node(graph: ContextSubgraph, n: bloodcodegraph.model.Node, prefix: str,
+    mut printed: Set<str>, mut lines: Vec<str>) {
+    if !graph.nodes.contains(n.id) || !printed.insert(n.id.clone()) { return }
+    let sig = if n.signature is .Some(s) { " - ${tree_signature(s)}" } else { "" }
+    lines.push("$prefix${tree_symbol(n)}$sig")
+    let kinds: Vec<bloodcodegraph.model.EdgeKind> = []
+    let children: Vec<str> = []
+    for e in graph.edges {
+        if e.source != n.id || !graph.nodes.contains(e.target) { continue }
+        match e.kind {
+            .Calls | .Extends | .Implements | .Imports | .References => {
+                if !kinds.contains(e.kind) { kinds.push(e.kind) }
+                if children.len() < 3 { children.push(e.target.clone()) }
+            },
+            _ => ()
+        }
+    }
+    let indent = "$prefix  "
+    for kind in kinds {
+        let names: Vec<str> = []
+        for e in graph.edges {
+            if e.source == n.id && e.kind == kind && graph.nodes.lookup(e.target) is .Some(target) {
+                names.push(target.name.clone())
+            }
+        }
+        if names.len() > 3 {
+            let extra = names.len()-3
+            names.truncate(3)
+            lines.push("$indent├── ${kind.key()}: ${std.text.join(names,", ")} and $extra more")
+        } else {
+            for i in 0..names.len() {
+                let bar = if i+1 == names.len() { "└──" } else { "├──" }
+                lines.push("$indent$bar ${kind.key()} → ${names[i]}")
+            }
+        }
+    }
+    if prefix.is_empty() {
+        for id in children {
+            if graph.nodes.lookup(id) is .Some(target) { tree_node(graph,target,indent,mut printed,mut lines) }
+        }
+    }
+}
+
+pub fn format_subgraph_tree(graph: ContextSubgraph, entries: Vec<bloodcodegraph.model.Node>) -> str {
+    let lines: Vec<str> = []
+    let printed = Set.new<str>()
+    for n in entries {
+        tree_node(graph,n,"",mut printed,mut lines)
+        lines.push("")
+    }
+    let remaining = graph.nodes.len()-printed.len()
+    if remaining > 10 { lines.push("... and $remaining more related symbols") }
+    else if remaining > 0 {
+        lines.push("Other relevant symbols:")
+        for n in ordered_nodes(graph) {
+            if !printed.contains(n.id) { lines.push("  ${tree_symbol(n)}") }
+        }
+    }
+    std.text.join(lines,"\n").trim().clone()
+}
+
+pub fn format_bytes(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes bytes" }
+    let unit: u64 = if bytes < 1048576 { 1024 } else { 1048576 }
+    let suffix = if unit == 1024 { "KB" } else { "MB" }
+    let scaled = (bytes%unit)*10
+    let tenths = (bytes/unit)*10 + scaled/unit
+    let rem = scaled%unit
+    if rem > unit/2 || (rem == unit/2 && tenths%2 == 1) { tenths += 1 }
+    "${tenths/10}.${tenths%10} $suffix"
+}

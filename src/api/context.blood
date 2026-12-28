@@ -1,0 +1,106 @@
+namespace bloodcodegraph.api
+
+pub struct TaskInputDetails {
+    pub title: str
+    pub description: Option<str> = .None
+}
+
+pub enum TaskInput { Query(str), Details(TaskInputDetails) }
+
+@derive(Copy, std.Eq)
+pub enum ContextFormat { Markdown, Json }
+
+pub struct BuildContextOptions {
+    pub max_nodes: u64 = 20
+    pub max_code_blocks: u64 = 5
+    pub max_code_block_size: u64 = 1500
+    pub include_code: bool = true
+    pub format: ContextFormat = .Markdown
+    pub search_limit: u64 = 3
+    pub traversal_depth: u64 = 1
+    pub min_score: f64 = 0.3
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct TaskContextStats {
+    pub node_count: u64
+    pub edge_count: u64
+    pub file_count: u64
+    pub code_block_count: u64
+    pub total_code_size: u64
+}
+
+pub struct TaskContext {
+    pub query: str
+    pub subgraph: ContextSubgraph
+    pub entry_points: Vec<bloodcodegraph.model.Node>
+    pub code_blocks: Vec<CodeBlock>
+    pub related_files: Vec<str>
+    pub summary: str
+    pub stats: TaskContextStats
+}
+
+pub enum BuildContextResult { Context(TaskContext), Formatted(str) }
+
+priv fn task_query(input: TaskInput) -> str {
+    match input {
+        .Query(q) => q.clone(),
+        .Details(d) => {
+            if d.description is .Some(desc) && !desc.is_empty() { return "${d.title}: $desc" }
+            d.title.clone()
+        }
+    }
+}
+
+pub fn CodeGraph.compose_context(g: CodeGraph, query: str, graph: ContextSubgraph, opt: BuildContextOptions)
+    -> TaskContext needs { std.sys.Fs } {
+    let selected = ContextSubgraph { nodes: graph.nodes.clone(), roots: graph.roots.clone(), confidence: graph.confidence }
+    for e in graph.edges { if internal_edge(graph,e) { selected.edges.push(e.clone()) } }
+    let entries = get_entry_points(graph)
+    let files = get_related_files(graph)
+    let blocks: Vec<CodeBlock> = []
+    if opt.include_code { blocks = g.extract_code_blocks(graph,opt.max_code_blocks,opt.max_code_block_size) }
+    let bytes: u64 = 0
+    for block in blocks { bytes += block.content.len() }
+    let stats = TaskContextStats { node_count: graph.nodes.len(), edge_count: selected.edges.len(),
+        file_count: files.len(), code_block_count: blocks.len(), total_code_size: bytes }
+    let names: Vec<str> = []
+    for n in entries {
+        if names.len() == 3 { break }
+        names.push(n.name.clone())
+    }
+    let key = std.text.join(names,", ")
+    if entries.len() > 3 { key.push(" and ${entries.len()-3} more") }
+    let summary = "Found ${stats.node_count} relevant code symbols across ${stats.file_count} files. Key entry points: $key. ${stats.edge_count} relationships identified."
+    TaskContext { query: query.clone(), subgraph: selected, entry_points: entries,
+        code_blocks: blocks, related_files: files, summary, stats }
+}
+
+pub fn CodeGraph.build_context_struct(g: CodeGraph, input: TaskInput, options: Option<BuildContextOptions>)
+    -> TaskContext needs { std.sys.Fs, bloodcodegraph.db.Sqlite }
+    fails { ProjectError, bloodcodegraph.db.SqlError } {
+    let db = g.connection()?
+    let opt = options.clone() ?? BuildContextOptions {}
+    let q = task_query(input)
+    // Use the fallible selector so the facade can distinguish errors from zero hits.
+    let graph = ContextSubgraph {}
+    if !q.trim().is_empty() && opt.max_nodes > 0 && opt.search_limit > 0 {
+        let find = FindRelevantContextOptions {
+            max_nodes: std.num.min(opt.max_nodes,std.u64.MAX/3),
+            search_limit: std.num.min(opt.search_limit,std.u64.MAX/5),
+            traversal_depth: opt.traversal_depth, min_score: opt.min_score }
+        graph = select_context(db,q,find,g.get_project_name_tokens())?
+    }
+    g.compose_context(q,graph,opt)
+}
+
+pub fn CodeGraph.build_context(g: CodeGraph, input: TaskInput, options: Option<BuildContextOptions>)
+    -> BuildContextResult needs { std.sys.Fs, bloodcodegraph.db.Sqlite } {
+    let ctx = g.build_context_struct(input,options) catch { _ => return .Formatted("") }
+    if options is .Some(opt) && opt.format == .Json { return .Formatted(format_context_as_json(ctx)) }
+    let out = format_context_as_markdown(ctx)
+    out.push(build_call_paths_section(ctx.subgraph))
+    if ctx.subgraph.confidence == .Some(.Low) { out.push(build_low_confidence_note(ctx.entry_points)) }
+    .Formatted(move out)
+}
