@@ -9,11 +9,15 @@ priv fn manifest(root: str, file: str) -> str needs { std.sys.Fs } {
 
 pub fn check_root(root: str) -> str needs { std.sys.Fs } {
     let workspace = manifest(root, "workspace.blood")
-    if !workspace.contains("\"src\"") || !workspace.contains("\"tools\"") {
+    if !workspace.contains("\"src\"") || !workspace.contains("\"src/app\"") || !workspace.contains("\"tools\"") {
         return "invalid workspace.blood"
     }
     if !manifest(root, "src/package.blood").contains("name: \"bloodcodegraph\"") {
         return "invalid src/package.blood"
+    }
+    let app = manifest(root, "src/app/package.blood")
+    if !app.contains("name: \"bcgcli\"") || !app.contains("entry: \"bloodcodegraph.main\"") {
+        return "invalid src/app/package.blood"
     }
     if !manifest(root, "tools/package.blood").contains("name: \"bcgprep\"") {
         return "invalid tools/package.blood"

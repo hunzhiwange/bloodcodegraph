@@ -19,12 +19,15 @@ test "a dependency path must be a real directory" {
         let dir = std.r#test.TempDir.with_prefix("bcgprep-pkg")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = std.r#test.TempDir.path(dir)
-        for member in ["src", "tools"] {
+        for member in ["src/app", "tools"] {
             std.sys.Fs.make_dir_all(std.path.join(root, member))?
         }
         for file in ["workspace.blood", "src/package.blood", "tools/package.blood"] {
             std.sys.Fs.write(std.path.join(root, file), std.sys.Fs.read(file)?)?
         }
+        assert bcgprep.check_root(root) == "invalid src/app/package.blood"
+        let cli = "src/app/package.blood"
+        std.sys.Fs.write(std.path.join(root, cli), std.sys.Fs.read(cli)?)?
         let pkg = std.path.join(root, "pkg")
         assert bcgprep.check_root(root) == ""
         std.sys.write_text(pkg, "collision")?

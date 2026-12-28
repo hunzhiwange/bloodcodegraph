@@ -160,6 +160,13 @@ test "source requires product metadata and routes to binary directory without re
         std.sys.write_text("$root/src/package.blood", "Package { name: \"other\" }")?
         assert detect_upgrade_method(exe, root, false) is .Unknown
         std.sys.write_text("$root/src/package.blood", "Package { name: \"bloodcodegraph\" entry: \"bloodcodegraph.main\" }")?
+        assert detect_upgrade_method(exe, root, false) is .Source { .. }
+        std.sys.write_text("$root/src/package.blood", "Package { name: \"bloodcodegraph\" }")?
+        std.sys.Fs.make_dir_all("$root/src/app")?
+        std.sys.write_text("$root/src/app/main.blood", "namespace bloodcodegraph\npub fn main() {}")?
+        assert detect_upgrade_method(exe, root, false) is .Unknown
+        std.sys.write_text("$root/src/app/package.blood", "Package { name: \"bcgcli\" entry: \"bloodcodegraph.main\" }")?
+        assert detect_upgrade_method(exe, root, false) is .Source { .. }
         provide { UpgradeProvider.Recorder(log, "1.2.3", UpgradeResult.Exit(0)) } {
             let reply = run_upgrade(upgrade_args(["upgrade"]), "1.0.0", .None, exe, dir, false)
             assert reply.code == 0 && reply.message.contains("source checkout")

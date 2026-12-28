@@ -1,0 +1,9 @@
+Package {
+    name: "bcgcli"
+    entry: "bloodcodegraph.main"
+    ffi: Ffi { symbols: [] }
+    caps: [.Scheduler, .Clock, .Env, .Fs, .Net, .Process, .Stdio]
+    deps: [
+        Dep { name: "bloodcodegraph", caps: [.Scheduler, .Clock, .Env, .Fs, .Net, .Process, .Stdio], allow_ffi: true }
+    ]
+}

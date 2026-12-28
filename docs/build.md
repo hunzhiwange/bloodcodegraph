@@ -19,8 +19,9 @@ mkdir -p target
 
 工作区的两个入口独立构建。准备工具无参数
 或使用 `check` 时检查工作区成员、包名和依赖目录类型，不下载依赖。
-只导入产品源码时，使用 `src/` 下的 `bloodcodegraph` 包，入口为
-`bloodcodegraph.main`，无需包含 `tools/` 或 `*_tests.blood`。
+`src/` 是提供 CodeGraph API 的 `bloodcodegraph` 库包，原生链接和依赖由库声明。
+`src/app/` 是依赖该库的 `bcgcli` 可执行包，负责提供系统能力并分派命令。
+构建入口仍为 `bloodcodegraph.main`。仅引用库时无需 CLI 入口或准备工具。
 
 产品版本只在 `src/main.blood` 的 `bloodcodegraph.VERSION` 定义。
 修改后重新构建。运行时无需工作区清单。首参数为 `version`、`-v`、

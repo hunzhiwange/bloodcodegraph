@@ -67,9 +67,15 @@ priv fn source_root(dir: str) -> bool needs { std.sys.Fs } {
         return false
     }
     let package = std.sys.Fs.read_text("$dir/src/package.blood") ?? ""
-    let entry = (std.sys.Fs.read_text("$dir/src/main.blood") ?? "").replace("\r\n", "\n")
-    package.contains("name: \"bloodcodegraph\"") && package.contains("entry: \"bloodcodegraph.main\"") &&
-        entry.trim().starts_with("namespace bloodcodegraph\n")
+    if !package.contains("name: \"bloodcodegraph\"") { return false }
+    // Accept both the original combined package and the separate CLI entry.
+    let app = if package.contains("entry: \"bloodcodegraph.main\"") { "$dir/src" } else {
+        let cli = std.sys.Fs.read_text("$dir/src/app/package.blood") ?? ""
+        if !cli.contains("name: \"bcgcli\"") || !cli.contains("entry: \"bloodcodegraph.main\"") { return false }
+        "$dir/src/app"
+    }
+    let entry = (std.sys.Fs.read_text("$app/main.blood") ?? "").replace("\r\n", "\n")
+    entry.trim().starts_with("namespace bloodcodegraph\n")
 }
 
 priv fn upgrade_path(path: str) -> str {
