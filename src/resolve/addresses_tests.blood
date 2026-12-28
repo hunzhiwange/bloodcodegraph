@@ -1,0 +1,207 @@
+namespace bloodcodegraph.resolve
+
+priv fn address_fixture(db: bloodcodegraph.db.Connection, root: str, path: str, source: str)
+    needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { std.sys.IoError, bloodcodegraph.db.SqlError } {
+    std.sys.Fs.make_dir_all("$root/${std.path.parent(path) ?? ""}")?
+    std.sys.write_text("$root/$path", source)?
+    let lang = bloodcodegraph.extract.detect_language(path, .None)
+    let result = bloodcodegraph.extract.extract_native(path, source, lang)
+    assert result.errors.is_empty()
+    db.upsert_file(bloodcodegraph.model.FileRecord { path: path.clone(), content_hash: source.clone(),
+        language: lang, size: source.len(), modified_at: 1, indexed_at: 1, node_count: result.nodes.len() })?
+    for node in result.nodes { db.insert_node(node)? }
+}
+
+priv fn address_probe(mut ctx: ResolutionContext, path: str, name: str, kind: bloodcodegraph.model.ReferenceKind,
+    owner: str) -> AddressResolution
+    needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { bloodcodegraph.db.SqlError } {
+    resolve_address(UnresolvedRef { file_path: path.clone(), from_node_id: owner.clone(),
+        language: bloodcodegraph.extract.detect_language(path, .None), reference_name: name.clone(),
+        reference_kind: kind, line: 1, column: 0 }, mut ctx)?
+}
+
+test "Nix static directory import stays on its file and dynamic paths stop" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        address_fixture(db, root, "main.nix", r#"import ./lib"#)?
+        address_fixture(db, root, "lib/default.nix", r#"{}"#)?
+        address_fixture(db, root, r#"lib/${dynamic}.nix"#, "{}")?
+        address_fixture(db, root, "noise/default.nix", r#"{}"#)?
+        let ctx = ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let hit = address_probe(mut ctx, "main.nix", "./lib", .Imports, "")?
+        assert hit.dependency == .Some("lib/default.nix")
+        assert hit.resolved is .Some(edge) && edge.confidence == 0.9 && edge.resolved_by == .Import
+        for name in ["./missing/default.nix", r#"./lib/${dynamic}.nix"#, "../lib", "<lib>"] {
+            assert address_probe(mut ctx, "main.nix", name, .Imports, "")?.status == .Missing
+        }
+        assert address_probe(mut ctx, "main.nix", "run", .Calls, "")?.status == .NotApplicable
+    }
+}
+
+test "Terraform resource scope excludes siblings and rejects duplicate addresses" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        address_fixture(db, root, "providers.tf", r#"provider "aws" {}"#)?
+        address_fixture(db, root, "app/main.tf", r#"output "id" { value = aws_bucket.main.id }"#)?
+        address_fixture(db, root, "app/a.tf", r#"resource "aws_bucket" "main" {}"#)?
+        address_fixture(db, root, "app/b.tf", r#"variable "x" {}"#)?
+        address_fixture(db, root, "app/c.tf", r#"variable "x" {}"#)?
+        address_fixture(db, root, "other/a.tf", r#"resource "aws_bucket" "main" {}
+variable "y" {}"#)?
+        let ctx = ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let found = address_probe(mut ctx, "app/main.tf", "aws_bucket.main", .References, "")?
+        assert found.resolved is .Some(edge) && edge.resolved_by == .QualifiedName && edge.confidence == 1.0
+        assert found.dependency == .Some("app/a.tf")
+        assert address_probe(mut ctx, "app/main.tf", "provider.aws", .References, "")?.dependency == .Some("providers.tf")
+        for name in ["var.x", "var.y"] {
+            assert address_probe(mut ctx, "app/main.tf", name, .References, "")?.status == .Missing
+        }
+    }
+}
+
+test "Terraform module source determines file anchor and variable directory" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        address_fixture(db, root, "main.tf", r#"module "net" { source = "./net" }
+variable "x" {}"#)?
+        address_fixture(db, root, "net/z.tf", r#"variable "x" {}"#)?
+        address_fixture(db, root, "net/a.tofu", r#"output "id" { value = 1 }"#)?
+        let ctx = ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let file = address_probe(mut ctx, "main.tf", "module.net:file:./net", .Imports, "")?
+        assert file.status == .Resolved && file.dependency == .Some("net/a.tofu")
+        let input = address_probe(mut ctx, "main.tf", "module.net:var.x", .References, "")?
+        assert input.status == .Resolved && input.dependency == .Some("net/z.tf")
+        assert address_probe(mut ctx, "main.tf", "module.net:output.id", .References, "")?.dependency == .Some("net/a.tofu")
+        assert address_probe(mut ctx, "main.tf", "module.other:var.x", .References, "")?.status == .Missing
+    }
+}
+
+test "Solidity selective import binds only local alias and accessible base methods" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        address_fixture(db, root, "Use.sol", r#"import {Base as B} from "./Base.sol"; contract Use is B { function run() public { ok(); } }"#)?
+        address_fixture(db, root, "Base.sol", r#"contract Base { function ok() internal {} function hidden() private {} function outside() external {} } contract Other {}"#)?
+        address_fixture(db, root, "Noise.sol", r#"contract B {} contract Other {}"#)?
+        let ctx = ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let owner = ctx.get_nodes_by_qualified_name("Use.sol::Use::run")?[0].id.clone()
+        let base = address_probe(mut ctx, "Use.sol", "B", .Extends, "")?
+        assert base.status == .Resolved && base.dependency == .Some("Base.sol")
+        assert address_probe(mut ctx, "Use.sol", "./Base.sol", .Imports, "")?.status == .Resolved
+        for name in ["Base", "Other", "Noise"] {
+            assert address_probe(mut ctx, "Use.sol", name, .Extends, "")?.status == .Missing
+        }
+        assert address_probe(mut ctx, "Use.sol", "ok", .Calls, owner)?.dependency == .Some("Base.sol")
+        for name in ["hidden", "outside"] {
+            assert address_probe(mut ctx, "Use.sol", name, .Calls, owner)?.status == .Missing
+        }
+    }
+}
+
+test "ArkTS bindings block unbound names and preserve missing export evidence" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        address_fixture(db, root, "Home.ets", r#"import { Child as View, Lost, Internal } from './Child';
+import { Missing } from './gone';
+function local() {}"#)?
+        address_fixture(db, root, "Child.ets", r#"@Component
+export struct Child { build() {} }
+function Internal() {}"#)?
+        address_fixture(db, root, "Noise.ets", r#"function View() {} function Lost() {} function Missing() {} function ghost() {}"#)?
+        let ctx = ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let hit = address_probe(mut ctx, "Home.ets", "View", .Calls, "")?
+        assert hit.status == .Resolved && hit.dependency == .Some("Child.ets")
+        assert address_probe(mut ctx, "Home.ets", "./Child", .Imports, "")?.status == .Resolved
+        let lost = address_probe(mut ctx, "Home.ets", "Lost", .Calls, "")?
+        assert lost.status == .Missing && lost.dependency == .Some("Child.ets") && lost.resolved is .None
+        for name in ["Missing", "ghost", "Child", "Internal"] {
+            assert address_probe(mut ctx, "Home.ets", name, .Calls, "")?.status == .Missing
+        }
+        assert address_probe(mut ctx, "Home.ets", "local", .Calls, "")?.dependency == .Some("Home.ets")
+        // The database still contains the previous target during invalidation.
+        let child = ctx.read_file("Child.ets") ?? ""
+        std.sys.Fs.remove("$root/Child.ets")?
+        ctx.clear_caches()
+        let deleted = address_probe(mut ctx, "Home.ets", "View", .Calls, "")?
+        assert deleted.status == .Missing && deleted.dependency is .None
+        std.sys.write_text("$root/Child.ets", child)?
+        ctx.clear_caches()
+        let restored = address_probe(mut ctx, "Home.ets", "View", .Calls, "")?
+        assert restored.resolved is .Some(edge) && hit.resolved is .Some(first) && edge.target_node_id == first.target_node_id
+    }
+}
+
+test "Solidity namespace bindings and ambiguous bases never select a global method" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        address_fixture(db, root, "Use.sol", r#"import * as Lib from "./Lib.sol";
+contract Use is Lib.A, Lib.B { function run() public { ping(); } }"#)?
+        address_fixture(db, root, "Lib.sol", r#"contract A { function ping() public {} }
+contract B { function ping() public {} }"#)?
+        address_fixture(db, root, "noise.sol", "function ping() {}")?
+        let ctx = ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let owner = ctx.get_nodes_by_qualified_name("Use.sol::Use::run")?[0].id.clone()
+        let member = address_probe(mut ctx, "Use.sol", "Lib.A.ping", .Calls, owner)?
+        let target = ctx.get_nodes_by_qualified_name("Lib.sol::A::ping")?[0].id.clone()
+        assert member.resolved is .Some(edge) && edge.target_node_id == target && edge.original.from_node_id == owner
+        assert address_probe(mut ctx, "Use.sol", "A.ping", .Calls, owner)?.status == .Missing
+        assert address_probe(mut ctx, "Use.sol", "ping", .Calls, owner)?.status == .Missing
+    }
+}
+
+test "ArkTS namespace and this resolve only inside their respective scopes" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        address_fixture(db, root, "app/Home.ets", r#"import * as Lib from '../lib';
+struct Home { tap() {} build() { this.tap(); Lib.run() } }
+struct Other { tap() {} }
+function global() {}"#)?
+        address_fixture(db, root, "lib/index.ets", "export function run() {}")?
+        address_fixture(db, root, "noise.ets", "export function run() {}")?
+        let ctx = ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let owner = ctx.get_nodes_by_qualified_name("Home.ets::Home::build")?[0].id.clone()
+        let target = ctx.get_nodes_by_qualified_name("Home.ets::Home::tap")?[0].id.clone()
+        assert address_probe(mut ctx, "app/Home.ets", "this.global", .Calls, owner)?.status == .Missing
+        let tap = address_probe(mut ctx, "app/Home.ets", "this.tap", .Calls, owner)?
+        assert tap.resolved is .Some(edge) && edge.target_node_id == target
+        let hit = address_probe(mut ctx, "app/Home.ets", "Lib.run", .Calls, owner)?
+        assert hit.status == .Resolved && hit.dependency == .Some("lib/index.ets")
+        assert address_probe(mut ctx, "app/Home.ets", "run", .Calls, owner)?.status == .Missing
+    }
+}

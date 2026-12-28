@@ -1,0 +1,363 @@
+namespace bloodcodegraph.resolve
+
+// Only NotApplicable allows the dispatcher to continue matching names.
+@derive(Copy, Eq)
+pub enum AddressStatus { NotApplicable, Missing, Resolved }
+
+pub struct AddressResolution {
+    pub status: AddressStatus = .Missing
+    pub dependency: Option<str> = .None
+    pub resolved: Option<ResolvedRef> = .None
+}
+
+priv fn address_hit(r: UnresolvedRef, n: bloodcodegraph.model.Node, by: ResolvedBy) -> AddressResolution {
+    AddressResolution { status: .Resolved, dependency: .Some(n.file_path.clone()),
+        resolved: .Some(ResolvedRef { original: r.clone(), target_node_id: n.id.clone(),
+            confidence: if r.language == .Nix || (r.language == .Arkts && by == .Import) { 0.9 } else { 1.0 }, resolved_by: by }) }
+}
+
+priv fn address_dir(path: str) -> str { std.path.parent(path) ?? "" }
+
+priv fn address_base(file: str, spec: str) -> Option<str> {
+    if spec.is_empty() || spec.starts_with("/") || spec.contains("\\") { return .None }
+    let dir = address_dir(file)
+    let path = std.path.normalize(if spec.starts_with(".") && !dir.is_empty() { "$dir/$spec" } else { spec.clone() })
+    if path == ".." || path.starts_with("../") { return .None }
+    .Some(if path == "." { "" } else { path.clone() })
+}
+
+priv fn address_file(r: UnresolvedRef, spec: str, mut ctx: ResolutionContext) -> Option<str> needs { std.sys.Fs } {
+    let base = address_base(r.file_path, spec) ?? return .None
+    let suffixes: Vec<str> = match r.language {
+        .Nix => [".nix", "/default.nix", ""],
+        .Arkts => [".ets", ".ts", ".d.ets", ".d.ts", "/index.ets", "/index.ts", ""],
+        _ => [""]
+    }
+    for suffix in suffixes {
+        let path = if base.is_empty() && suffix.starts_with("/") { suffix[1..suffix.len()].clone() }
+            else { "$base$suffix" }
+        if !path.is_empty() && ctx.file_exists(path) { return .Some(path) }
+    }
+    .None
+}
+
+priv fn nix_address(r: UnresolvedRef, mut ctx: ResolutionContext) -> AddressResolution
+    needs { std.sys.Fs, bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    if r.reference_kind != .Imports { return AddressResolution { status: .NotApplicable } }
+    let spec = r.reference_name
+    if !spec.starts_with("./") && !spec.starts_with("../") { return AddressResolution {} }
+    for c in spec.chars() {
+        if std.text.is_whitespace(c) { return AddressResolution {} }
+        for banned in "{}()[];\"'<>$$".chars() {
+            if c == banned { return AddressResolution {} }
+        }
+    }
+    let file = address_file(r, spec, mut ctx) ?? return AddressResolution {}
+    for n in ctx.get_nodes_in_file(file)? {
+        if n.kind == .File && n.file_path == file { return address_hit(r, n.clone(), .Import) }
+    }
+    AddressResolution { dependency: .Some(file) }
+}
+
+priv fn tf_candidates(name: str, dir: str, provider: bool, mut ctx: ResolutionContext)
+    -> Vec<bloodcodegraph.model.Node> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let out: Vec<bloodcodegraph.model.Node> = []
+    for n in ctx.get_nodes_by_qualified_name(name)? {
+        if n.language == .Terraform && address_dir(n.file_path) == dir && (!provider || n.kind == .Namespace) {
+            out.push(n.clone())
+        }
+    }
+    out
+}
+
+// The caller's address is not evidence of a module source. Re-read the
+// unique module declaration, including when the caller is in a different file.
+priv fn tf_module_dir(name: str, dir: str, mut ctx: ResolutionContext) -> Option<str>
+    needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { bloodcodegraph.db.SqlError } {
+    let nodes = tf_candidates(name, dir, false, mut ctx)?
+    if nodes.len() != 1 { return .None }
+    let file = nodes[0].file_path
+    let content = ctx.read_file(file) ?? return .None
+    let prefix = "$name:file:"
+    let result = bloodcodegraph.extract.extract_terraform(file, content)
+    for ref in result.unresolved_references {
+        let value = ref.reference_name
+        if ref.from_node_id == nodes[0].id && value.starts_with(prefix) {
+            return address_base(file, value[prefix.len()..value.len()].clone())
+        }
+    }
+    .None
+}
+
+priv fn terraform_address(r: UnresolvedRef, mut ctx: ResolutionContext) -> AddressResolution
+    needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { bloodcodegraph.db.SqlError } {
+    let dir = address_dir(r.file_path)
+    let name = r.reference_name.clone()
+    if (try name.find(":")) is .Ok(cut) {
+        if !name.starts_with("module.") { return AddressResolution {} }
+        dir = tf_module_dir(name[0..cut].clone(), dir, mut ctx)? ?? return AddressResolution {}
+        name = name[cut+1..name.len()].clone()
+        if name.starts_with("file:") {
+            let files = ctx.get_all_files()?
+            files.sort()
+            for file in files {
+                if address_dir(file) != dir || !(file.ends_with(".tf") || file.ends_with(".tofu")) { continue }
+                for n in ctx.get_nodes_in_file(file)? {
+                    if n.kind == .File && n.language == .Terraform { return address_hit(r, n.clone(), .Import) }
+                }
+            }
+            return AddressResolution {}
+        }
+        if !name.starts_with("var.") && !name.starts_with("output.") { return AddressResolution {} }
+    }
+    let nodes = tf_candidates(name, dir, false, mut ctx)?
+    while nodes.is_empty() && name.starts_with("provider.") && !dir.is_empty() {
+        dir = address_dir(dir)
+        nodes = tf_candidates(name, dir, true, mut ctx)?
+    }
+    if nodes.len() != 1 { return AddressResolution {} }
+    address_hit(r, nodes[0], .QualifiedName)
+}
+
+priv fn address_alias(name: str, local: str, exported: str) -> Option<str> {
+    if name == local && exported != "*" { return .Some(exported.clone()) }
+    if !name.starts_with("$local.") { return .None }
+    let rest = name[local.len()+1..name.len()].clone()
+    if exported == "*" { return .Some(rest.clone()) }
+    .Some("$exported.$rest")
+}
+
+priv fn solidity_binding(t: bloodcodegraph.syntax.Tree, stmt: bloodcodegraph.syntax.Node, name: str)
+    -> Option<str> needs { bloodcodegraph.syntax.TreeSitter } {
+    let named = false
+    let tokens: Vec<str> = []
+    for i in 0..t.child_count(stmt) {
+        let c = t.child(stmt, i) ?? continue
+        if t.kind(c) == "{" { named = true }
+        if t.kind(c) == "identifier" || t.kind(c) == "as" { tokens.push(t.text(c)) }
+    }
+    if !named {
+        if tokens.is_empty() { return .Some(name.clone()) }
+        return address_alias(name, tokens[tokens.len()-1], "*")
+    }
+    let i: u64 = 0
+    while i < tokens.len() {
+        let exported = tokens[i].clone()
+        if i+2 < tokens.len() && tokens[i+1] == "as" { i += 2 }
+        if address_alias(name, tokens[i], exported) is .Some(target) { return .Some(target.clone()) }
+        i += 1
+    }
+    .None
+}
+
+priv fn ark_binding(t: bloodcodegraph.syntax.Tree, stmt: bloodcodegraph.syntax.Node, name: str)
+    -> Option<str> needs { bloodcodegraph.syntax.TreeSitter } {
+    for i in 0..t.named_child_count(stmt) {
+        let clause = t.named_child(stmt, i) ?? continue
+        if t.kind(clause) != "import_clause" { continue }
+        for j in 0..t.named_child_count(clause) {
+            let item = t.named_child(clause, j) ?? continue
+            if t.kind(item) == "identifier" && t.text(item) == name { return .Some("default") }
+            for k in 0..t.named_child_count(item) {
+                let spec = t.named_child(item, k) ?? continue
+                if t.kind(item) == "namespace_import" && t.kind(spec) == "identifier" {
+                    if address_alias(name, t.text(spec), "*") is .Some(target) { return .Some(target.clone()) }
+                }
+                let exported = t.field(spec, "name") ?? continue
+                let local = t.field(spec, "alias") ?? exported
+                if address_alias(name, t.text(local), t.text(exported)) is .Some(target) { return .Some(target.clone()) }
+            }
+        }
+    }
+    .None
+}
+
+priv struct AddressMatches {
+    priv nodes: Vec<bloodcodegraph.model.Node> = []
+    priv dependencies: Vec<str> = []
+    priv bound: bool = false
+}
+
+priv fn AddressMatches.add(mut matches: AddressMatches, n: bloodcodegraph.model.Node) {
+    for existing in matches.nodes { if existing.id == n.id { return } }
+    matches.nodes.push(n.clone())
+}
+
+priv fn address_imports(r: UnresolvedRef, t: bloodcodegraph.syntax.Tree, mut ctx: ResolutionContext,
+    mut matches: AddressMatches) needs { std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { bloodcodegraph.db.SqlError } {
+    let ark = r.language == .Arkts
+    let kind = if ark { "import_statement" } else { "import_directive" }
+    for i in 0..t.named_child_count(t.root()) {
+        let stmt = t.named_child(t.root(), i) ?? continue
+        if t.kind(stmt) != kind || t.has_error(stmt) { continue }
+        let raw = t.text(t.field(stmt, "source") ?? continue)
+        if raw.len() < 2 { continue }
+        let spec = raw[1..raw.len()-1].clone()
+        let wanted = if r.reference_kind == .Imports {
+            if spec != r.reference_name { continue }
+            ""
+        } else if ark { ark_binding(t, stmt, r.reference_name) ?? continue }
+        else { solidity_binding(t, stmt, r.reference_name) ?? continue }
+        matches.bound = true
+        let file = address_file(r, spec, mut ctx) ?? continue
+        if !matches.dependencies.contains(file) { matches.dependencies.push(file.clone()) }
+        // Native extraction uses the file node's basename in symbol scopes.
+        // Keep the full path for the database lookup and dependency evidence.
+        let parts = file.split("/")
+        let prefix = "${parts[parts.len()-1]}::"
+        let targets = ctx.get_nodes_in_file(file)?
+        let dot = wanted.find(".") ?? wanted.len()
+        if ark && r.reference_kind != .Imports && wanted != "default" {
+            let exported = false
+            for target in targets {
+                if target.name == wanted[0..dot] && target.is_exported == .Some(true) { exported = true }
+            }
+            if !exported { continue }
+        }
+        for n in targets {
+            if r.reference_kind == .Imports {
+                if n.kind == .File { matches.add(n) }
+                continue
+            }
+            if n.kind == .File || n.kind == .Import { continue }
+            let q = n.qualified_name
+            let path = if q.starts_with(prefix) { q[prefix.len()..q.len()].clone() } else { q.clone() }
+            if path.replace("::", ".") == wanted ||
+                (ark && wanted == "default" && n.is_exported == .Some(true) &&
+                (n.kind == .Component || n.kind == .Class || n.kind == .Function)) { matches.add(n) }
+        }
+    }
+}
+
+priv fn address_scope(r: UnresolvedRef, nodes: Vec<bloodcodegraph.model.Node>) -> str {
+    for n in nodes {
+        if n.id == r.from_node_id {
+            let cut = std.text.rfind(n.qualified_name, "::") ?? return ""
+            return n.qualified_name[0..cut].clone()
+        }
+    }
+    ""
+}
+
+priv fn module_address(r: UnresolvedRef, mut ctx: ResolutionContext, mut visited: Vec<str>) -> AddressResolution
+    needs { std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } fails { bloodcodegraph.db.SqlError } {
+    let content = ctx.read_file(r.file_path) ?? return AddressResolution {}
+    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return AddressResolution {} }
+    defer parser.close()
+    let t = parser.parse(r.language.key(), content, 0) catch { _ => return AddressResolution {} }
+    defer t.close()
+    let matches = AddressMatches {}
+    address_imports(r, t, mut ctx, mut matches)?
+    let ark = r.language == .Arkts
+    let by: ResolvedBy = .Import
+    if r.reference_kind != .Imports && (!ark || !matches.bound) {
+        let nodes = ctx.get_nodes_in_file(r.file_path)?
+        let scope = address_scope(r, nodes)
+        let name = r.reference_name.clone()
+        if ark {
+            by = .ExactMatch
+            if name.starts_with("this.") { name = name[5..name.len()].clone(); by = .InstanceMethod }
+        }
+        let local = false
+        for n in nodes {
+            if n.name != name || n.kind == .File || n.kind == .Import { continue }
+            if by == .InstanceMethod && (n.kind != .Method || n.qualified_name != "${scope}::$name") { continue }
+            if n.qualified_name == "${scope}::$name" || n.kind == .Function || n.kind == .Class ||
+                n.kind == .Interface || (ark && n.kind == .Struct) {
+                matches.add(n)
+                local = true
+            }
+        }
+        if !ark && !local && r.reference_kind == .Calls && !name.contains(".") {
+            for n in nodes {
+                if n.qualified_name == scope && (n.kind == .Class || n.kind == .Interface) {
+                    solidity_bases(r, n, mut ctx, mut visited, mut matches)?
+                }
+            }
+        }
+    }
+    if matches.nodes.len() == 1 { return address_hit(r, matches.nodes[0], by) }
+    if matches.dependencies.len() == 1 { return AddressResolution { dependency: .Some(matches.dependencies[0].clone()) } }
+    AddressResolution {}
+}
+
+pub fn resolve_address(r: UnresolvedRef, mut ctx: ResolutionContext) -> AddressResolution
+    needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { bloodcodegraph.db.SqlError } {
+    match r.language {
+        .Nix => nix_address(r, mut ctx)?,
+        .Terraform => terraform_address(r, mut ctx)?,
+        .Solidity | .Arkts => {
+            let visited: Vec<str> = []
+            module_address(r, mut ctx, mut visited)?
+        },
+        _ => AddressResolution { status: .NotApplicable }
+    }
+}
+
+// Method nodes lack visibility metadata. Match their exact declaration before
+// accepting an inherited bare call, even if another overload is accessible.
+priv fn solidity_visible(member: bloodcodegraph.model.Node, mut ctx: ResolutionContext) -> bool
+    needs { std.sys.Fs, bloodcodegraph.syntax.TreeSitter } {
+    let source = ctx.read_file(member.file_path) ?? return false
+    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return false }
+    defer parser.close()
+    let t = parser.parse("solidity", source, 0) catch { _ => return false }
+    defer t.close()
+    for i in 0..t.named_child_count(t.root()) {
+        let decl = t.named_child(t.root(), i) ?? continue
+        let body = t.field(decl, "body") ?? continue
+        for j in 0..t.named_child_count(body) {
+            let method = t.named_child(body, j) ?? continue
+            let pos = t.range(method)
+            if pos.start_row.to_u64()+1 != member.start_line || pos.start_column.to_u64() != member.start_column { continue }
+            for k in 0..t.child_count(method) {
+                let part = t.child(method, k) ?? continue
+                if t.text(part) == "private" || t.text(part) == "external" { return false }
+            }
+            return true
+        }
+    }
+    false
+}
+
+priv fn solidity_bases(r: UnresolvedRef, contract: bloodcodegraph.model.Node, mut ctx: ResolutionContext,
+    mut visited: Vec<str>, mut matches: AddressMatches)
+    needs { std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } fails { bloodcodegraph.db.SqlError } {
+    if visited.contains(contract.id) { return }
+    visited.push(contract.id.clone())
+    let source = ctx.read_file(contract.file_path) ?? return
+    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return }
+    defer parser.close()
+    let t = parser.parse("solidity", source, 0) catch { _ => return }
+    defer t.close()
+    for i in 0..t.named_child_count(t.root()) {
+        let decl = t.named_child(t.root(), i) ?? continue
+        let label = t.field(decl, "name") ?? continue
+        if t.text(label) != contract.name { continue }
+        for j in 0..t.named_child_count(decl) {
+            let base = t.named_child(decl, j) ?? continue
+            if t.kind(base) != "inheritance_specifier" { continue }
+            let ancestor = t.field(base, "ancestor") ?? continue
+            let ext = r.clone()
+            ext.file_path = contract.file_path.clone()
+            ext.from_node_id = contract.id.clone()
+            ext.reference_name = t.text(ancestor)
+            ext.reference_kind = .Extends
+            let result = module_address(ext, mut ctx, mut visited)?
+            let .Some(hit) = result.resolved else { continue }
+            let parent = ctx.get_node_by_id(hit.target_node_id)? ?? continue
+            let found = false
+            for n in ctx.get_nodes_in_file(parent.file_path)? {
+                if n.kind == .Method && n.qualified_name == "${parent.qualified_name}::${r.reference_name}" {
+                    found = true
+                    if solidity_visible(n, mut ctx) { matches.add(n) }
+                }
+            }
+            if !found { solidity_bases(r, parent, mut ctx, mut visited, mut matches)? }
+        }
+    }
+}
