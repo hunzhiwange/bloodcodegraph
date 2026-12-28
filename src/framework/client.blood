@@ -1,0 +1,419 @@
+namespace bloodcodegraph.framework
+
+pub fn register_client(mut rules: FrameworkRegistry) {
+    // The resolver advertises JS/TS even though direct JSX/TSX references can bind components.
+    rules.register("react", "react", .Some([.JavaScript, .TypeScript]))
+    rules.register("vue", "vue", .None)
+    rules.register("svelte", "svelte", .Some([.Svelte]))
+    rules.register("astro", "astro", .None)
+}
+
+pub layer ClientHooks: FrameworkHooks needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite } {
+    fn detect(key: str, mut ctx: bloodcodegraph.resolve.ResolutionContext) -> bool fails { bloodcodegraph.db.SqlError } {
+        let markers: Vec<str> = match key {
+            "react" => ["react", "next", "react-native"],
+            "vue" => ["vue", "nuxt", "@nuxt/kit"],
+            "svelte" => ["svelte", "@sveltejs/kit"],
+            "astro" => ["astro"],
+            _ => return false
+        }
+        let pkg = bloodcodegraph.extract.strip_comments_for_regex(ctx.read_file("package.json") ?? "", .JavaScript)
+        for name in markers {
+            if pkg.contains("\"$name\"") { return true }
+        }
+        for file in ctx.get_all_files()? {
+            if key == "react" {
+                if file.ends_with(".jsx") || file.ends_with(".tsx") { return true }
+            } else if file.ends_with(".$key") { return true }
+        }
+        false
+    }
+
+    fn extract(key: str, path: str, source: str, language: bloodcodegraph.model.Language,
+        nodes: Vec<bloodcodegraph.model.Node>) -> bloodcodegraph.resolve.FrameworkExtractionResult {
+        let result = bloodcodegraph.resolve.FrameworkExtractionResult { nodes: [], references: [] }
+        if key == "react" {
+            react_extract(path, bloodcodegraph.extract.strip_comments_for_regex(source, .JavaScript), mut result)
+        } else { client_pages(key, path, mut result) }
+        move result
+    }
+
+    fn claims_reference(key: str, name: str) -> bool { false }
+
+    fn resolve(key: str, reference: bloodcodegraph.resolve.UnresolvedRef, mut ctx: bloodcodegraph.resolve.ResolutionContext)
+        -> Option<bloodcodegraph.resolve.ResolvedRef> fails { bloodcodegraph.db.SqlError } {
+        client_bind(key, reference, mut ctx)?
+    }
+
+    fn post_extract(key: str, mut ctx: bloodcodegraph.resolve.ResolutionContext)
+        -> Vec<bloodcodegraph.model.Node> fails { bloodcodegraph.db.SqlError } { [] }
+}
+
+priv fn client_node(path: str, prefix: str, name: str, language: bloodcodegraph.model.Language,
+    line: u64, router: bool) -> bloodcodegraph.model.Node needs { std.sys.Clock } {
+    let kind: bloodcodegraph.model.NodeKind = match prefix {
+        "component" => .Component, "route" => .Route, _ => .Function
+    }
+    let qualified = if prefix == "route" || prefix == "middleware" { "$path::$prefix:$name" } else { "$path::$name" }
+    let id = if router { "route:$path:$line:$name" } else { "$prefix:$path:$name:$line" }
+    bloodcodegraph.model.Node { id: move id, kind, name: name.clone(), qualified_name: move qualified,
+        file_path: path.clone(), language, start_line: line, end_line: line, start_column: 0, end_column: name.len(),
+        is_exported: .Some(true), updated_at: std.sys.Clock.wall().ns / 1000000 }
+}
+
+priv fn client_stem(path: str) -> str {
+    let dot = std.text.rfind(path, ".") ?? path.len()
+    path[0..dot].clone()
+}
+
+priv fn client_dir(path: str) -> str {
+    let slash = std.text.rfind(path, "/") ?? 0
+    path[0..slash].clone()
+}
+
+priv fn client_trim(value: str, suffix: str) -> str {
+    let end = value.len()
+    while value[0..end].ends_with(suffix) { end -= suffix.len() }
+    value[0..end].clone()
+}
+
+priv fn client_route(stem: str, astro: bool) -> str {
+    let route = ""
+    for part in stem.split("/") {
+        if astro && part == "index" { continue }
+        route.push("/")
+        let n = part.len()
+        if n >= 5 && part.starts_with("[...") && part.ends_with("]") {
+            route.push("*")
+            route.push(part[4..n - 1])
+        } else if !astro && n >= 4 && part.starts_with("[[") && part.ends_with("]]") {
+            route.push(":")
+            route.push(part[2..n - 2])
+            route.push("?")
+        } else if part.starts_with("[") && part.ends_with("]") {
+            route.push(":")
+            route.push(part[1..n - 1])
+        } else { route.push(part) }
+    }
+    let trimmed = client_trim(route, "/")
+    if trimmed.is_empty() { return "/" }
+    move trimmed
+}
+
+priv fn client_after(file: str, marker: str) -> Option<str> {
+    let start = (file.find(marker) ?? return .None) + marker.len()
+    .Some(file[start..file.len()].clone())
+}
+
+priv fn client_pages(key: str, path: str, mut result: bloodcodegraph.resolve.FrameworkExtractionResult) needs { std.sys.Clock } {
+    let file = path.replace("\\", "/")
+    let slash = std.text.rfind(file, "/") ?? return
+    let base = file[slash + 1..file.len()].clone()
+    if key == "vue" {
+        let lang: bloodcodegraph.model.Language = if file.ends_with(".vue") { .Vue } else { .TypeScript }
+        if lang == .Vue {
+            if client_after(file, "/pages/") is .Some(after) {
+                let route = client_route(client_trim(client_stem(after), "/index"), false)
+                result.nodes.push(client_node(path, "route", route, lang, 1, false))
+            }
+        }
+        if client_after(file, "/server/api/") is .Some(after) {
+            let name = client_trim(client_stem(after), "/index")
+            result.nodes.push(client_node(path, "route", "/api/$name", lang, 1, false))
+        }
+        if client_after(file, "/middleware/") is .Some(after) {
+            result.nodes.push(client_node(path, "middleware", client_stem(after), lang, 1, false))
+        }
+    } else if key == "svelte" {
+        let after = client_after(file, "/routes/") ?? return
+        let files: Vec<str> = ["+page.svelte", "+page.ts", "+page.js", "+page.server.ts", "+page.server.js",
+            "+layout.svelte", "+layout.ts", "+layout.js", "+layout.server.ts", "+layout.server.js",
+            "+server.ts", "+server.js", "+error.svelte"]
+        if !files.contains(base) { return }
+        let route = client_route(client_dir(after), false)
+        let lang: bloodcodegraph.model.Language = if file.ends_with(".svelte") { .Svelte } else { .TypeScript }
+        result.nodes.push(client_node(path, "route", route, lang, 1, false))
+    } else if key == "astro" {
+        let after = client_after(file, "src/pages/") ?? return
+        if base.contains(".config.") { return }
+        for segment in after.split("/") { if segment.starts_with("_") { return } }
+        let lang: bloodcodegraph.model.Language = if file.ends_with(".astro") { .Astro }
+            else if file.ends_with(".ts") { .TypeScript }
+            else if file.ends_with(".js") || file.ends_with(".mjs") { .JavaScript } else { return }
+        result.nodes.push(client_node(path, "route", client_route(client_stem(after), true), lang, 1, false))
+    }
+}
+
+priv fn client_matches(pattern: str, code: str) -> Vec<regex.Captures> {
+    let matcher = regex.Matcher.compile(pattern, regex.CompileOptions { ucp: true, budget: .Runtime }) catch { _ => return [] }
+    matcher.captures_all(code)
+}
+
+priv fn client_capture(pattern: str, code: str) -> Option<str> {
+    for cap in client_matches(pattern, code) { return cap.text(code, 1) }
+    .None
+}
+
+priv fn react_extract(path: str, code: str, mut result: bloodcodegraph.resolve.FrameworkExtractionResult) needs { std.sys.Clock } {
+    let index = bloodcodegraph.model.LineIndex.new(code)
+    let jsx: bloodcodegraph.model.Language = if path.ends_with(".tsx") { .Tsx } else { .Jsx }
+    let script: bloodcodegraph.model.Language = if path.ends_with(".ts") || jsx == .Tsx { .TypeScript } else { .JavaScript }
+    let patterns = [
+        r"(?:export\s+)?function\s+([A-Z][a-zA-Z0-9]*)\s*\(",
+        r"(?:export\s+)?(?:const|let)\s+([A-Z][a-zA-Z0-9]*)\s*=\s*(?:\([^)]*\)|[a-zA-Z_][a-zA-Z0-9_]*)\s*=>",
+        r"(?:export\s+)?(?:const|let)\s+([A-Z][a-zA-Z0-9]*)\s*=\s*(?:React\.)?forwardRef",
+        r"(?:export\s+)?(?:const|let)\s+([A-Z][a-zA-Z0-9]*)\s*=\s*(?:React\.)?memo"
+    ]
+    for pattern in patterns {
+        for cap in client_matches(pattern, code) {
+            let span = cap.get(0) ?? continue
+            let after = bloodcodegraph.model.utf8_byte_window(code, span.hi, 500)
+            if !after.contains("<") || (!after.contains("/>") && !after.contains("</")) { continue }
+            let name = cap.text(code, 1) ?? continue
+            result.nodes.push(client_node(path, "component", name, jsx, index.position(span.lo).line, false))
+        }
+    }
+    for cap in client_matches(r"(?:export\s+)?(?:function|const|let)\s+(use[A-Z][a-zA-Z0-9]*)\s*[=(]", code) {
+        let span = cap.get(0) ?? continue
+        let name = cap.text(code, 1) ?? continue
+        result.nodes.push(client_node(path, "hook", name, script, index.position(span.lo).line, false))
+    }
+    for cap in client_matches(r"<Route\b", code) {
+        let span = cap.get(0) ?? continue
+        let window = bloodcodegraph.model.utf8_byte_window(code, span.lo, 400)
+        let route = client_capture(r#"\bpath\s*=\s*["']([^"']+)["']"#, window) ?? continue
+        let target = client_capture(r"\bcomponent\s*=\s*\{\s*([A-Z][A-Za-z0-9_]*)", window) ?? client_capture(r"\belement\s*=\s*\{\s*<\s*([A-Z][A-Za-z0-9_]*)", window) ?? ""
+        react_router(path, jsx, route, target, index.position(span.lo).line, mut result)
+    }
+    if !client_matches(r"\b(?:createBrowserRouter|createHashRouter|createMemoryRouter|createRoutesFromElements)\b", code).is_empty() {
+        for cap in client_matches(r#"\bpath\s*:\s*['"]([^'"]*)['"]"#, code) {
+            let span = cap.get(0) ?? continue
+            let window = bloodcodegraph.model.utf8_byte_window(code, span.lo, 300)
+            let target = client_capture(r"\belement\s*:\s*<\s*([A-Z][A-Za-z0-9_]*)", window) ?? client_capture(r"\bComponent\s*:\s*([A-Z][A-Za-z0-9_]*)", window) ?? continue
+            let route = cap.text(code, 1) ?? ""
+            if route.is_empty() { route = "/" }
+            react_router(path, jsx, route, target, index.position(span.lo).line, mut result)
+        }
+    }
+    let at = code.find("export default") ?? return
+    let parts = path.split("/")
+    let base = parts[parts.len() - 1].clone()
+    if base.starts_with("_") || base.contains(".config.") { return }
+    if !base.ends_with(".ts") && !base.ends_with(".tsx") && !base.ends_with(".js") && !base.ends_with(".jsx") { return }
+    let pages = path.contains("pages/")
+    if !pages && !path.contains("page.") { return }
+    let marker = if pages { "pages/" } else { "app/" }
+    let stem = client_stem(client_after(path, marker) ?? return)
+    let route = client_trim("/$stem", if pages { "/index" } else { "/page" }).replace("[", ":").replace("]", "")
+    if route.is_empty() { route = "/" }
+    result.nodes.push(client_node(path, "route", route, if jsx == .Tsx { jsx } else { script }, index.position(at).line, false))
+}
+
+priv fn react_router(path: str, language: bloodcodegraph.model.Language, route: str, target: str,
+    line: u64, mut result: bloodcodegraph.resolve.FrameworkExtractionResult) needs { std.sys.Clock } {
+    let node = client_node(path, "route", route, language, line, true)
+    if !target.is_empty() {
+        result.references.push(bloodcodegraph.resolve.UnresolvedRef { from_node_id: node.id.clone(),
+            reference_name: target.clone(), reference_kind: .References, line, column: 0, file_path: path.clone(), language })
+    }
+    result.nodes.push(move node)
+}
+
+priv fn client_built_in_types(name: str) -> bool {
+    let names: Vec<str> = [
+        "Array", "Boolean", "Date", "Error", "Function",
+        "JSON", "Math", "Number", "Object", "Promise",
+        "RegExp", "String", "Symbol", "Map", "Set",
+        "WeakMap", "WeakSet", "React", "Component", "Fragment",
+        "Suspense", "StrictMode"
+    ]
+    names.contains(name)
+}
+
+priv fn client_vue_compiler_macros(name: str) -> bool {
+    let names: Vec<str> = [
+        "defineProps", "defineEmits", "defineExpose", "defineOptions", "defineSlots",
+        "defineModel", "withDefaults"
+    ]
+    names.contains(name)
+}
+
+priv fn client_nuxt_auto_imports(name: str) -> bool {
+    let names: Vec<str> = [
+        "useRoute", "useRouter", "navigateTo", "abortNavigation", "useFetch",
+        "useAsyncData", "useLazyFetch", "useLazyAsyncData", "refreshNuxtData", "useState",
+        "clearNuxtState", "useHead", "useSeoMeta", "useServerSeoMeta", "useRuntimeConfig",
+        "useAppConfig", "useNuxtApp", "useCookie", "useError", "createError",
+        "showError", "clearError", "definePageMeta", "defineNuxtConfig", "defineNuxtPlugin",
+        "defineNuxtRouteMiddleware", "useRequestHeaders", "useRequestEvent", "useRequestFetch", "useRequestURL"
+    ]
+    names.contains(name)
+}
+
+priv fn client_nuxt_virtual_modules(name: str) -> bool {
+    let names: Vec<str> = [
+        "#imports", "#components", "#app", "#build", "#head"
+    ]
+    for prefix in names { if name.starts_with(prefix) { return true } }
+    false
+}
+
+priv fn client_svelte_runes(name: str) -> bool {
+    let names: Vec<str> = [
+        "$$state", "$$state.raw", "$$state.snapshot", "$$derived", "$$derived.by",
+        "$$effect", "$$effect.pre", "$$effect.root", "$$effect.tracking", "$$props",
+        "$$bindable", "$$inspect", "$$host"
+    ]
+    names.contains(name)
+}
+
+priv fn client_sveltekit_module_prefixes(name: str) -> bool {
+    let names: Vec<str> = [
+        "$$app/navigation", "$$app/stores", "$$app/environment", "$$app/forms", "$$app/paths",
+        "$$env/static/private", "$$env/static/public", "$$env/dynamic/private", "$$env/dynamic/public"
+    ]
+    for prefix in names { if name.starts_with(prefix) { return true } }
+    false
+}
+
+priv fn client_astro_virtual_modules(name: str) -> bool {
+    let names: Vec<str> = [
+        "astro:content", "astro:assets", "astro:actions", "astro:env", "astro:i18n",
+        "astro:middleware", "astro:transitions", "astro:components", "astro:schema"
+    ]
+    for prefix in names { if name.starts_with(prefix) { return true } }
+    false
+}
+
+priv fn client_pascal(name: str) -> bool {
+    if name.is_empty() || name.byte(0) < 'A' || name.byte(0) > 'Z' { return false }
+    for i in 1..name.len() { if !std.text.is_ascii_alnum(name.byte(i)) { return false } }
+    true
+}
+
+priv fn client_component(key: str, name: str, path: str, mut ctx: bloodcodegraph.resolve.ResolutionContext)
+    -> Option<str> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let dir = client_dir(path)
+    // Vue selects a file by basename before looking for its exported component.
+    if key == "vue" {
+        let matches: Vec<str> = []
+        for file in ctx.get_all_files()? {
+            let normalized = file.replace("\\", "/")
+            if normalized != "$name.vue" && !normalized.ends_with("/$name.vue") { continue }
+            if file.starts_with(dir) {
+                matches = [file.clone()]
+                break
+            }
+            matches.push(file.clone())
+        }
+        if matches.len() != 1 { return .None }
+        for node in ctx.get_nodes_in_file(matches[0])? {
+            if node.kind == .Component && node.name == name { return .Some(node.id.clone()) }
+        }
+        return .None
+    }
+    let ids: Vec<str> = []
+    let preferred: Option<str> = .None
+    for node in ctx.get_nodes_by_name(name)? {
+        if node.kind != .Component && !(key == "react" && (node.kind == .Function || node.kind == .Class)) { continue }
+        if node.file_path.starts_with(dir) { return .Some(node.id.clone()) }
+        if key == "react" && preferred is .None {
+            for folder in ["/components/", "/pages/", "/views/"] {
+                if node.file_path.contains(folder) { preferred = .Some(node.id.clone()) }
+            }
+        }
+        ids.push(node.id.clone())
+    }
+    if ids.len() == 1 { return .Some(ids[0].clone()) }
+    move preferred
+}
+
+priv fn client_alias(key: str, name: str, mut ctx: bloodcodegraph.resolve.ResolutionContext)
+    -> Option<str> needs { std.sys.Fs, bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let base = ""
+    let extensions: Vec<str> = ["", ".ts", ".js", ".vue", "/index.ts", "/index.js", "/index.vue"]
+    if key == "vue" && (name.starts_with("@/") || name.starts_with("~/")) {
+        base = "src/"
+        base.push(name[2..name.len()])
+    } else if key == "svelte" && name.starts_with("$$lib/") {
+        base = "src/lib/"
+        base.push(name[5..name.len()])
+        extensions = ["", ".ts", ".js", ".svelte", "/index.ts", "/index.js"]
+    } else { return .None }
+    for ext in extensions {
+        let path = "$base$ext"
+        if !ctx.file_exists(path) { continue }
+        for node in ctx.get_nodes_in_file(path)? { return .Some(node.id.clone()) }
+    }
+    .None
+}
+
+priv fn react_symbol(name: str, hook: bool, mut ctx: bloodcodegraph.resolve.ResolutionContext)
+    -> Option<str> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let first: Option<str> = .None
+    for node in ctx.get_nodes_by_name(name)? {
+        if hook && node.kind != .Function { continue }
+        if first is .None { first = .Some(node.id.clone()) }
+        let path = node.file_path.clone()
+        if hook {
+            if path.contains("/hooks/") { return .Some(node.id.clone()) }
+        } else if path.contains("/context/") || path.contains("/contexts/") || path.contains("/providers/") {
+            return .Some(node.id.clone())
+        }
+    }
+    if first is .None && !hook {
+        let base = client_trim(client_trim(name, "Context"), "Provider")
+        for node in ctx.get_nodes_by_name(base)? { return .Some(node.id.clone()) }
+    }
+    move first
+}
+
+priv fn client_bound(ref: bloodcodegraph.resolve.UnresolvedRef, target: str, confidence: f64)
+    -> Option<bloodcodegraph.resolve.ResolvedRef> {
+    .Some(bloodcodegraph.resolve.ResolvedRef { original: ref.clone(), target_node_id: target.clone(),
+        confidence, resolved_by: .Framework })
+}
+
+priv fn client_bind(key: str, ref: bloodcodegraph.resolve.UnresolvedRef, mut ctx: bloodcodegraph.resolve.ResolutionContext)
+    -> Option<bloodcodegraph.resolve.ResolvedRef> needs { std.sys.Fs, bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let name = ref.reference_name.clone()
+    let imports = ref.reference_kind == .Imports
+    if key == "react" {
+        if (ref.language == .Tsx || ref.language == .Jsx) && client_pascal(name) && !client_built_in_types(name) {
+            if client_component(key, name, ref.file_path, mut ctx)? is .Some(id) { return client_bound(ref, id, 0.8) }
+        }
+        if name.starts_with("use") && name.len() > 3 {
+            if react_symbol(name, true, mut ctx)? is .Some(id) { return client_bound(ref, id, 0.85) }
+        }
+        if name.ends_with("Context") || name.ends_with("Provider") {
+            if react_symbol(name, false, mut ctx)? is .Some(id) { return client_bound(ref, id, 0.8) }
+        }
+        return .None
+    }
+    if key == "vue" {
+        if client_vue_compiler_macros(name) || client_nuxt_auto_imports(name) || (imports && client_nuxt_virtual_modules(name)) {
+            return client_bound(ref, ref.from_node_id, 1.0)
+        }
+    } else if key == "svelte" {
+        if client_svelte_runes(name) { return client_bound(ref, ref.from_node_id, 1.0) }
+        if name.starts_with("$$") && !name.starts_with("$$$$") {
+            for node in ctx.get_nodes_by_name(name[1..name.len()].clone())? {
+                if node.kind == .Variable || node.kind == .Constant { return client_bound(ref, node.id, 0.85) }
+            }
+        }
+        if imports && client_sveltekit_module_prefixes(name) { return client_bound(ref, ref.from_node_id, 1.0) }
+    } else if key == "astro" {
+        if name == "Astro" || name.starts_with("Astro.") || (imports && client_astro_virtual_modules(name)) {
+            return client_bound(ref, ref.from_node_id, 1.0)
+        }
+    } else { return .None }
+    if imports {
+        if client_alias(key, name, mut ctx)? is .Some(id) { return client_bound(ref, id, 0.9) }
+    }
+    if ref.reference_kind == .Calls || (key == "astro" && ref.reference_kind == .References) {
+        if client_pascal(name) {
+            if client_component(key, name, ref.file_path, mut ctx)? is .Some(id) { return client_bound(ref, id, 0.8) }
+        }
+    }
+    .None
+}

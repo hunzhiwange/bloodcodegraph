@@ -1,0 +1,226 @@
+namespace bloodcodegraph.framework
+
+priv fn clients() -> FrameworkRegistry {
+    let rules = FrameworkRegistry.new()
+    register_client(mut rules)
+    move rules
+}
+
+test "client detection ignores commented markers and respects resolver language lists" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, ClientHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_graph(root, "")?)
+        defer ctx.close()
+        std.sys.write_text("$root/package.json", "/* \"react\" \"vue\" \"astro\" \"svelte\" */ {}")?
+        let empty = clients().detect(mut ctx)
+        assert empty.applicable(.JavaScript).is_empty() && empty.applicable(.Svelte).is_empty()
+        std.sys.write_text("$root/package.json", "{\"dependencies\":{\"next\":\"*\",\"@nuxt/kit\":\"*\",\"@sveltejs/kit\":\"*\",\"astro\":\"*\"}}")?
+        ctx.clear_caches()
+        let active = clients().detect(mut ctx)
+        assert active.applicable(.TypeScript) == ["react", "vue", "astro"]
+        assert active.applicable(.Tsx) == ["vue", "astro"]
+        assert active.applicable(.Svelte) == ["vue", "svelte", "astro"]
+        assert active.post_extract(mut ctx)?.is_empty()
+    }
+}
+
+test "React Router and Next retain declaration order, original lines and distinct route IDs" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, ClientHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.write_text("$root/package.json", "{\"dependencies\":{\"react\":\"*\"}}")?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_graph(root, "")?)
+        defer ctx.close()
+        let active = clients().detect(mut ctx)
+        let path = "src/app/users/[id]/page.tsx"
+        let code = "/* 雪 <Route path='/fake'/> */\n// function useGhost() {}\nexport function useAuth() {}\nexport default function Page() {\n return <Routes><Route path='/login' element={<Login/>}/></Routes> }\ncreateBrowserRouter([\n{path:'', element:<Home/>},\n{path:'/login', Component: Login}])"
+        let nodes: Vec<bloodcodegraph.model.Node> = []
+        let refs = active.extract(path, code, .TypeScript, mut nodes)
+        assert nodes.len() == 6 && refs.len() == 3
+        assert nodes[0].id == "component:$path:Page:4" && nodes[0].language == .Tsx
+        assert nodes[1].id == "hook:$path:useAuth:3" && nodes[1].language == .TypeScript
+        assert nodes[2].id == "route:$path:5:/login" && refs[0].reference_name == "Login"
+        assert nodes[3].name == "/" && refs[1].reference_name == "Home"
+        assert nodes[4].name == "/login" && refs[2].reference_name == "Login"
+        assert nodes[5].id == "route:$path:/users/:id:4" && nodes[5].qualified_name == "$path::route:/users/:id"
+        for i in 0..3 {
+            assert refs[i].line == nodes[i + 2].start_line && refs[i].column == 0
+            assert refs[i].reference_kind == .References && refs[i].from_node_id == nodes[i + 2].id
+        }
+        let other = FrameworkHooks.extract("react", "App.jsx", "<Route exact component={SignIn} path='/in' />", .Jsx, [])
+        assert other.nodes[0].name == "/in" && other.references[0].reference_name == "SignIn"
+        let fake = FrameworkHooks.extract("react", "pages/index.ts", "// export default function Ghost(){return <X/>}", .TypeScript, [])
+        assert fake.nodes.is_empty()
+        let config = FrameworkHooks.extract("react", "src/pages/vite.config.ts", "export default {}", .TypeScript, [])
+        assert config.nodes.is_empty()
+        let padding = std.text.repeat("a", 492)
+        let wrappers = "const ProviderImpl = (props: Props<T>) =><div />${padding}的闭包引用\nconst Inner = React.forwardRef(() => <span/>)\nlet Outer = memo(() => <Inner/>)"
+        let wrap = FrameworkHooks.extract("react", "context.tsx", wrappers, .Tsx, [])
+        assert wrap.nodes.len() == 3 && wrap.nodes[0].name == "ProviderImpl"
+        assert wrap.nodes[1].name == "Inner" && wrap.nodes[2].name == "Outer"
+    }
+}
+
+test "file conventions distinguish Nuxt middleware and API, SvelteKit layouts and Astro endpoints" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, ClientHooks } {
+        let keys = ["vue", "vue", "vue", "svelte", "svelte", "astro", "astro", "astro", "react"]
+        let paths = ["src/pages/[[lang]]/[id]/index.vue", "src/server/api/users/index.ts", "src/middleware/auth.ts",
+            "src\\routes\\[...slug]\\+layout.svelte", "src/routes/+server.js", "src/pages/index.astro",
+            "src/pages/news/[slug].mjs", "src/pages/[...rest].astro", "src/pages/docs/index.jsx"]
+        let names = ["/:lang?/:id", "/api/users", "auth", "/*slug", "/", "/", "/news/:slug", "/*rest", "/docs"]
+        for i in 0..keys.len() {
+            let item = FrameworkHooks.extract(keys[i], paths[i], "export default {}", .JavaScript, [])
+            assert item.nodes.len() == 1 && item.references.is_empty()
+            let prefix = if i == 2 { "middleware" } else { "route" }
+            let path = paths[i].clone()
+            let name = names[i].clone()
+            assert item.nodes[0].qualified_name == "$path::$prefix:$name" && item.nodes[0].id == "$prefix:$path:$name:1"
+            assert item.nodes[0].start_line == 1 && item.nodes[0].name == name
+            if i == 2 { assert item.nodes[0].kind == .Function } else { assert item.nodes[0].kind == .Route }
+        }
+        for file in ["docs/pages/x.astro", "src/pages/_hidden/x.astro", "src/pages/x.config.js", "src/pages/x.vue"] {
+            assert FrameworkHooks.extract("astro", file, "", .Astro, []).nodes.is_empty()
+        }
+        assert FrameworkHooks.extract("svelte", "+page.svelte", "", .Svelte, []).nodes.is_empty()
+    }
+}
+
+priv fn client_fixture(db: bloodcodegraph.db.Connection, root: str, path: str, code: str, lang: bloodcodegraph.model.Language)
+    -> str needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { std.sys.IoError, bloodcodegraph.db.SqlError } {
+    let dir = client_dir(path)
+    std.sys.Fs.make_dir_all("$root/$dir")?
+    std.sys.write_text("$root/$path", code)?
+    let result = if lang == .Tsx { bloodcodegraph.extract.extract_ts(path, code, lang) }
+        else { bloodcodegraph.extract.extract_component(path, code, lang) }
+    assert result.errors.is_empty()
+    db.upsert_file(bloodcodegraph.model.FileRecord { path: path.clone(), content_hash: code.clone(),
+        language: lang, size: code.len(), modified_at: 1, indexed_at: 1, node_count: result.nodes.len() })?
+    for node in result.nodes { db.insert_node(node)? }
+    for node in result.nodes {
+        if node.kind == .Component || node.kind == .Function { return node.id.clone() }
+    }
+    fail bloodcodegraph.db.bad_column(0)
+}
+
+test "component projects prefer nested local declarations and leave ambiguous siblings unresolved" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, ClientHooks } {
+        for key in ["vue", "svelte", "astro", "react"] {
+            let tmp = std.r#test.TempDir.new()?
+            defer tmp.close_quiet()
+            let root = tmp.path()
+            let db = bloodcodegraph.db.open_graph(root, "")?
+            defer db.close()
+            let lang: bloodcodegraph.model.Language = match key {
+                "vue" => .Vue, "svelte" => .Svelte, "astro" => .Astro, _ => .Tsx
+            }
+            let ext = if key == "react" { "tsx" } else { key.clone() }
+            let code = if key == "react" { "export function Card() { return <div/> }" } else { "<div/>" }
+            let _ = client_fixture(db, root, "src/a/ui/Card.$ext", code, lang)?
+            let local = client_fixture(db, root, "src/b/ui/Card.$ext", code, lang)?
+            let path = "src/b/Page.$ext"
+            let page = if key == "react" { "export function Page(){return <Card/>}" } else { "<section><Card/></section>" }
+            let owner = client_fixture(db, root, path, page, lang)?
+            let ctx = bloodcodegraph.resolve.ResolutionContext.new(root,
+                bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+            defer ctx.close()
+            let active = clients().detect(mut ctx)
+            let scope: bloodcodegraph.model.Language = if key == "react" { .TypeScript } else { lang }
+            assert active.applicable(scope) == [key.clone()]
+            let ref = bloodcodegraph.resolve.UnresolvedRef { from_node_id: owner.clone(), file_path: path.clone(),
+                language: lang, reference_name: "Card", reference_kind: .Calls, line: 1, column: 0 }
+            if key == "astro" || key == "react" { ref.reference_kind = .References }
+            let result = FrameworkHooks.resolve(key, ref, mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
+            assert result.target_node_id == local && result.confidence == 0.8 && result.resolved_by == .Framework
+            if key == "react" {
+                assert active.resolve(ref, mut ctx)? is .None
+            } else {
+                let bound = active.resolve(ref, mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
+                assert bound.target_node_id == local
+            }
+            ref.file_path = "src/c/Page.$ext"
+            assert FrameworkHooks.resolve(key, ref, mut ctx)? is .None
+        }
+    }
+}
+
+test "aliases resolve real files and builtins keep their owner and import kind" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, ClientHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let vue = client_fixture(db, root, "src/ui/Card.vue", "<template><div/></template>", .Vue)?
+        let svelte = client_fixture(db, root, "src/lib/Card.svelte", "<script>export let count;</script>", .Svelte)?
+        let astro = client_fixture(db, root, "src/pages/index.astro", "<Card/>", .Astro)?
+        let _ = client_fixture(db, root, "src/hooks/auth.tsx", "export function useAuth() {} export function Theme() {}", .Tsx)?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root,
+            bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let active = clients().detect(mut ctx)
+        let ref = bloodcodegraph.resolve.UnresolvedRef { from_node_id: vue.clone(), file_path: "src/App.vue",
+            language: .Vue, reference_name: "", reference_kind: .Imports, line: 2, column: 1 }
+        for name in ["@/ui/Card", "~/ui/Card.vue", "$$lib/Card"] {
+            ref.reference_name = name.clone()
+            if name.starts_with("$$") { ref.language = .Svelte }
+            let bound = active.resolve(ref, mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
+            let expected = if ref.language == .Svelte { svelte.clone() } else { vue.clone() }
+            assert bound.target_node_id == expected && bound.confidence == 0.9
+        }
+        let keys = ["vue", "vue", "vue", "svelte", "svelte", "astro", "astro"]
+        let names = ["#imports/foo", "defineProps", "useAsyncData", "$$derived.by", "$$app/navigation", "Astro.props", "astro:content"]
+        for i in 0..keys.len() {
+            ref.reference_name = names[i].clone()
+            ref.reference_kind = if i == 0 || i == 4 || i == 6 { .Imports } else { .Calls }
+            let bound = FrameworkHooks.resolve(keys[i], ref, mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
+            assert bound.target_node_id == vue && bound.confidence == 1.0 && bound.original.line == 2
+            if ref.reference_kind == .Imports {
+                ref.reference_kind = .Calls
+                assert FrameworkHooks.resolve(keys[i], ref, mut ctx)? is .None
+            }
+        }
+        ref.reference_name = "$$count"
+        let store = active.resolve(ref, mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
+        assert store.target_node_id == ctx.get_nodes_by_name("count")?[0].id && store.confidence == 0.85
+        ref.language = .TypeScript
+        ref.reference_name = "useAuth"
+        let hook = active.resolve(ref, mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
+        assert hook.target_node_id == ctx.get_nodes_by_name("useAuth")?[0].id && hook.confidence == 0.85
+        ref.reference_name = "ThemeProvider"
+        let theme = active.resolve(ref, mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
+        assert theme.target_node_id == ctx.get_nodes_by_name("Theme")?[0].id && theme.confidence == 0.8
+        ref.from_node_id = astro.clone()
+        ref.reference_name = "astrolabe"
+        assert active.resolve(ref, mut ctx)? is .None
+    }
+}
+
+test "same route in separate applications keeps both file identities for every resolver" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, ClientHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.write_text("$root/package.json", "{\"dependencies\":{\"react\":\"*\",\"vue\":\"*\",\"astro\":\"*\",\"svelte\":\"*\"}}")?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_graph(root, "")?)
+        defer ctx.close()
+        let active = clients().detect(mut ctx)
+        let paths = ["app/news/page.ts", "pages/news/index.vue", "routes/news/+page.svelte", "src/pages/news/index.astro"]
+        let langs: Vec<bloodcodegraph.model.Language> = [.TypeScript, .Vue, .Svelte, .Astro]
+        for i in 0..paths.len() {
+            let nodes: Vec<bloodcodegraph.model.Node> = []
+            for prefix in ["one", "two"] {
+                let suffix = paths[i].clone()
+                let path = "$prefix/$suffix"
+                let refs = active.extract(path, "export default {}", langs[i], mut nodes)
+                assert refs.is_empty()
+                let last = nodes[nodes.len() - 1]
+                assert last.id == "route:$path:/news:1" && last.qualified_name == "$path::route:/news"
+            }
+            assert nodes.len() == 2 && nodes[0].file_path != nodes[1].file_path
+        }
+    }
+}
