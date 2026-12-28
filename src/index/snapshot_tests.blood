@@ -1,0 +1,136 @@
+namespace bloodcodegraph.index
+
+priv fn seed_snapshot(db: bloodcodegraph.db.Connection, root: str, path: str)
+    needs { std.sys.Fs, bloodcodegraph.db.Sqlite } fails { std.sys.IoError, bloodcodegraph.db.SqlError } {
+    let .Ready(s) = read_snapshot(root, path) else { fail std.sys.io(.Invalid, path) }
+    db.upsert_file_precise(bloodcodegraph.model.FileRecord {
+        path: path.clone(), content_hash: s.content_hash.clone(), language: .Rust,
+        modified_at: s.modified_at, size: s.size, indexed_at: 1, node_count: 0
+    }, s.modified_sub_ms)?
+}
+
+test "same size within one millisecond changes and a later save invalidates the parsed snapshot" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let path = "$root/a.rs"
+        std.sys.write_text(path, "abc")?
+        std.sys.Fs.set_times(path, .Omit, .At { value: std.time.Timestamp { ns: 1700000000000123000 } })?
+        seed_snapshot(db, root, "a.rs")?
+        assert scan_changes(db, root, .Full)?.reads == 0
+        std.sys.write_text(path, "xyz")?
+        std.sys.Fs.set_times(path, .Omit, .At { value: std.time.Timestamp { ns: 1700000000000456000 } })?
+        let delta = scan_changes(db, root, .Full)?
+        assert delta.modified == ["a.rs"] && delta.reads == 1
+        let .Ready(parsed) = read_snapshot(root, "a.rs") else { assert false; return }
+        assert parsed.modified_at == 1700000000000 && parsed.modified_sub_ms == .Some(456000)
+        assert parsed.content == "xyz" && snapshot_current(root, parsed)
+        std.sys.write_text(path, "def")?
+        assert !snapshot_current(root, parsed)
+        assert scan_changes(db, root, .Full)?.modified == ["a.rs"]
+    }
+}
+
+test "legacy timestamps are verified once and refresh cannot overwrite a newer hash" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        std.sys.write_text("$root/a.rs", "abc")?
+        seed_snapshot(db, root, "a.rs")?
+        db.exec("UPDATE files SET modified_sub_ms=NULL")?
+        let delta = scan_changes(db, root, .Full)?
+        assert delta.reads == 1 && delta.modified.is_empty()
+        assert delta.verified[0].content_hash == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        refresh_verified(db, delta.verified)?
+        assert scan_changes(db, root, .Full)?.reads == 0
+        std.sys.Fs.set_times("$root/a.rs", .Omit, .At { value: std.time.Timestamp { ns: 1700000000000123000 } })?
+        let touched = scan_changes(db, root, .Full)?
+        assert touched.modified.is_empty() && touched.reads == 1 && touched.verified.len() == 1
+        refresh_verified(db, touched.verified)?
+        assert scan_changes(db, root, .Full)?.reads == 0
+        db.exec("UPDATE files SET modified_at=1,content_hash='new'")?
+        refresh_verified(db, delta.verified)?
+        assert scan_changes(db, root, .Full)?.modified == ["a.rs"]
+    }
+}
+
+test "selected scope isolates missing, invalid, inaccessible and new files" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        for name in ["gone.rs", "other.rs", "bad.rs", "dir.rs"] {
+            std.sys.write_text("$root/$name", "text")?
+            seed_snapshot(db, root, name)?
+            std.sys.Fs.remove("$root/$name")?
+        }
+        std.sys.Fs.write("$root/bad.rs", [255])?
+        std.sys.Fs.make_dir_all("$root/dir.rs")?
+        std.sys.write_text("$root/new.rs", "")?
+        let delta = scan_changes(db, root, .Selected(["new.rs","bad.rs","gone.rs","dir.rs","new.rs","../escape.rs"]))?
+        assert delta.reads == 2
+        assert delta.added == ["new.rs"] && delta.removed == ["bad.rs","gone.rs"]
+        assert delta.invalid == ["bad.rs"] && delta.uncertain == ["../escape.rs","dir.rs"]
+    }
+}
+
+test "failed directory and Git discovery never publish deletions" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        std.sys.write_text("$root/a.rs", "abc")?
+        seed_snapshot(db, root, "a.rs")?
+        let bad_dir: Option<FileChanges> = try scan_changes(db, "$root/a.rs", .Full)
+        assert bad_dir.is_none()
+        let gone_root: Option<FileChanges> = try scan_changes(db, "$root/missing", .Selected(["a.rs"]))
+        assert gone_root.is_none()
+        std.sys.write_text("$root/.git", "gitdir: missing")?
+        let bad_git: Option<FileChanges> = try scan_changes(db, root, .Full)
+        assert bad_git.is_none()
+        assert db.get_file_by_path("a.rs")?.is_some()
+    }
+}
+
+test "watch rechecks notified paths and falls back to discovery for committed rename" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        std.sys.write_text("$root/a.rs", "abc")?
+        seed_snapshot(db, root, "a.rs")?
+        let _ = bloodcodegraph.project.run_project_git(root, ["init","-q"])?
+        let _ = bloodcodegraph.project.run_project_git(root, ["add","a.rs"])?
+        let commit: Vec<str> = ["-c","user.name=Fixture","-c","user.email=test@example.invalid","-c","core.hooksPath=/dev/null",
+            "-c","commit.gpgsign=false","commit","-qm","fixture"]
+        let _ = bloodcodegraph.project.run_project_git(root, commit)?
+        std.sys.write_text("$root/other.rs", "")?
+        let watch = scan_changes(db, root, .Watch(["a.rs","a.rs"]))?
+        assert !watch.full_scan && watch.reads == 1 && watch.added.is_empty()
+        let timestamp = std.sys.Fs.stat("$root/a.rs")?.modified
+        std.sys.write_text("$root/a.rs", "xyz")?
+        std.sys.Fs.set_times("$root/a.rs", .Omit, .At { value: timestamp })?
+        assert scan_changes(db, root, .Watch(["a.rs"]))?.modified == ["a.rs"]
+        assert scan_changes(db, root, .Selected(["a.rs"]))?.modified == ["a.rs"]
+        std.sys.write_text("$root/a.rs", "abc")?
+        std.sys.Fs.remove("$root/other.rs")?
+        let _ = bloodcodegraph.project.run_project_git(root, ["mv","a.rs","b.rs"])?
+        let _ = bloodcodegraph.project.run_project_git(root, commit)?
+        for mode in [ScanMode.Full, ScanMode.Watch(["a.rs"])] {
+            let delta = scan_changes(db, root, mode)?
+            assert delta.full_scan && delta.removed == ["a.rs"] && delta.added == ["b.rs"]
+        }
+    }
+}

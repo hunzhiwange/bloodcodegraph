@@ -1,0 +1,201 @@
+namespace bloodcodegraph.index
+
+pub enum ScanMode { Full, Selected(Vec<str>), Watch(Vec<str>) }
+
+pub struct FileSnapshot {
+    pub path: str
+    pub size: u64
+    pub modified_at: i64
+    pub modified_sub_ms: Option<u64>
+    pub content_hash: str
+    pub content: str
+}
+
+/// Only metadata survives a change scan, even for a large legacy index.
+pub struct FileStamp {
+    pub path: str
+    pub size: u64
+    pub modified_at: i64
+    pub modified_sub_ms: Option<u64>
+    pub content_hash: str
+}
+
+pub enum SnapshotRead { Ready(FileSnapshot), Missing, Invalid, Uncertain }
+
+/// Invalid UTF-8 also retires a tracked file. Uncertain paths must be retried.
+pub struct FileChanges {
+    pub added: Vec<str> = []
+    pub modified: Vec<str> = []
+    pub removed: Vec<str> = []
+    pub invalid: Vec<str> = []
+    pub uncertain: Vec<str> = []
+    pub verified: Vec<FileStamp> = []
+    pub reads: u64 = 0
+    pub full_scan: bool = false
+}
+
+priv fn normal_relative(path: str) -> bool {
+    if path.contains("\\") || path.contains("\x00") || std.path.has_win_prefix(path) { return false }
+    for part in path.split("/") {
+        if part.is_empty() || part == "." || part == ".." { return false }
+    }
+    !path.is_empty()
+}
+
+priv fn same_stat(s: FileStamp, info: std.sys.Stat) -> bool {
+    let ns = info.modified.ns
+    info.kind == .File && info.len == s.size && ns >= 0 &&
+        ns / 1000000 == s.modified_at && s.modified_sub_ms == .Some((ns % 1000000).to_u64())
+}
+
+pub fn hash_content(content: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(content)))
+}
+
+/// Never stamp earlier bytes with metadata obtained after parsing.
+pub fn read_snapshot(root: str, path: str) -> SnapshotRead needs { std.sys.Fs } {
+    let reads: u64 = 0
+    read_counted(root, path, mut reads)
+}
+
+priv fn read_counted(root: str, path: str, mut reads: u64) -> SnapshotRead needs { std.sys.Fs } {
+    if !normal_relative(path) { return .Uncertain }
+    let .Ready(file) = bloodcodegraph.project.within_root(root, path) else { return .Uncertain }
+    let before = bloodcodegraph.project.scan_stat(file) catch { _ => return .Uncertain }
+    let .Some(info) = before else { return .Missing }
+    if info.kind != .File { return .Uncertain }
+    reads += 1
+    let bytes = std.sys.Fs.read(file) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .Missing }
+            return .Uncertain
+        }
+    }
+    let after = std.sys.Fs.stat(file) catch { _ => return .Uncertain }
+    let ns = info.modified.ns
+    if after.kind != .File || after.modified.ns != ns || after.len != info.len || bytes.len() != info.len {
+        return .Uncertain
+    }
+    let content = bytes.to_str() catch { std.Malformed {} => return .Invalid }
+    let sub: Option<u64> = .None
+    if ns >= 0 { sub = .Some((ns % 1000000).to_u64()) }
+    .Ready(FileSnapshot { path: path.clone(), size: info.len, modified_at: ns / 1000000,
+        modified_sub_ms: sub, content_hash: hash_content(content), content })
+}
+
+/// Call before persistence. A stale result leaves the old database row for the next scan.
+pub fn snapshot_current(root: str, s: FileSnapshot) -> bool needs { std.sys.Fs } {
+    let .Ready(now) = read_snapshot(root, s.path) else { return false }
+    now.size == s.size && now.modified_at == s.modified_at &&
+        now.modified_sub_ms == s.modified_sub_ms && now.content_hash == s.content_hash
+}
+
+priv fn watch_visible(root: str, paths: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if paths.is_empty() || paths.len() > 128 || !(std.sys.Fs.exists("$root/.git") ?? false) { return false }
+    let args: Vec<str> = ["--literal-pathspecs","ls-files","-z","--cached","--others","--exclude-standard","--"]
+    let data = bloodcodegraph.project.code_graph_dir_name()
+    for path in paths {
+        if !normal_relative(path) || bloodcodegraph.project.is_data_dir(path.split("/")[0], data) ||
+            !bloodcodegraph.extract.is_source_file(path) { return false }
+        match bloodcodegraph.extract.detect_language(path, .None) {
+            .C | .Cpp | .Terraform | .Solidity | .Erlang | .Vbnet | .Cobol | .Cfml | .Arkts => return false
+            _ => {}
+        }
+        let .Ready(file) = bloodcodegraph.project.within_root(root, path) else { return false }
+        let info = std.sys.Fs.stat(file) catch { _ => return false }
+        if info.kind != .File { return false }
+        args.push(path.clone())
+    }
+    let output = bloodcodegraph.project.run_project_git(root, args) catch { _ => return false }
+    let names = Map.new<str,bool>()
+    for name in output.split("\x00") { names.insert(name.clone(), true) }
+    for path in paths { if names.get_view(path) is .None { return false } }
+    true
+}
+
+priv fn load_stats(db: bloodcodegraph.db.Connection, full: bool, paths: Vec<str>) -> Map<str,FileStamp>
+    needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let sql = "SELECT path,size,modified_at,modified_sub_ms,content_hash FROM files"
+    let query = if full { sql.clone() } else { "$sql WHERE path IN (SELECT value FROM json_each(?))" }
+    let stmt = db.prepare(query)?
+    defer stmt.finalize()
+    if !full { stmt.bind(1, .Text(std.json.encode(paths)))? }
+    let out = Map.new<str,FileStamp>()
+    while stmt.step()? {
+        let path = stmt.graph_text(0)?
+        let sub: Option<u64> = .None
+        if !(stmt.column(3)? is .Null) { sub = .Some(stmt.graph_uint(3)?) }
+        out.insert(path.clone(), FileStamp { path, size: stmt.graph_uint(1)?, modified_at: stmt.graph_int(2)?,
+            modified_sub_ms: sub, content_hash: stmt.graph_text(4)? })
+    }
+    out
+}
+
+/// Discovery errors propagate before any removal set can be returned. A selected
+/// scan never infers removal from omission. Watch notifications bypass stat skips.
+pub fn scan_changes(db: bloodcodegraph.db.Connection, root: str, mode: ScanMode) -> FileChanges
+    needs { bloodcodegraph.db.Sqlite, std.sys.Fs, std.sys.Process, std.sys.Env }
+    fails { bloodcodegraph.db.SqlError, std.sys.IoError } {
+    let directory = std.sys.Fs.stat(root)?
+    if directory.kind != .Dir { fail std.sys.io(.Invalid, root) }
+    let full = true
+    let paths: Vec<str> = []
+    match mode {
+        .Full => {}
+        .Selected(names) => { full = false; paths = names.clone() }
+        .Watch(names) => {
+            if watch_visible(root, names) { full = false; paths = names.clone() }
+        }
+    }
+    if full { paths = bloodcodegraph.project.try_scan_directory(root)?.files }
+    else { paths.sort() }
+    let tracked = load_stats(db, full, paths)?
+    let seen = Map.new<str,bool>()
+    let delta = FileChanges { full_scan: full }
+    for path in paths {
+        if seen.get_view(path) is .Some(_) { continue }
+        seen.insert(path.clone(), true)
+        let old = tracked.get_cloned(path)
+        if full && old is .Some(s) {
+            if bloodcodegraph.project.within_root(root, path) is .Ready(file) {
+                if (try std.sys.Fs.stat(file)).ok() is .Some(info) && same_stat(s, info) { continue }
+            }
+        }
+        match read_counted(root, path, mut delta.reads) {
+            .Missing => { if old.is_some() { delta.removed.push(path.clone()) } }
+            .Invalid => {
+                delta.invalid.push(path.clone())
+                if old.is_some() { delta.removed.push(path.clone()) }
+            }
+            .Uncertain => delta.uncertain.push(path.clone())
+            .Ready(now) => {
+                let .Some(previous) = old else { delta.added.push(path.clone()); continue }
+                if previous.content_hash != now.content_hash { delta.modified.push(path.clone()) }
+                else if previous.modified_at != now.modified_at || previous.modified_sub_ms != now.modified_sub_ms {
+                    delta.verified.push(FileStamp { path: path.clone(), size: now.size, modified_at: now.modified_at,
+                        modified_sub_ms: now.modified_sub_ms, content_hash: now.content_hash.clone() })
+                }
+            }
+        }
+    }
+    if full {
+        for path in tracked.keys() {
+            if seen.get_view(path) is .None { delta.removed.push(path.clone()) }
+        }
+        delta.removed.sort()
+    }
+    delta
+}
+
+/// Opt-in for sync only. Read-only change queries leave the database untouched.
+pub fn refresh_verified(db: bloodcodegraph.db.Connection, verified: Vec<FileStamp>)
+    needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    if verified.is_empty() { return }
+    db.transaction { tx =>
+        for s in verified {
+            let .Some(ns) = s.modified_sub_ms else { continue }
+            tx.graph_change("UPDATE files SET modified_at=?,modified_sub_ms=? WHERE path=? AND content_hash=?",
+                [.Integer(s.modified_at), .Integer(ns.to_i64()), .Text(s.path.clone()), .Text(s.content_hash.clone())])?
+        }
+    }?
+}
