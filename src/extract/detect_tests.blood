@@ -1,0 +1,162 @@
+namespace bloodcodegraph.extract
+
+test "all reference extensions are source files with the expected language" {
+    for entry in [
+        ".ts:typescript", ".tsx:tsx", ".mts:typescript", ".cts:typescript",
+        ".js:javascript", ".mjs:javascript", ".cjs:javascript", ".xsjs:javascript",
+        ".xsjslib:javascript", ".jsx:jsx", ".py:python", ".pyw:python",
+        ".go:go", ".rs:rust", ".java:java", ".c:c",
+        ".h:c", ".cpp:cpp", ".cu:cpp", ".metal:cpp",
+        ".cuh:cpp", ".cc:cpp", ".cxx:cpp", ".hpp:cpp",
+        ".hxx:cpp", ".cs:csharp", ".cshtml:razor", ".razor:razor",
+        ".php:php", ".module:php", ".install:php", ".theme:php",
+        ".inc:php", ".yml:yaml", ".yaml:yaml", ".twig:twig",
+        ".rb:ruby", ".rake:ruby", ".swift:swift", ".kt:kotlin",
+        ".kts:kotlin", ".dart:dart", ".liquid:liquid", ".svelte:svelte",
+        ".vue:vue", ".astro:astro", ".r:r", ".pas:pascal",
+        ".dpr:pascal", ".dpk:pascal", ".lpr:pascal", ".dfm:pascal",
+        ".fmx:pascal", ".scala:scala", ".sc:scala", ".lua:lua",
+        ".luau:luau", ".m:objc", ".mm:objc", ".nix:nix",
+        ".sol:solidity", ".vb:vbnet", ".ets:arkts", ".cfm:cfml",
+        ".cfc:cfml", ".cfml:cfml", ".cbl:cobol", ".cob:cobol",
+        ".cpy:cobol", ".erl:erlang", ".hrl:erlang", ".escript:erlang",
+        ".tf:terraform", ".tfvars:terraform", ".tofu:terraform", ".xml:xml",
+        ".properties:properties",
+    ] {
+        let fields = entry.split(":")
+        let path = "src/a.b${fields[0]}"
+        assert is_source_file(path)
+        assert detect_language(path, .None).key() == fields[1]
+    }
+}
+
+test "generated suffixes preserve case and mock prefix uses the basename" {
+    for path in [
+        "a.pb.go", "a.pulsar.go", "a_grpc.pb.go", "a_mock.go", "a_mocks.go",
+        "a.generated.ts", "a.generated.tsx", "a.generated.js", "a.generated.jsx", "a.gen.ts",
+        "a.gen.tsx", "a.gen.js", "a.gen.jsx", "a.pb.ts", "a.pb.js",
+        "a_pb.ts", "a_pb.js", "a_grpc_pb.ts", "a_grpc_pb.js", "a.min.js",
+        "a.min.mjs", "a_pb2.py", "a_pb2_grpc.py", "a_pb2.pyi", "a.pb.cc",
+        "a.pb.h", "a.g.cs", "aGrpc.cs", "aOuterClass.java", "aGrpc.java",
+        "a.pb.swift", "a.g.dart", "a.freezed.dart", "a.pb.dart", "a.pbgrpc.dart",
+        "a.chopper.dart", "a.generated.rs",
+    ] {
+        assert is_generated_file(path)
+    }
+    assert is_generated_file("internal/mock_keeper.go")
+    for path in ["mock_dir/main.go", "x/keeper/send.go", "src/index.ts", "a.MIN.JS", "mock_a.ts", "a.grpc.java"] {
+        assert !is_generated_file(path)
+    }
+    assert !is_source_file("api_pb2.pyi")
+}
+
+test "Play routes are case sensitive and Shopify paths are case insensitive" {
+    for path in ["conf/routes", "app/conf/routes", "api.routes"] {
+        assert is_source_file(path)
+        assert detect_language(path, .None).key() == "yaml"
+    }
+    for path in ["templates/a.json", "app/TEMPLATES/sub/index.JSON", "sections/header.json", "x/Sections/a.json"] {
+        assert is_source_file(path)
+        assert detect_language(path, .None).key() == "liquid"
+    }
+    for path in ["conf/Routes", "a.ROUTES", "reconf/routes", "data.json", "mytemplates/a.json", "sections.json", "styles.css", "README", ""] {
+        assert !is_source_file(path)
+        assert detect_language(path, .None).key() == "unknown"
+    }
+}
+
+test "source suffix filtering and path extension parsing differ for dotfiles" {
+    assert is_source_file("a/.TS")
+    assert detect_language("a/.TS", .None).key() == "unknown"
+    assert detect_language(".config.TS", .None).key() == "typescript"
+    assert detect_language("app.VUE", .None).key() == "vue"
+    assert detect_language("a.rs/.", .None).key() == "rust"
+    assert !is_source_file("a.rs/.")
+}
+
+test "header clues prefer C++ and apply only to h" {
+    for clue in ["namespace", "template<", "template <", "virtual", "class ", "public:", "private:", "protected:"] {
+        assert detect_language("a.H", .Some("@interface $clue")).key() == "cpp"
+    }
+    for clue in ["@interface", "@implementation", "@protocol", "@synthesize"] {
+        assert detect_language("a.h", .Some(clue.clone())).key() == "objc"
+    }
+    assert detect_language("a.c", .Some("class X")).key() == "c"
+    assert detect_language("a.h", .Some("struct S")).key() == "c"
+}
+
+test "header sampling ends at 8192 bytes on a UTF-8 boundary" {
+    let pad = ""
+    for i in 0..8185 { pad.push(" ") }
+    assert detect_language("a.h", .Some("${pad}virtual")).key() == "cpp"
+    assert detect_language("a.h", .Some("${pad} virtual")).key() == "c"
+    assert detect_language("a.h", .Some("${pad}中文字class X")).key() == "c"
+}
+
+test "file level and dedicated formats do not require native grammar registration" {
+    for path in ["a.yml", "conf/routes", "a.twig", "a.properties"] {
+        assert extraction_action(detect_language(path, .None)) == FileAction.FileOnly
+    }
+    for path in ["a.xml", "a.cshtml", "a.liquid", "a.vue", "a.svelte", "a.astro", "templates/a.json"] {
+        let lang = detect_language(path, .None)
+        assert extraction_action(lang) == FileAction.Specialized
+        assert native_grammar_id(lang) is .None
+    }
+    assert is_pascal_form("a.DFM")
+    assert is_pascal_form("a.fmx")
+    assert !is_pascal_form("a.pas")
+    assert native_grammar_id(.Jsx) == .Some("javascript")
+    assert native_grammar_id(.Tsx) == .Some("tsx")
+    assert get_supported_languages().len() == 34
+    assert is_language_supported(.Xml)
+    assert !is_language_supported(.Unknown)
+}
+
+test "disk size cap includes exactly one MiB and generated code remains indexable" {
+    for path in ["main.min.js", "dist/a.min.mjs", "foo.generated.ts"] {
+        assert is_generated_file(path)
+        assert index_action(path, 1048575, .None) == FileAction.Native
+        assert index_action(path, 1048576, .None) == FileAction.Native
+        assert index_action(path, 1048577, .None) == FileAction.FileTooLarge
+    }
+    assert index_action("a.json", 4, .None) == FileAction.UnsupportedLanguage
+    assert index_action("a.json", 1048577, .None) == FileAction.FileTooLarge
+    assert index_action("form.FMX", 1, .None) == FileAction.Specialized
+    assert index_action("a.pas", 1, .None) == FileAction.Native
+}
+
+test "registered keys and advertised languages preserve reference order" {
+    let expected = [
+        "typescript", "tsx", "javascript", "jsx", "python", "go", "rust", "java", "c", "cpp",
+        "csharp", "php", "ruby", "swift", "kotlin", "dart", "pascal", "scala", "lua", "r",
+        "luau", "objc", "nix", "terraform", "solidity", "erlang", "vbnet", "cobol", "cfml", "arkts",
+        "svelte", "vue", "astro", "liquid",
+    ]
+    let advertised = get_supported_languages()
+    assert advertised.len() == expected.len()
+    for i in 0..expected.len() {
+        let lang = advertised[i]
+        assert lang.key() == expected[i]
+        if i < 30 {
+            let id = if i == 3 { "javascript" } else { expected[i].clone() }
+            assert native_grammar_id(lang) == .Some(id)
+            assert extraction_action(lang) == FileAction.Native
+        } else {
+            assert native_grammar_id(lang) is .None
+        }
+    }
+    for lang in bloodcodegraph.model.LANGUAGES {
+        assert is_file_level_only_language(lang) == (extraction_action(lang) == FileAction.FileOnly)
+        assert is_language_supported(lang) == (lang.key() != "unknown")
+    }
+}
+
+test "in-memory input selects Delphi resources without the disk limit" {
+    let source = "x"
+    for i in 0..21 { source = "$source$source" }
+    assert source.len() > MAX_FILE_SIZE
+    let content: Option<str> = .Some(source)
+    assert content_action("Form.DFM", content) == FileAction.Specialized
+    assert content_action("Form.pas", content) == FileAction.Native
+    assert content_action("a.json", content) == FileAction.UnsupportedLanguage
+}

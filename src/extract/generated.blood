@@ -1,0 +1,21 @@
+namespace bloodcodegraph.extract
+
+/// Path-only ranking signal. Generated sources still participate in indexing.
+pub fn is_generated_file(path: str) -> bool {
+    for suffix in [
+        ".pb.go", ".pulsar.go", "_grpc.pb.go", "_mock.go", "_mocks.go",
+        ".generated.ts", ".generated.tsx", ".generated.js", ".generated.jsx",
+        ".gen.ts", ".gen.tsx", ".gen.js", ".gen.jsx",
+        ".pb.ts", ".pb.js", "_pb.ts", "_pb.js", "_grpc_pb.ts", "_grpc_pb.js",
+        ".min.js", ".min.mjs", "_pb2.py", "_pb2_grpc.py", "_pb2.pyi",
+        ".pb.cc", ".pb.h", ".g.cs", "Grpc.cs", "OuterClass.java", "Grpc.java",
+        ".pb.swift", ".g.dart", ".freezed.dart", ".pb.dart", ".pbgrpc.dart",
+        ".chopper.dart", ".generated.rs",
+    ] {
+        if path.ends_with(suffix) { return true }
+    }
+    if !path.ends_with(".go") { return false }
+    let start = path.len()
+    while start > 0 && path.byte(start - 1) != 47 { start -= 1 }
+    path[start..path.len()].starts_with("mock_")
+}
