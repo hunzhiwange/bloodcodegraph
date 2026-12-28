@@ -1,0 +1,97 @@
+namespace bloodcodegraph.graph
+
+priv fn affected_fixture() -> bloodcodegraph.db.Connection needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let db = bloodcodegraph.db.open_sqlite(":memory:", false)?
+    errdefer db.close()
+    db.initialize_schema()?
+    db.exec(r#"WITH files(id,path) AS (VALUES
+        ('a','src/auth.ts'),('b','src/auth.ts'),('ctor','src/helper.ts'),
+        ('spec','tests/helper.ts'),('custom','e2e/login.ts'),('ref','ref.spec.ts'),
+        ('nested','other/src/auth.ts'),('wrong','wrong.test.ts'),('oauth','src/oauth.ts'),
+        ('literal','a/a_%.ts'),('similar','a/abc.ts'))
+        INSERT INTO nodes(id,kind,name,qualified_name,file_path,language,start_line,end_line,start_column,end_column,updated_at)
+        SELECT id,'function',id,id,path,'typescript',1,1,0,1,1 FROM files"#)?
+    db.exec(r#"INSERT INTO edges(source,target,kind) VALUES
+        ('ctor','a','instantiates'),('spec','ctor','imports'),('custom','ctor','calls'),
+        ('a','ctor','calls'),('ref','b','references'),('wrong','nested','calls'),
+        ('wrong','oauth','calls'),('wrong','a','extends')"#)?
+    move db
+}
+
+test "affected merges stdin and arguments before exact lookup and follows each node only once" {
+    provide { bloodcodegraph.db.Sqlite } {
+        let db = affected_fixture()?
+        defer db.close()
+        let paths = changed_paths("/repo/", ["./src/auth.ts", "src\\auth.ts"], " /repo/src/x/../auth.ts\r\n\n/repo\n")
+        assert std.text.join(paths, "|") == "src/auth.ts"
+        assert std.text.join(affected_files_for_changes(db, paths, 0)?, "|") == "src/auth.ts"
+        assert std.text.join(affected_files_for_changes(db, paths, 1)?, "|") == "ref.spec.ts|src/auth.ts|src/helper.ts"
+        let all = affected_files_for_changes(db, paths, 5)?
+        assert std.text.join(all, "|") == "e2e/login.ts|ref.spec.ts|src/auth.ts|src/helper.ts|tests/helper.ts"
+        assert std.text.join(select_affected(all, .None), "|") == "ref.spec.ts|tests/helper.ts"
+        assert std.text.join(select_affected(all, .Some("e2e/*.ts")), "|") == "e2e/login.ts"
+        assert select_affected(all, .Some("nothing/**")).is_empty()
+    }
+}
+
+test "suffix fallback is literal and only matches complete components" {
+    provide { bloodcodegraph.db.Sqlite } {
+        let db = affected_fixture()?
+        defer db.close()
+        let files = affected_files_for_changes(db, ["auth.ts","auth.ts","a_%.ts"], 0)?
+        assert std.text.join(files, "|") == "a/a_%.ts|other/src/auth.ts|src/auth.ts"
+    }
+}
+
+test "unindexed changes survive fallback and directly changed tests win" {
+    provide { bloodcodegraph.db.Sqlite } {
+        let db = affected_fixture()?
+        defer db.close()
+        let files = affected_files_for_changes(db, ["new.ts","src/auth.ts"], 0)?
+        assert std.text.join(select_affected(files, .None), "|") == "new.ts|src/auth.ts"
+        let mixed = affected_files_for_changes(db, ["new.ts","test_new.py","tests/helper.ts"], 0)?
+        assert std.text.join(select_affected(mixed, .None), "|") == "test_new.py|tests/helper.ts"
+    }
+}
+
+test "affected globs match basename or anchored path and escape regex punctuation" {
+    let files: Vec<str> = ["a/b/c.ts","a/c.ts","c.ts","cXts","x/a/c.ts"]
+    assert std.text.join(select_affected(files, .Some("a/**/?.ts")), "|") == "a/b/c.ts|a/c.ts"
+    assert std.text.join(select_affected(files, .Some("a/*.ts")), "|") == "a/c.ts"
+    assert std.text.join(select_affected(files, .Some("c.ts")), "|") == "a/b/c.ts|a/c.ts|c.ts|x/a/c.ts"
+}
+
+test "affected uses CLI test conventions independently of search" {
+    for p in ["test/a","pkg/TESTS/b","__tests__/a","a_test.go","a_test.rs","a/test.py","test_bar.py","a_test.py","a.TEST.ts","b.spec.js"] {
+        assert is_affected_test(p)
+    }
+    for p in ["FooTest.swift","app/src/jvmTest/kotlin/Foo.kt","FooTestCase.java"] {
+        assert bloodcodegraph.search.is_test_file(p)
+        assert !is_affected_test(p)
+    }
+    assert !is_affected_test("latest/contest.py")
+}
+
+test "index fallback and CLI differ on root test directories and Python names" {
+    assert facade_is_test_file("src/tests/helper.ts")
+    assert !facade_is_test_file("tests/helper.ts")
+    assert facade_is_test_file("src/contest.py")
+    assert !facade_is_test_file("src/test_feature.py")
+    assert normalize_index_path("../src//./file.ts", "/repo") == "../src/file.ts"
+    assert normalize_index_path("/repo2/src/file.ts", "/repo") == "/repo2/src/file.ts"
+    assert changed_paths("/repo", [], " \n./\n/repo/").is_empty()
+    assert select_affected(["x/a[1]+.中文"], .Some("**/a[1]+.??")).len() == 1
+}
+
+test "affected accepts stdin alone and rejects an empty change list" {
+    provide { bloodcodegraph.db.Sqlite } {
+        let db = affected_fixture()?
+        defer db.close()
+        assert std.text.join(affected(db, "/repo", [], "/repo/src/auth.ts\n")?, "|") == "ref.spec.ts|tests/helper.ts"
+        let _ = affected(db, "/repo", [], "  \n") catch {
+            MissingChanges {} => return,
+            bloodcodegraph.db.SqlError { .. } => { assert false; return },
+        }
+        assert false
+    }
+}

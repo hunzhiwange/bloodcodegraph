@@ -1,0 +1,122 @@
+namespace bloodcodegraph.graph
+
+/// Index lookup only. This does not authorize reading the resulting path.
+pub fn normalize_index_path(raw: str, root: str) -> str {
+    let path = bloodcodegraph.project.normalize_path(raw.trim())
+    let base = bloodcodegraph.project.normalize_path(root)
+    let end = base.len()
+    while end > 0 && base.byte(end - 1) == 47 { end -= 1 }
+    let prefix = base[0..end].clone()
+    if path == prefix { return "" }
+    let relative = if path.starts_with("$prefix/") { path[end + 1..path.len()].clone() } else { path.clone() }
+    let clean = std.path.normalize_in(.Posix, relative)
+    if clean == "." || clean == "/" { return "" }
+    clean
+}
+
+pub fn changed_paths(root: str, args: Vec<str>, stdin: str) -> Vec<str> {
+    let paths = Set.new<str>()
+    for raw in args {
+        let path = normalize_index_path(raw, root)
+        if !path.is_empty() { let _ = paths.insert(path) }
+    }
+    for raw in stdin.split("\n") {
+        let path = normalize_index_path(raw, root)
+        if !path.is_empty() { let _ = paths.insert(path) }
+    }
+    paths.items_view().to_vec()
+}
+
+priv fn common_test_path(lower: str) -> bool {
+    lower.contains("__tests__/") || lower.contains("/tests/") || lower.contains("/test/") ||
+        lower.contains(".test.") || lower.contains(".spec.") ||
+        lower.ends_with("_test.rs") || lower.ends_with("_test.go")
+}
+
+/// The indexer's fallback call edges use a different Python and directory rule.
+pub fn facade_is_test_file(path: str) -> bool {
+    let lower = std.text.ascii_lower_str(path)
+    common_test_path(lower) || lower.ends_with("test.py")
+}
+
+pub fn is_affected_test(path: str) -> bool {
+    let lower = std.text.ascii_lower_str(path)
+    if common_test_path(lower) || lower.starts_with("tests/") || lower.starts_with("test/") { return true }
+    if !lower.ends_with(".py") { return false }
+    let parts = lower.split("/")
+    let name = parts[parts.len() - 1]
+    name == "test.py" || name.starts_with("test_") || name.ends_with("_test.py")
+}
+
+pub fn select_affected(files: Vec<str>, filter: Option<str>) -> Vec<str> {
+    let selected: Vec<str> = []
+    if filter is .Some(pattern) {
+        for path in files {
+            if bloodcodegraph.search.matches_search_path(pattern, path) { selected.push(path.clone()) }
+        }
+        return selected
+    }
+    for path in files { if is_affected_test(path) { selected.push(path.clone()) } }
+    if selected.is_empty() { return files.clone() }
+    selected
+}
+
+priv struct Affected {
+    priv paths: Set<str> = Set.new()
+    priv seen: Set<str> = Set.new()
+    priv frontier: Vec<str> = []
+}
+
+// A duplicate row still counts as an exact match and must suppress suffix lookup.
+priv fn collect_affected(mut state: Affected, stmt: bloodcodegraph.db.Statement, key: str)
+    -> bool needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    stmt.bind(1, .Text(key.clone()))?
+    let found = false
+    while stmt.step()? {
+        found = true
+        let id = stmt.graph_text(0)?
+        if state.seen.insert(id.clone()) {
+            let _ = state.paths.insert(stmt.graph_text(1)?)
+            state.frontier.push(id)
+        }
+    }
+    stmt.reset()?
+    found
+}
+
+pub fn affected_files_for_changes(db: bloodcodegraph.db.Connection, changes: Vec<str>, depth: u64)
+    -> Vec<str> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let state = Affected {}
+    let exact = db.prepare("SELECT id,file_path FROM nodes WHERE file_path=?1")?
+    defer exact.finalize()
+    let suffix = db.prepare("SELECT id,file_path FROM nodes WHERE substr(file_path,-length(?1)-1)='/' || ?1")?
+    defer suffix.finalize()
+    for path in changes {
+        if collect_affected(mut state, exact, path)? { continue }
+        if !collect_affected(mut state, suffix, path)? { let _ = state.paths.insert(path.clone()) }
+    }
+    let deps = db.prepare(r#"SELECT DISTINCT n.id,n.file_path FROM edges e JOIN nodes n ON n.id=e.source
+        WHERE e.target IN (SELECT value FROM json_each(?1))
+        AND e.kind IN ('calls','imports','instantiates','references')"#)?
+    defer deps.finalize()
+    for level in 0..depth {
+        if state.frontier.is_empty() { break }
+        let ids = std.json.encode(state.frontier)
+        state.frontier = []
+        let _ = collect_affected(mut state, deps, ids)?
+    }
+    let files = state.paths.items_view().to_vec()
+    files.sort()
+    files
+}
+
+pub struct MissingChanges {}
+
+/// The CLI passes positional paths and, when requested, the contents of stdin.
+pub fn affected(db: bloodcodegraph.db.Connection, root: str, args: Vec<str>, stdin: str,
+    depth: u64 = 5, filter: Option<str> = .None)
+    -> Vec<str> needs { bloodcodegraph.db.Sqlite } fails { MissingChanges, bloodcodegraph.db.SqlError } {
+    let paths = changed_paths(root, args, stdin)
+    if paths.is_empty() { fail MissingChanges {} }
+    select_affected(affected_files_for_changes(db, paths, depth)?, filter)
+}
