@@ -1,0 +1,115 @@
+namespace bloodcodegraph.dispatch
+
+priv fn symbol(id: str, kind: bloodcodegraph.model.NodeKind, first: u64) -> bloodcodegraph.model.Node {
+    bloodcodegraph.model.Node { id: id.clone(), kind: kind, name: "run", qualified_name: "Bus.run",
+        file_path: "bus.js", language: .JavaScript, start_line: first, end_line: 5,
+        start_column: 0, end_column: 1, updated_at: 1 }
+}
+
+test "registration and dispatch sites survive SQLite independently of structural repairs" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        std.sys.write_text("${tmp.path()}/bus.js", "function run(){\n emit()\n}\non(Bus.run)\nclass Bus { static run(){} }")?
+        let db = bloodcodegraph.db.open_graph(tmp.path(), "")?
+        defer db.close()
+        db.insert_node(symbol("bus", .Class, 1))?
+        db.insert_node(symbol("send", .Function, 1))?
+        db.insert_node(symbol("run", .Method, 5))?
+        db.insert_edge(static_edge("bus", "run", .Contains, .None))?
+        let children = children_of_kind(db, "bus", .Method)?
+        assert children.len() == 1 && children[0].id == "run"
+        let repair = db.get_outgoing_edges("bus", .None, .None)?[0]
+        assert repair.metadata.is_none() && repair.provenance.is_none()
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(tmp.path(),
+            bloodcodegraph.db.open_sqlite("${tmp.path()}/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let lines = SourceLines.new()
+        assert lines.load(mut ctx, "bus.js")
+        let targets = callable_candidates(mut ctx, "run", 2)?
+        assert targets.len() == 2
+        assert callable_candidates(mut ctx, "run", 1)?.is_empty()
+        assert callable_candidates(mut ctx, "", 2)?.is_empty()
+        assert enclosing_fn(targets, 5) is .Some(inner) && inner.id == "run"
+        assert semantic_duplicate_methods(mut ctx, children[0])?.len() == 1
+        db.insert_node(symbol("duplicate", .Method, 5))?
+        ctx.clear_caches()
+        let duplicates = semantic_duplicate_methods(mut ctx, children[0])?
+        assert duplicates.len() == 2 && duplicates[0].id != duplicates[1].id
+        let fallback = symbol("fallback", .Method, 5)
+        fallback.qualified_name = "Other.run"
+        assert semantic_duplicate_methods(mut ctx, fallback)?[0].id == "fallback"
+        assert callable_candidates(mut ctx, "unknown", 2)?.is_empty()
+        let meta: Map<str, std.json.Value> = Map.new()
+        meta.insert("event", .Str("ready"))
+        meta.insert("registeredAt", .Str("wrong"))
+        let site = lines.registration(4)
+        assert edge("send", "run", .Calls, .Some(2), "emit", .None, meta).is_none()
+        assert edge("send", "run", .Calls, .Some(2), "", site, meta).is_none()
+        let .Some(call) = edge("send", "run", .Calls, .Some(2), "emit", site, meta) else { assert false; return }
+        db.insert_edge(call)?
+        let found = db.get_outgoing_edges("send", .Some([.Calls]), .Some("heuristic"))?
+        assert found.len() == 1 && found[0].target == "run" && found[0].line == .Some(2)
+        assert found[0].metadata_key() == .Some(r#"{"event":"ready","registeredAt":"bus.js:4","synthesizedBy":"emit"}"#)
+    }
+}
+
+test "syntax byte offsets count completed lines only and preserve original registration rows" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let source = "中\r\non(run)\n"
+        std.sys.write_text("${tmp.path()}/bus.js", source)?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(tmp.path(), bloodcodegraph.db.open_graph(tmp.path(), "")?)
+        defer ctx.close()
+        let lines = SourceLines.new()
+        assert lines.load(mut ctx, "bus.js")
+        assert lines.slice_lines(1, 20) == .Some("中\non(run)")
+        assert lines.slice_lines(0, 2).is_none()
+        assert lines.slice_lines(3, 3) == .Some("")
+        assert lines.line_offset(1).is_none()
+        assert lines.line_offset(4) == .Some(0)
+        assert lines.line_offset(5) == .Some(1)
+        assert lines.line_offset(8) == .Some(1)
+        assert lines.line_offset(source.len()) == .Some(2)
+        assert lines.line_offset(source.len() + 1).is_none()
+        assert lines.registration(0).is_none() && lines.registration(3).is_none()
+        let parser = bloodcodegraph.syntax.new_parser()?
+        defer parser.close()
+        let tree = parser.parse("javascript", source, 0)?
+        defer tree.close()
+        let .Some(stmt) = tree.named_child(tree.root(), 1) else { assert false; return }
+        let site = lines.registration_at(tree.range(stmt))
+        let .Some(link) = edge("send", "run", .Calls, .None, "event", site, Map.new()) else { assert false; return }
+        assert link.metadata_key() == .Some(r#"{"registeredAt":"bus.js:2","synthesizedBy":"event"}"#)
+    }
+}
+
+test "same path and byte length across projects cannot reuse stale rows or failed reads" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let a = std.r#test.TempDir.new()?
+        defer a.close_quiet()
+        let b = std.r#test.TempDir.new()?
+        defer b.close_quiet()
+        std.sys.write_text("${a.path()}/bus.js", "x\ny")?
+        std.sys.write_text("${b.path()}/bus.js", "abc")?
+        let left = bloodcodegraph.resolve.ResolutionContext.new(a.path(), bloodcodegraph.db.open_graph(a.path(), "")?)
+        defer left.close()
+        let right = bloodcodegraph.resolve.ResolutionContext.new(b.path(), bloodcodegraph.db.open_graph(b.path(), "")?)
+        defer right.close()
+        let lines = SourceLines.new()
+        assert lines.load(mut left, "bus.js")
+        assert lines.slice_lines(2, 2) == .Some("y")
+        assert lines.load(mut right, "bus.js")
+        assert lines.slice_lines(1, 1) == .Some("abc")
+        assert lines.registration(2).is_none()
+        assert !lines.load(mut right, "missing.js")
+        assert lines.registration(1).is_none() && lines.slice_lines(1, 1).is_none()
+        assert lines.line_offset(0).is_none()
+        assert lines.load(mut left, "bus.js")
+        std.sys.write_text("${a.path()}/bus.js", "a\nb")?
+        left.clear_caches()
+        assert lines.load(mut left, "bus.js")
+        assert lines.slice_lines(2, 2) == .Some("b")
+    }
+}

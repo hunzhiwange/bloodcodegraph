@@ -1,0 +1,147 @@
+namespace bloodcodegraph.dispatch
+
+pub const MAX_CALLBACKS_PER_CHANNEL: u64 = 40
+pub const EVENT_FANOUT_CAP: u64 = 6
+pub const MAX_JSX_CHILDREN: u64 = 30
+
+/// One local index per scan. The caller owns the project's ResolutionContext.
+pub struct SourceLines {
+    priv path: str
+    priv source: str
+    priv starts: Vec<u64>
+}
+
+pub fn SourceLines.new() -> SourceLines {
+    SourceLines { path: "", source: "", starts: [] }
+}
+
+pub fn SourceLines.load(mut index: SourceLines, mut ctx: bloodcodegraph.resolve.ResolutionContext,
+    path: str) -> bool needs { std.sys.Fs } {
+    let .Some(source) = ctx.read_file(path) else {
+        index = SourceLines.new()
+        return false
+    }
+    if index.source != source {
+        let starts: Vec<u64> = []
+        if !source.is_empty() { starts.push(0) }
+        for i in 0..source.len() {
+            if source.byte(i) == '\n' && i + 1 < source.len() { starts.push(i + 1) }
+        }
+        index.starts = move starts
+        index.source = source.clone()
+    }
+    index.path = path.clone()
+    true
+}
+
+pub fn SourceLines.slice_lines(index: SourceLines, first: u64, last: u64) -> Option<str> {
+    if first == 0 || last == 0 || index.path.is_empty() { return .None }
+    let result = ""
+    let line = first
+    while line <= index.starts.len() {
+        let start = index.starts[line - 1]
+        let end = index.starts.get_cloned(line) ?? index.source.len()
+        if index.source.byte(end - 1) == '\n' {
+            end -= 1
+            if end > start && index.source.byte(end - 1) == '\r' { end -= 1 }
+        }
+        if line > first { result.push("\n") }
+        result.push(index.source[start..end])
+        if line >= last { break }
+        line += 1
+    }
+    .Some(move result)
+}
+
+/// Count completed newlines before a UTF-8 byte offset, including a final LF at EOF.
+pub fn SourceLines.line_offset(index: SourceLines, offset: u64) -> Option<u64> {
+    if index.path.is_empty() || offset > index.source.len() { return .None }
+    if offset < index.source.len() && index.source.byte(offset) >= 128 && index.source.byte(offset) < 192 { return .None }
+    let lo: u64 = 0
+    let hi = index.starts.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if index.starts[mid] <= offset { lo = mid + 1 } else { hi = mid }
+    }
+    if offset == index.source.len() && index.source.ends_with("\n") { return .Some(lo) }
+    if lo == 0 { return .Some(0) }
+    .Some(lo - 1)
+}
+
+pub struct Registration { priv file: str, priv line: u64 }
+
+pub fn SourceLines.registration(index: SourceLines, line: u64) -> Option<Registration> {
+    if line == 0 || line > index.starts.len() { return .None }
+    .Some(Registration { file: index.path.clone(), line })
+}
+
+pub fn SourceLines.registration_at(index: SourceLines, range: bloodcodegraph.syntax.NodeRange) -> Option<Registration> {
+    let .Some(row) = index.line_offset(range.start_byte.to_u64()) else { return .None }
+    if row != range.start_row.to_u64() || row >= index.starts.len() { return .None }
+    if range.start_byte >= range.end_byte || range.end_byte.to_u64() > index.source.len() { return .None }
+    if range.start_byte.to_u64() - index.starts[row] != range.start_column.to_u64() { return .None }
+    index.registration(row + 1)
+}
+
+pub fn edge(source: str, target: str, kind: bloodcodegraph.model.EdgeKind, line: Option<u64>,
+    synthesized_by: str, site: Option<Registration>, metadata: Map<str, std.json.Value>) -> Option<bloodcodegraph.model.Edge> {
+    let .Some(at) = site else { return .None }
+    if synthesized_by.trim().is_empty() || source.is_empty() || target.is_empty() { return .None }
+    let fields = metadata.clone()
+    fields.insert("synthesizedBy", .Str(synthesized_by.clone()))
+    fields.insert("registeredAt", .Str("${at.file}:${at.line}"))
+    .Some(bloodcodegraph.model.Edge { source: source.clone(), target: target.clone(), kind, line,
+        metadata: .Some(move fields), provenance: .Some(.Heuristic) })
+}
+
+pub fn static_edge(source: str, target: str, kind: bloodcodegraph.model.EdgeKind, line: Option<u64>) -> bloodcodegraph.model.Edge {
+    bloodcodegraph.model.Edge { source: source.clone(), target: target.clone(), kind, line }
+}
+
+pub fn is_callable(kind: bloodcodegraph.model.NodeKind) -> bool {
+    kind == .Function || kind == .Method || kind == .Component
+}
+
+pub fn enclosing_fn(nodes: Vec<bloodcodegraph.model.Node>, line: u64) -> Option<bloodcodegraph.model.Node> {
+    let best: Option<bloodcodegraph.model.Node> = .None
+    for node in nodes {
+        if !is_callable(node.kind) || node.start_line > line || node.end_line < line { continue }
+        if best is .Some(prev) && prev.start_line > node.start_line { continue }
+        best = .Some(node.clone())
+    }
+    move best
+}
+
+/// Ambiguous channels are skipped as a whole, never truncated to arbitrary winners.
+pub fn callable_candidates(mut ctx: bloodcodegraph.resolve.ResolutionContext, name: str, cap: u64)
+    -> Vec<bloodcodegraph.model.Node> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    if name.trim().is_empty() || cap == 0 { return [] }
+    let result: Vec<bloodcodegraph.model.Node> = []
+    for node in ctx.get_nodes_by_name(name)? {
+        if !is_callable(node.kind) { continue }
+        if result.len() == cap { return [] }
+        result.push(node.clone())
+    }
+    move result
+}
+
+pub fn children_of_kind(db: bloodcodegraph.db.Connection, id: str, kind: bloodcodegraph.model.NodeKind)
+    -> Vec<bloodcodegraph.model.Node> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let result: Vec<bloodcodegraph.model.Node> = []
+    for link in db.get_outgoing_edges(id, .Some([.Contains]), .None)? {
+        if db.get_node_by_id(link.target)? is .Some(node) && node.kind == kind { result.push(node.clone()) }
+    }
+    move result
+}
+
+pub fn semantic_duplicate_methods(mut ctx: bloodcodegraph.resolve.ResolutionContext, method: bloodcodegraph.model.Node)
+    -> Vec<bloodcodegraph.model.Node> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let result: Vec<bloodcodegraph.model.Node> = []
+    for node in ctx.get_nodes_by_qualified_name(method.qualified_name)? {
+        if node.kind == .Method && node.language == method.language && node.name == method.name {
+            result.push(node.clone())
+        }
+    }
+    if result.is_empty() { result.push(method.clone()) }
+    move result
+}
