@@ -1,0 +1,277 @@
+namespace bloodcodegraph.dispatch
+
+priv fn callback_pattern(pattern: str) -> regex.Matcher fails { regex.Refused } {
+    regex.Matcher.compile(pattern, regex.CompileOptions { ucp: true, budget: .Runtime })?
+}
+
+priv fn callback_handler(mut ctx: bloodcodegraph.resolve.ResolutionContext, name: str)
+    -> Option<str> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    for n in ctx.get_nodes_by_name(name)? {
+        if n.kind == .Method || n.kind == .Function { return .Some(n.id.clone()) }
+    }
+    .None
+}
+
+priv fn callback_registrar(name: str) -> bool {
+    if name.starts_with("on") && name.len() > 2 && name.byte(2) >= 'A' && name.byte(2) <= 'Z' { return true }
+    match name {
+        "subscribe" | "addListener" | "addEventListener" | "register" | "watch" | "listen" | "addCallback" => true,
+        _ => false
+    }
+}
+
+priv fn callback_dispatcher(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    for token in ["emit", "trigger", "notify", "dispatch", "fire", "publish", "flush"] {
+        if lower.contains(token) { return true }
+    }
+    false
+}
+
+priv fn callback_argument(code: str, name: str, arg: regex.Matcher) -> Option<str> {
+    let offset: u64 = 0
+    while offset < code.len() {
+        let pos = code[offset..code.len()].find(name) ?? return .None
+        offset += pos + name.len()
+        let .Some(m) = arg.captures_at(code, offset) else { return .None }
+        if m.get(0) is .Some(span) && span.lo == offset { return m.text(code, 1) }
+    }
+    .None
+}
+
+priv struct CallbackField { node: bloodcodegraph.model.Node, field: str }
+
+pub fn field_channel_edges(db: bloodcodegraph.db.Connection, mut ctx: bloodcodegraph.resolve.ResolutionContext,
+    files: Vec<str>) -> Vec<bloodcodegraph.model.Edge> needs { std.sys.Fs, bloodcodegraph.db.Sqlite }
+    fails { bloodcodegraph.db.SqlError, regex.Refused } {
+    let write = callback_pattern(r#"this\.(\w+)\.(?:add|push|set)\("#)?
+    let read = callback_pattern(r#"\bof\s+(?:Array\.from\(\s*)?this\.(\w+)"#)?
+    let invocation = callback_pattern(r#"\b\w+\s*\("#)?
+    let each = callback_pattern(r#"this\.(\w+)\.forEach\("#)?
+    let arg = callback_pattern(r#"\s*\(\s*(?:this\.)?(\w+)"#)?
+    let seen: Set<str> = Set.new()
+    let result: Vec<bloodcodegraph.model.Edge> = []
+    let lines = SourceLines.new()
+    let caller_lines = SourceLines.new()
+    for file in files {
+        let .Some(source) = ctx.read_file(file) else { continue }
+        if !source.contains("this.") || !lines.load(mut ctx, file) { continue }
+        let registrars: Vec<CallbackField> = []
+        let dispatchers: Vec<CallbackField> = []
+        for node in ctx.get_nodes_in_file(file)? {
+            if node.kind != .Method && node.kind != .Function { continue }
+            let reg = callback_registrar(node.name)
+            let disp = callback_dispatcher(node.name)
+            if !reg && !disp { continue }
+            let .Some(body) = lines.slice_lines(node.start_line, node.end_line) else { continue }
+            if reg && write.captures(body) is .Some(m) {
+                registrars.push(CallbackField { node: node.clone(), field: m.text(body, 1) ?? "" })
+            }
+            if disp {
+                let field = ""
+                if read.captures(body) is .Some(m) && regex.is_match(invocation, body) { field = m.text(body, 1) ?? "" }
+                else if each.captures(body) is .Some(m) { field = m.text(body, 1) ?? "" }
+                if !field.is_empty() { dispatchers.push(CallbackField { node: node.clone(), field: move field }) }
+            }
+        }
+        for reg in registrars {
+            let added: u64 = 0
+            for incoming in db.get_incoming_edges(reg.node.id, .Some([.Calls]))? {
+                if added >= MAX_CALLBACKS_PER_CHANNEL { break }
+                let .Some(line) = incoming.line else { continue }
+                let .Some(caller) = ctx.get_node_by_id(incoming.source)? else { continue }
+                if !caller_lines.load(mut ctx, caller.file_path) { continue }
+                let .Some(code) = caller_lines.slice_lines(line, line) else { continue }
+                let .Some(name) = callback_argument(code, reg.node.name, arg) else { continue }
+                let .Some(handler) = callback_handler(mut ctx, name)? else { continue }
+                for disp in dispatchers {
+                    if disp.field != reg.field || disp.node.id == handler { continue }
+                    if !seen.insert("${disp.node.id}>$handler") { continue }
+                    let meta: Map<str, std.json.Value> = Map.new()
+                    meta.insert("via", .Str(reg.node.name.clone()))
+                    meta.insert("field", .Str(reg.field.clone()))
+                    if edge(disp.node.id, handler, .Calls, .Some(disp.node.start_line), "callback",
+                        caller_lines.registration(line), meta) is .Some(call) {
+                        result.push(move call)
+                        added += 1
+                    }
+                }
+            }
+        }
+    }
+    move result
+}
+
+priv struct ChannelSite { id: str, line: u64, site: Option<Registration> }
+priv struct CallbackChannel {
+    sources: Vec<ChannelSite> = []
+    targets: Vec<ChannelSite> = []
+}
+
+// Keep at most cap + 1 entries so oversized channels can be rejected as a whole.
+priv fn store_site(mut sites: Vec<ChannelSite>, move item: ChannelSite, unique: bool, cap: u64) {
+    if sites.len() > cap { return }
+    if unique {
+        for i in 0..sites.len() {
+            if sites[i].id == item.id {
+                sites[i] = move item
+                return
+            }
+        }
+    }
+    sites.push(move item)
+}
+
+// Collection caps count occurrences. Emitter caps count distinct endpoints.
+priv fn add_site(mut channels: Map<str, CallbackChannel>, key: str, move item: ChannelSite,
+    emitting: bool, unique: bool, cap: u64) {
+    let channel = channels.remove(key) ?? CallbackChannel {}
+    if emitting { store_site(mut channel.sources, move item, unique, cap) }
+    else { store_site(mut channel.targets, move item, unique, cap) }
+    channels.insert(key.clone(), move channel)
+}
+
+priv fn channel_edges(channels: Map<str, CallbackChannel>, cap: u64, emitter: bool) -> Vec<bloodcodegraph.model.Edge> {
+    let result: Vec<bloodcodegraph.model.Edge> = []
+    let seen: Set<str> = Set.new()
+    let stage = if emitter { "event-emitter" } else { "closure-collection" }
+    for key in channels.keys_view().to_vec() {
+        let channel = channels.get(key) ?? continue
+        if channel.sources.len() > cap || channel.targets.len() > cap { continue }
+        for src in channel.sources {
+            for dst in channel.targets {
+                if src.id == dst.id || !seen.insert("${src.id}>${dst.id}") { continue }
+                let meta: Map<str, std.json.Value> = Map.new()
+                meta.insert(if emitter { "event" } else { "field" }, .Str(key.clone()))
+                let line: Option<u64> = if emitter { .None } else { .Some(src.line) }
+                if edge(src.id, dst.id, .Calls, line, stage, dst.site, meta) is .Some(call) { result.push(move call) }
+            }
+        }
+    }
+    move result
+}
+
+pub fn closure_collection_edges(mut ctx: bloodcodegraph.resolve.ResolutionContext, files: Vec<str>)
+    -> Vec<bloodcodegraph.model.Edge> needs { std.sys.Fs, bloodcodegraph.db.Sqlite }
+    fails { bloodcodegraph.db.SqlError, regex.Refused } {
+    let dispatch = callback_pattern(r#"(\w+)\.forEach\s*\{\s*(?:\$0|it)\s*\("#)?
+    let protected = callback_pattern(r#"(\w+)\.write\s*\{\s*\$0(?:\.(\w+))?\.(?:append|add|push|insert)\s*\("#)?
+    let direct = callback_pattern(r#"(\w+)\.(?:append|add|push|insert)\s*\("#)?
+    let active = false
+    for file in files {
+        if ctx.read_file(file) is .Some(code) && code.contains(".forEach") && dispatch.captures(code).is_some() {
+            active = true
+            break
+        }
+    }
+    if !active { return [] }
+    let channels: Map<str, CallbackChannel> = Map.new()
+    let lines = SourceLines.new()
+    for file in files {
+        let .Some(source) = ctx.read_file(file) else { continue }
+        if !collection_tokens(source) || !lines.load(mut ctx, file) { continue }
+        for n in ctx.get_nodes_in_file(file)? {
+            if n.kind != .Method && n.kind != .Function { continue }
+            let .Some(body) = lines.slice_lines(n.start_line, n.end_line) else { continue }
+            if !collection_tokens(body) { continue }
+            for mode in 0..3 {
+                let hits = match mode {
+                    0 => dispatch.captures_all(body),
+                    1 => protected.captures_all(body),
+                    _ => direct.captures_all(body)
+                }
+                let line = n.start_line
+                let offset: u64 = 0
+                for hit in hits {
+                    let .Some(span) = hit.get(0) else { continue }
+                    let field = hit.text(body, 2) ?? (hit.text(body, 1) ?? "")
+                    if mode == 2 {
+                        let digits = true
+                        for i in 0..field.len() { if field.byte(i) < '0' || field.byte(i) > '9' { digits = false; break } }
+                        if digits { continue }
+                    }
+                    while offset < span.lo {
+                        if body.byte(offset) == '\n' { line += 1 }
+                        offset += 1
+                    }
+                    add_site(mut channels, field, ChannelSite { id: n.id.clone(), line, site: lines.registration(line) },
+                        mode == 0, false, 8)
+                }
+            }
+        }
+    }
+    channel_edges(channels, 8, false)
+}
+
+priv fn collection_tokens(code: str) -> bool {
+    code.contains(".forEach") || code.contains(".append(") || code.contains(".add(") ||
+        code.contains(".push(") || code.contains(".insert(")
+}
+
+// Descend to the token containing the dot, including anonymous punctuation.
+priv fn event_dot(tree: bloodcodegraph.syntax.Tree, dot: u64) -> bool needs { bloodcodegraph.syntax.TreeSitter } {
+    let node = tree.root()
+    while tree.child_count(node) > 0 {
+        let lo: u64 = 0
+        let hi = tree.child_count(node)
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let .Some(child) = tree.child(node, mid) else { return false }
+            if tree.range(child).end_byte.to_u64() <= dot { lo = mid + 1 } else { hi = mid }
+        }
+        let .Some(child) = tree.child(node, lo) else { return false }
+        if tree.range(child).start_byte.to_u64() > dot { return false }
+        node = child
+    }
+    let kind = tree.kind(node)
+    kind == "." || kind == "?." || kind == "optional_chain"
+}
+
+priv fn event_dots(file: str, source: str, hits: Vec<regex.Captures>) -> Set<u64> needs { bloodcodegraph.syntax.TreeSitter } {
+    let excluded: Set<u64> = Set.new()
+    let lang = bloodcodegraph.extract.detect_language(file, .None)
+    if lang != .TypeScript && lang != .JavaScript && lang != .Jsx && lang != .Tsx { return excluded }
+    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return excluded }
+    defer parser.close()
+    let tree = parser.parse(lang.key(), source, 0) catch { _ => return excluded }
+    defer tree.close()
+    for hit in hits {
+        if hit.get(0) is .Some(span) && !event_dot(tree, span.lo) { excluded.insert(span.lo) }
+    }
+    move excluded
+}
+
+/// Socket sites are file-relative UTF-8 byte offsets of the method name after the dot.
+pub fn event_emitter_edges(mut ctx: bloodcodegraph.resolve.ResolutionContext, socket_sites: Map<str, Set<u64>>)
+    -> Vec<bloodcodegraph.model.Edge> needs { std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { bloodcodegraph.db.SqlError, regex.Refused } {
+    let pattern = callback_pattern(r#"\.(?:(?:emit|fire|dispatchEvent)\(\s*['"]([^'"]+)['"]|(?:on|once|addListener)\(\s*['"]([^'"]+)['"]\s*,\s*(?:function\s+(\w+)|(?:this\.)?(\w+)))"#)?
+    let lines = SourceLines.new()
+    let channels: Map<str, CallbackChannel> = Map.new()
+    for file in ctx.get_all_files()? {
+        let .Some(source) = ctx.read_file(file) else { continue }
+        if !source.contains(".emit(") && !source.contains(".fire(") && !source.contains(".dispatchEvent(") &&
+            !source.contains(".on(") && !source.contains(".once(") && !source.contains(".addListener(") { continue }
+        let hits = pattern.captures_all(source)
+        if hits.is_empty() || !lines.load(mut ctx, file) { continue }
+        let excluded = event_dots(file, source, hits)
+        let nodes = ctx.get_nodes_in_file(file)?
+        for hit in hits {
+            let .Some(span) = hit.get(0) else { continue }
+            if excluded.contains(span.lo) { continue }
+            if (try socket_sites.get(file)) is .Ok(sites) && sites.contains(span.lo + 1) { continue }
+            let .Some(row) = lines.line_offset(span.lo) else { continue }
+            let line = row + 1
+            if hit.text(source, 1) is .Some(event) {
+                let .Some(node) = enclosing_fn(nodes, line) else { continue }
+                add_site(mut channels, event, ChannelSite { id: node.id.clone(), line, site: .None }, true, true, EVENT_FANOUT_CAP)
+            } else {
+                let name = hit.text(source, 3) ?? (hit.text(source, 4) ?? "")
+                let .Some(id) = callback_handler(mut ctx, name)? else { continue }
+                add_site(mut channels, hit.text(source, 2) ?? "", ChannelSite { id, line, site: lines.registration(line) },
+                    false, true, EVENT_FANOUT_CAP)
+            }
+        }
+    }
+    channel_edges(channels, EVENT_FANOUT_CAP, true)
+}

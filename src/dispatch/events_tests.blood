@@ -1,0 +1,158 @@
+namespace bloodcodegraph.dispatch
+
+priv fn event_fixture(db: bloodcodegraph.db.Connection, root: str, path: str, source: str)
+    needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { std.sys.IoError, bloodcodegraph.db.SqlError } {
+    std.sys.write_text("$root/$path", source)?
+    let lang = bloodcodegraph.extract.detect_language(path, .None)
+    let result = match lang {
+        .JavaScript => bloodcodegraph.extract.extract_js(path, source, lang),
+        .Swift => bloodcodegraph.extract.extract_swift(path, source),
+        _ => bloodcodegraph.extract.extract_ts(path, source, lang)
+    }
+    assert result.errors.is_empty()
+    db.replace_file_nodes(bloodcodegraph.model.FileRecord { path: path.clone(), content_hash: source.clone(),
+        language: lang, size: source.len(), modified_at: 1, indexed_at: 1, node_count: result.nodes.len() }, .None, result.nodes)?
+}
+
+test "inline emitter uses registration row and excludes socket method bytes and non-code" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let db = bloodcodegraph.db.open_graph(tmp.path(), "")?
+        defer db.close()
+        event_fixture(db, tmp.path(), "bus.ts", "export function ping(bus:any) { bus.emit('ping'); }\r\nfunction unrelated(){ /* b.emit('ping') */ return \"b.emit('ping')\" }")?
+        let prefix = "function pong(){}\r\nfunction other(){}\r\n/*中*/ bus.once('ping', pong); socket."
+        event_fixture(db, tmp.path(), "wire.js", "${prefix}on('ping', other);")?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(tmp.path(),
+            bloodcodegraph.db.open_sqlite("${tmp.path()}/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let sockets: Map<str, Set<u64>> = Map.new()
+        let sites: Set<u64> = Set.new()
+        sites.insert(prefix.len())
+        sockets.insert("wire.js", move sites)
+        let calls = event_emitter_edges(mut ctx, sockets)?
+        assert calls.len() == 1
+        assert calls[0].source == ctx.get_nodes_by_name("ping")?[0].id && calls[0].target == ctx.get_nodes_by_name("pong")?[0].id
+        assert calls[0].kind == .Calls && calls[0].line.is_none() && calls[0].provenance == .Some(.Heuristic)
+        assert calls[0].metadata_key() == .Some(r#"{"event":"ping","registeredAt":"wire.js:3","synthesizedBy":"event-emitter"}"#)
+        event_fixture(db, tmp.path(), "wire.js", "function pong(){}\nbus.once('changed', pong);")?
+        ctx.clear_caches()
+        assert event_emitter_edges(mut ctx, sockets)?.is_empty()
+    }
+}
+
+test "field callback requires an incoming registration and disappears after deletion" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let db = bloodcodegraph.db.open_graph(tmp.path(), "")?
+        defer db.close()
+        event_fixture(db, tmp.path(), "scene.ts", "class Scene {\n onChange(fn:Function){ this.listeners.add(fn); }\n notify(){ this.listeners.forEach(f=>f()); }\n}\nfunction redraw(){}")?
+        event_fixture(db, tmp.path(), "wire.ts", "function wire(scene:Scene){\n scene.onChange(redraw);\n}")?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(tmp.path(),
+            bloodcodegraph.db.open_sqlite("${tmp.path()}/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        assert field_channel_edges(db, mut ctx, ["scene.ts"])?.is_empty()
+        db.insert_edge(static_edge(ctx.get_nodes_by_name("wire")?[0].id, ctx.get_nodes_by_name("onChange")?[0].id, .Calls, .Some(2)))?
+        let calls = field_channel_edges(db, mut ctx, ["scene.ts"])?
+        assert calls.len() == 1 && calls[0].line == .Some(3)
+        assert calls[0].source == ctx.get_nodes_by_name("notify")?[0].id && calls[0].target == ctx.get_nodes_by_name("redraw")?[0].id
+        assert calls[0].metadata_key() == .Some(r#"{"field":"listeners","registeredAt":"wire.ts:2","synthesizedBy":"callback","via":"onChange"}"#)
+        db.delete_file("wire.ts")?
+        ctx.clear_caches()
+        assert field_channel_edges(db, mut ctx, ["scene.ts"])?.is_empty()
+    }
+}
+
+test "Swift collection invokes direct and protected registrations across files" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let db = bloodcodegraph.db.open_graph(tmp.path(), "")?
+        defer db.close()
+        event_fixture(db, tmp.path(), "run.swift", r#"func run() {
+    validators.forEach { $0() }
+    handlers.forEach { $0() }
+    names.forEach { print($0) }
+}"#)?
+        event_fixture(db, tmp.path(), "reg.swift", r#"func watch() {
+    validators.write { $0.append(v) }
+}
+func listen() {
+    handlers.append(h)
+}
+func name() { names.append(n) }"#)?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(tmp.path(),
+            bloodcodegraph.db.open_sqlite("${tmp.path()}/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let calls = closure_collection_edges(mut ctx, ["run.swift", "reg.swift"])?
+        assert calls.len() == 2
+        for call in calls {
+            assert call.source == ctx.get_nodes_by_name("run")?[0].id
+            if call.target == ctx.get_nodes_by_name("watch")?[0].id {
+                assert call.line == .Some(2) && call.metadata_key() == .Some(r#"{"field":"validators","registeredAt":"reg.swift:2","synthesizedBy":"closure-collection"}"#)
+            } else {
+                assert call.target == ctx.get_nodes_by_name("listen")?[0].id && call.line == .Some(3)
+                assert call.metadata_key() == .Some(r#"{"field":"handlers","registeredAt":"reg.swift:5","synthesizedBy":"closure-collection"}"#)
+            }
+        }
+    }
+}
+
+test "event cap counts unique handlers, retains last registration and rejects a seventh" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let db = bloodcodegraph.db.open_graph(tmp.path(), "")?
+        defer db.close()
+        let code = "function send(){ bus?.fire('ready'); bus.emit('ready'); }\n"
+        for i in 0..6 {
+            code.push("function h$i(){}\nbus.addListener('ready', h$i);\n")
+        }
+        code.push("bus.on('ready', this.h0);\n")
+        event_fixture(db, tmp.path(), "hot.js", code)?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(tmp.path(),
+            bloodcodegraph.db.open_sqlite("${tmp.path()}/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let calls = event_emitter_edges(mut ctx, Map.new())?
+        assert calls.len() == 6
+        let updated = false
+        for call in calls {
+            if call.target == ctx.get_nodes_by_name("h0")?[0].id {
+                updated = call.metadata_key() == .Some(r#"{"event":"ready","registeredAt":"hot.js:14","synthesizedBy":"event-emitter"}"#)
+            }
+        }
+        assert updated
+        code.push("function extra(){}\nbus.on('ready', extra);")
+        event_fixture(db, tmp.path(), "hot.js", code)?
+        ctx.clear_caches()
+        assert event_emitter_edges(mut ctx, Map.new())?.is_empty()
+    }
+}
+
+test "collection cap counts repeated writes and recomputes after removal" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let db = bloodcodegraph.db.open_graph(tmp.path(), "")?
+        defer db.close()
+        event_fixture(db, tmp.path(), "run.swift", r#"func run() { tasks.forEach { $0() } }"#)?
+        let code = "func wire() {\n"
+        for i in 0..8 { code.push(" tasks.append(t$i)\n") }
+        event_fixture(db, tmp.path(), "wire.swift", "${code} tasks.append(extra)\n}")?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(tmp.path(),
+            bloodcodegraph.db.open_sqlite("${tmp.path()}/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let files: Vec<str> = ["run.swift", "wire.swift"]
+        assert closure_collection_edges(mut ctx, files)?.is_empty()
+        event_fixture(db, tmp.path(), "wire.swift", "${code}}")?
+        ctx.clear_caches()
+        let calls = closure_collection_edges(mut ctx, files)?
+        assert calls.len() == 1 && calls[0].line == .Some(1)
+        assert calls[0].metadata_key() == .Some(r#"{"field":"tasks","registeredAt":"wire.swift:2","synthesizedBy":"closure-collection"}"#)
+        event_fixture(db, tmp.path(), "wire.swift", "func wire() {}")?
+        ctx.clear_caches()
+        assert closure_collection_edges(mut ctx, files)?.is_empty()
+    }
+}
