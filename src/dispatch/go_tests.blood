@@ -1,0 +1,209 @@
+namespace bloodcodegraph.dispatch
+
+priv fn go_fixture(db: bloodcodegraph.db.Connection, root: str, path: str, source: str)
+    needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { std.sys.IoError, bloodcodegraph.db.SqlError } {
+    std.sys.Fs.make_dir_all("$root/${std.path.parent(path) ?? ""}")?
+    std.sys.write_text("$root/$path", source)?
+    let r = bloodcodegraph.extract.extract_go(path, source)
+    assert r.errors.is_empty()
+    db.replace_file_nodes(bloodcodegraph.model.FileRecord { path: path.clone(), content_hash: source.clone(),
+        language: .Go, size: source.len(), modified_at: 1, indexed_at: 1, node_count: r.nodes.len() }, .None, r.nodes)?
+    db.insert_edges(r.edges)?
+}
+
+test "Go receiver repair feeds signature matching and explicit assignment before persistence" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        go_fixture(db, root, "api.go", r#"package app
+import p "one/api"
+type Reader interface { Read(a, b p.Key) ([]byte, error); Close() }
+var active Reader"#)?
+        go_fixture(db, root, "types.go", "package app\ntype Store struct{}\nfunc init(){ active = Store{} }")?
+        go_fixture(db, root, "other/types.go", "package app\ntype Store struct{}\nfunc (Store) Close() {}")?
+        let methods = r#"package app
+import k "one/api"
+type Key = k.Key
+func (*Store) Read(x Key, y Key) (data []uint8, err error) { return nil,nil }
+func (*Store) Close() {}"#
+        go_fixture(db, root, "methods.go", methods)?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root,
+            bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let result = go_dispatch_edges(db, mut ctx)?
+        let owner = ctx.get_nodes_in_file("types.go")?[1].id
+        let iface = ctx.get_nodes_by_name("Reader")?[0].id
+        assert result.contains.len() == 3
+        for e in result.contains {
+            let m = ctx.get_node_by_id(e.target)? ?? fail std.sys.io(.Invalid, "missing node")
+            let parent = ctx.get_node_by_id(e.source)? ?? fail std.sys.io(.Invalid, "missing node")
+            assert e.kind == .Contains && e.line == .Some(m.start_line) && e.metadata.is_none()
+            assert parent.name == "Store" && m.kind == .Method
+            if m.file_path == "methods.go" { assert parent.id == owner }
+            else { assert parent.file_path == "other/types.go" }
+        }
+        assert result.implements.len() == 1 && result.assignments.len() == 1
+        let link = result.implements[0]
+        assert link.source == owner && link.target == iface && link.kind == .Implements && link.line == .Some(2)
+        assert link.metadata_key() == .Some(r#"{"registeredAt":"types.go:2","synthesizedBy":"go-implements","via":"Reader"}"#)
+        let ref = result.assignments[0]
+        assert ref.source == iface && ref.target == owner && ref.kind == .References && ref.line == .Some(3)
+        assert ref.metadata_key() == .Some(r#"{"interfaceDeclaredAt":"api.go:3","registeredAt":"types.go:3","synthesizedBy":"go-interface-assignment","variableDeclaredAt":"api.go:4","via":"active:Reader->Store"}"#)
+        db.insert_edges(result.contains)?
+        assert go_dispatch_edges(db, mut ctx)?.contains.is_empty()
+        for bad in [methods.replace("one/api", "two/api"), methods.replace("Close", "Flush")] {
+            go_fixture(db, root, "methods.go", bad)?
+            ctx.clear_caches()
+            let after = go_dispatch_edges(db, mut ctx)?
+            assert after.implements.is_empty() && after.assignments.is_empty()
+        }
+    }
+}
+
+test "Go gRPC skips generated and ambiguous targets and withdraws deleted implementation" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        go_fixture(db, root, "tx_grpc.pb.go", "package banktypes\ntype UnimplementedMsgServer struct{}\nfunc (UnimplementedMsgServer) Send() {}\nfunc (UnimplementedMsgServer) mustEmbedServer() {}")?
+        let impl = "package keeper\ntype Keeper struct{}\nfunc (Keeper) Send() {}\nfunc (Keeper) mustEmbedServer() {}"
+        go_fixture(db, root, "tx.pb.go", impl)?
+        go_fixture(db, root, "keeper.go", impl)?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root,
+            bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let calls = go_dispatch_edges(db, mut ctx)?.grpc
+        assert calls.len() == 1 && calls[0].kind == .Calls && calls[0].line == .Some(3)
+        assert calls[0].source == ctx.get_nodes_by_qualified_name("UnimplementedMsgServer::Send")?[0].id
+        assert calls[0].target == ctx.get_nodes_in_file("keeper.go")?[2].id
+        assert calls[0].metadata_key() == .Some(r#"{"registeredAt":"tx_grpc.pb.go:3","synthesizedBy":"go-grpc-stub-impl","via":"UnimplementedMsgServer::Send"}"#)
+        go_fixture(db, root, "other/keeper.go", impl)?
+        ctx.clear_caches()
+        assert go_dispatch_edges(db, mut ctx)?.grpc.is_empty()
+        db.delete_file("other/keeper.go")?
+        db.delete_file("keeper.go")?
+        ctx.clear_caches()
+        assert go_dispatch_edges(db, mut ctx)?.grpc.is_empty()
+    }
+}
+
+test "Gin dispatcher follows named handlers once in registration order" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        go_fixture(db, root, "gin.go", "package gin\ntype Context struct{}\nfunc (c *Context) Next(){ c.handlers[c.index](c) }")?
+        go_fixture(db, root, "a/wrong.go", "package gin\nfunc Logger() {}")?
+        let defs = "package gin\nfunc Recovery() {}\nfunc Logger() {}\nfunc getUser() {}\nfunc ignored() {}\n"
+        let setup = r#"func setup(){
+ e.Use(Logger, Recovery())
+ e.GET("/a,b", Logger, getUser)
+ e.GET("/", func(){ignored()})
+ // e.Use(ignored)
+}"#
+        go_fixture(db, root, "app.go", "$defs$setup")?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root,
+            bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let calls = go_dispatch_edges(db, mut ctx)?.gin
+        assert calls.len() == 3
+        let names = ["Logger", "Recovery", "getUser"]
+        for i in 0..3 {
+            let e = calls[i]
+            let name = names[i]
+            let target = ctx.get_node_by_id(e.target)? ?? fail std.sys.io(.Invalid, "missing node")
+            assert target.file_path == "app.go" && target.name == name
+            assert e.source == ctx.get_nodes_by_name("Next")?[0].id && e.kind == .Calls
+            assert e.line == .Some(3) && e.provenance == .Some(.Heuristic)
+            let line = if i == 2 { "8" } else { "7" }
+            assert e.metadata_key() == .Some("{\"registeredAt\":\"app.go:$line\",\"synthesizedBy\":\"gin-middleware-chain\",\"via\":\"$name\"}")
+        }
+        go_fixture(db, root, "gin.go", "package gin\ntype Context struct{}\nfunc (c *Context) Next(){ c.handlers[0](c) }")?
+        ctx.clear_caches()
+        assert go_dispatch_edges(db, mut ctx)?.gin.len() == 3
+        go_fixture(db, root, "app.go", defs)?
+        ctx.clear_caches()
+        assert go_dispatch_edges(db, mut ctx)?.gin.is_empty()
+    }
+}
+
+test "Go local interface bindings cannot leak into another function" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let source = r#"package app
+type Job interface { Run() }
+type Task struct{}
+func (Task) Run() {}
+func first(){ var selected Job; selected = Task{} }
+func second(){ var selected any; selected = Task{} }"#
+        go_fixture(db, root, "local.go", source)?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root,
+            bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let links = go_dispatch_edges(db, mut ctx)?.assignments
+        assert links.len() == 1 && links[0].line == .Some(5)
+        assert links[0].source == ctx.get_nodes_by_name("Job")?[0].id
+        assert links[0].target == ctx.get_nodes_by_name("Task")?[0].id
+        go_fixture(db, root, "local.go", source.replace("Job; selected = Task{}", "Job"))?
+        ctx.clear_caches()
+        assert go_dispatch_edges(db, mut ctx)?.assignments.is_empty()
+    }
+}
+
+test "Go signature identity includes import path, result and defined type" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        go_fixture(db, root, "sample.go", r#"package sample
+import "net/http"
+type Wanted interface { Match(*http.Request) bool }
+type Good struct{}
+func (g *Good) Match(r *http.Request) bool { return true }
+type RequestAlias = http.Request
+type AliasGood struct{}
+func (g AliasGood) Match(r *RequestAlias) bool { return true }
+type Defined http.Request
+type BadType struct{}
+func (g BadType) Match(r *Defined) bool { return true }
+type BadResult struct{}
+func (g BadResult) Match(r *http.Request) string { return "" }
+var selected Wanted
+func wire() { selected = BadResult{} }"#)?
+        go_fixture(db, root, "other.go", r#"package sample
+import h "net/http"
+import other "example/http"
+type ImportedGood struct{}
+func (g ImportedGood) Match(r *h.Request) bool { return true }
+type BadPackage struct{}
+func (g BadPackage) Match(r *other.Request) bool { return true }"#)?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root,
+            bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let result = go_dispatch_edges(db, mut ctx)?
+        assert result.assignments.is_empty() && result.implements.len() == 3
+        let wanted = ctx.get_nodes_by_name("Wanted")?[0].id
+        let sources: Set<str> = Set.new()
+        for e in result.implements {
+            assert e.target == wanted && e.kind == .Implements && e.provenance == .Some(.Heuristic)
+            sources.insert(e.source.clone())
+        }
+        for name in ["Good", "AliasGood", "ImportedGood"] {
+            assert sources.contains(ctx.get_nodes_by_name(name)?[0].id)
+        }
+    }
+}

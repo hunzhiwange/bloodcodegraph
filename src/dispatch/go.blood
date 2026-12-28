@@ -1,0 +1,394 @@
+namespace bloodcodegraph.dispatch
+
+/// Ordered stage outputs. The rebuild owns persistence and can interleave other stages.
+pub struct GoDispatch {
+    pub contains: Vec<bloodcodegraph.model.Edge> = []
+    pub implements: Vec<bloodcodegraph.model.Edge> = []
+    pub assignments: Vec<bloodcodegraph.model.Edge> = []
+    pub grpc: Vec<bloodcodegraph.model.Edge> = []
+    pub gin: Vec<bloodcodegraph.model.Edge> = []
+}
+
+priv struct GoBinding { name: str, value: str, at: Registration }
+priv struct GoIndex {
+    packages: Map<str, str> = Map.new()
+    types: Map<str, bloodcodegraph.model.Node> = Map.new()
+    methods: Vec<bloodcodegraph.model.Node> = []
+    structs: Vec<bloodcodegraph.model.Node> = []
+    interfaces: Vec<bloodcodegraph.model.Node> = []
+    signatures: Map<str, str> = Map.new()
+    variables: Map<str, GoBinding> = Map.new()
+    assignments: Vec<GoBinding> = []
+    dispatchers: Vec<bloodcodegraph.model.Node> = []
+    handlers: Vec<GoBinding> = []
+}
+
+priv fn go_field(t: bloodcodegraph.syntax.Tree, n: bloodcodegraph.syntax.Node, key: str)
+    -> str needs { bloodcodegraph.syntax.TreeSitter } {
+    let child = t.field(n, key) ?? return ""
+    t.text(child)
+}
+
+priv struct GoTypes {
+    scope: str
+    imports: Map<str, str> = Map.new()
+    aliases: Map<str, str> = Map.new()
+}
+
+// Preserve package identity through renamed imports and true aliases. A defined
+// type is distinct from its underlying type, even if the spelling is identical.
+priv fn go_type_key(env: GoTypes, raw: str, depth: u64) -> Option<str> {
+    if depth > 8 || raw.is_empty() { return .None }
+    let out = ""
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw.byte(i)
+        if c == '(' || c == ')' || c == '{' || c == '}' || c >= 128 { return .None }
+        if !std.text.is_ascii_alpha(c) && c != '_' {
+            if c > 32 { out.push(raw[i..i + 1]) }
+            i += 1
+            continue
+        }
+        let start = i
+        while i < raw.len() && (std.text.is_ascii_alnum(raw.byte(i)) || raw.byte(i) == '_') { i += 1 }
+        let word = raw[start..i]
+        if i < raw.len() && raw.byte(i) == '.' {
+            let path = env.imports.get(word) ?? return .None
+            let dot = i
+            i += 1
+            while i < raw.len() && (std.text.is_ascii_alnum(raw.byte(i)) || raw.byte(i) == '_') { i += 1 }
+            out.push("[$path]${raw[dot..i]}")
+        } else if env.aliases.get_cloned(word) is .Some(alias) {
+            let key = go_type_key(env, alias, depth + 1) ?? return .None
+            out.push(key)
+        } else {
+            match word {
+                "uint8" => out.push("byte"),
+                "int32" => out.push("rune"),
+                "bool" | "string" | "int" | "int8" | "int16" | "int64" | "uint" | "uint16" |
+                "uint32" | "uint64" | "uintptr" | "float32" | "float64" | "complex64" |
+                "complex128" | "byte" | "rune" | "error" | "any" | "map" | "chan" => out.push(word),
+                _ => out.push("[${env.scope}].$word")
+            }
+        }
+    }
+    .Some(move out)
+}
+
+priv fn go_parameters(t: bloodcodegraph.syntax.Tree, n: bloodcodegraph.syntax.Node, env: GoTypes)
+    -> Option<str> needs { bloodcodegraph.syntax.TreeSitter } {
+    if t.kind(n) != "parameter_list" { return go_type_key(env, t.text(n), 0) }
+    let keys: Vec<str> = []
+    for i in 0..t.named_child_count(n) {
+        let part = t.named_child(n, i) ?? continue
+        if t.kind(part) == "comment" { continue }
+        let ty = t.field(part, "type") ?? return .None
+        let key = go_type_key(env, t.text(ty), 0) ?? return .None
+        if t.kind(part) == "variadic_parameter_declaration" { key = "...$key" }
+        let count: u64 = 0
+        for j in 0..t.named_child_count(part) {
+            let child = t.named_child(part, j) ?? continue
+            if t.kind(child) == "identifier" { count += 1 }
+        }
+        if count == 0 { count = 1 }
+        for j in 0..count { keys.push(key.clone()) }
+    }
+    .Some(std.text.join(keys, ","))
+}
+
+priv fn go_signature(t: bloodcodegraph.syntax.Tree, n: bloodcodegraph.syntax.Node, env: GoTypes)
+    -> Option<str> needs { bloodcodegraph.syntax.TreeSitter } {
+    let params = t.field(n, "parameters") ?? return .None
+    let args = go_parameters(t, params, env) ?? return .None
+    let ret = ""
+    if t.field(n, "result") is .Some(result) { ret = go_parameters(t, result, env) ?? return .None }
+    .Some("${go_field(t, n, "name")}($args)->$ret")
+}
+
+priv fn go_call(t: bloodcodegraph.syntax.Tree, n: bloodcodegraph.syntax.Node, lines: SourceLines,
+    nodes: Vec<bloodcodegraph.model.Node>, env: GoTypes, mut index: GoIndex) needs { bloodcodegraph.syntax.TreeSitter } {
+    // The Go grammar can parse c.handlers[c.index](c) as a generic conversion.
+    let conversion = t.kind(n) == "type_conversion_expression"
+    let fn_node = t.field(n, if conversion { "type" } else { "function" }) ?? return
+    let at = lines.registration_at(t.range(n)) ?? return
+    if conversion || t.kind(fn_node) == "index_expression" {
+        if conversion {
+            if t.kind(fn_node) != "generic_type" || !go_field(t, fn_node, "type").ends_with(".handlers") { return }
+        } else {
+            let base = t.field(fn_node, "operand") ?? return
+            if go_field(t, base, "field") != "handlers" { return }
+        }
+        let method = enclosing_fn(nodes, at.line) ?? return
+        if method.kind == .Method { index.dispatchers.push(method.clone()) }
+        return
+    }
+    let verb = go_field(t, fn_node, "field")
+    let skip: u64 = match verb {
+        "Use" => 0, "Handle" => 2,
+        "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" | "HEAD" | "Any" => 1,
+        _ => return
+    }
+    let args = t.field(n, "arguments") ?? return
+    let pos: u64 = 0
+    for i in 0..t.named_child_count(args) {
+        let arg = t.named_child(args, i) ?? continue
+        if t.kind(arg) == "comment" { continue }
+        pos += 1
+        if pos <= skip { continue }
+        if t.kind(arg) == "call_expression" { arg = t.field(arg, "function") ?? continue }
+        let name = ""
+        let path = ""
+        if t.kind(arg) == "identifier" { name = t.text(arg) }
+        else if t.kind(arg) == "selector_expression" {
+            name = go_field(t, arg, "field")
+            path = env.imports.get(go_field(t, arg, "operand")) ?? ""
+        } else { continue }
+        index.handlers.push(GoBinding { name, value: path, at: at.clone() })
+    }
+}
+
+// Resolve local declarations while walking in source order. Package variables
+// are resolved after all files have been scanned, independent of file order.
+priv fn go_binding_key(t: bloodcodegraph.syntax.Tree, n: bloodcodegraph.syntax.Node, file: str, scope: str, name: str,
+    variables: Map<str, GoBinding>, declaring: bool) -> str needs { bloodcodegraph.syntax.TreeSitter } {
+    let current = n
+    loop {
+        current = t.parent(current) ?? return "$scope:$name"
+        if t.kind(current) != "block" { continue }
+        let key = "$file:${t.range(current).start_byte}:$name"
+        if declaring || variables.contains(key) { return key }
+    }
+}
+
+priv fn go_scan(t: bloodcodegraph.syntax.Tree, lines: SourceLines, nodes: Vec<bloodcodegraph.model.Node>,
+    mut index: GoIndex) needs { bloodcodegraph.syntax.TreeSitter } {
+    let env = GoTypes { scope: std.path.parent(lines.path) ?? "" }
+    let stack: Vec<bloodcodegraph.syntax.Node> = [t.root()]
+    let sites: Vec<bloodcodegraph.syntax.Node> = []
+    while !stack.is_empty() {
+        let n = stack.pop() ?? break
+        match t.kind(n) {
+            "package_clause" => {
+                let pkg = t.named_child(n, 0) ?? continue
+                env.scope.push(":${t.text(pkg)}")
+            },
+            "type_alias" => env.aliases.insert(go_field(t, n, "name"), go_field(t, n, "type")),
+            "method_elem" | "method_spec" | "method_declaration" | "assignment_statement" |
+            "var_spec" | "call_expression" | "type_conversion_expression" => sites.push(n),
+            _ => ()
+        }
+        let i = t.named_child_count(n)
+        while i > 0 {
+            i -= 1
+            if t.named_child(n, i) is .Some(child) { stack.push(child) }
+        }
+    }
+    index.packages.insert(lines.path.clone(), env.scope.clone())
+    let methods: Map<str, str> = Map.new()
+    for node in nodes {
+        if node.language != .Go { continue }
+        if node.kind == .Import {
+            let parts = node.name.split("/")
+            let alias = parts[parts.len() - 1].clone()
+            if node.signature is .Some(sig) {
+                let words = std.text.split_whitespace(sig)
+                if words.len() > 1 { alias = words[0].clone() }
+            }
+            env.imports.insert(alias, node.name.clone())
+        } else if node.kind == .Method {
+            methods.insert("${node.start_line}:${node.start_column}", node.id.clone())
+            index.methods.push(node.clone())
+        } else if go_owner_kind(node.kind) {
+            index.types.insert("${env.scope}:${node.name}", node.clone())
+            if node.kind == .Struct { index.structs.push(node.clone()) }
+            if node.kind == .Interface { index.interfaces.push(node.clone()) }
+        }
+    }
+    for n in sites {
+        let r = t.range(n)
+        let at = lines.registration_at(r) ?? continue
+        match t.kind(n) {
+            "call_expression" | "type_conversion_expression" => go_call(t, n, lines, nodes, env, mut index),
+            "var_spec" => {
+                let name = go_field(t, n, "name")
+                let value = go_field(t, n, "type")
+                let key = go_binding_key(t, n, lines.path, env.scope, name, index.variables, true)
+                index.variables.insert(key, GoBinding { name, value, at })
+            },
+            "assignment_statement" => {
+                if go_field(t, n, "operator") != "=" { continue }
+                let right = t.field(n, "right") ?? continue
+                if t.named_child_count(right) != 1 { continue }
+                let literal = t.named_child(right, 0) ?? continue
+                if t.kind(literal) == "unary_expression" && go_field(t, literal, "operator") == "&" {
+                    literal = t.field(literal, "operand") ?? continue
+                }
+                if t.kind(literal) != "composite_literal" { continue }
+                let name = go_field(t, n, "left")
+                let key = go_binding_key(t, n, lines.path, env.scope, name, index.variables, false)
+                index.assignments.push(GoBinding { name: key, value: go_field(t, literal, "type"), at })
+            },
+            _ => {
+                let id = methods.get("${at.line}:${r.start_column}") ?? continue
+                let key = go_signature(t, n, env) ?? continue
+                index.signatures.insert(id, key)
+            }
+        }
+    }
+}
+
+priv fn go_owner_kind(kind: bloodcodegraph.model.NodeKind) -> bool {
+    match kind {
+        .Struct | .Class | .Interface | .Enum | .TypeAlias => true,
+        _ => false
+    }
+}
+
+priv fn go_register(mut edges: Vec<bloodcodegraph.model.Edge>, source: bloodcodegraph.model.Node,
+    target: bloodcodegraph.model.Node, kind: bloodcodegraph.model.EdgeKind, stage: str, via: str, at: Registration) {
+    let fields: Map<str, std.json.Value> = Map.new()
+    fields.insert("via", .Str(via.clone()))
+    if edge(source.id, target.id, kind, .Some(source.start_line), stage, .Some(at.clone()), fields) is .Some(e) {
+        edges.push(move e)
+    }
+}
+
+priv fn go_at(node: bloodcodegraph.model.Node) -> Registration {
+    Registration { file: node.file_path.clone(), line: node.start_line }
+}
+
+priv fn go_structure(db: bloodcodegraph.db.Connection, index: GoIndex, mut result: GoDispatch)
+    needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let sets: Map<str, Set<str>> = Map.new()
+    let invalid: Set<str> = Set.new()
+    for m in index.methods {
+        let parent = ""
+        for link in db.get_incoming_edges(m.id, .Some([.Contains]))? {
+            let owner = db.get_node_by_id(link.source)? ?? continue
+            if go_owner_kind(owner.kind) {
+                parent = owner.id.clone()
+                break
+            }
+        }
+        if parent.is_empty() {
+            let parts = m.qualified_name.split("::")
+            if parts.len() != 2 { continue }
+            let pkg = index.packages.get(m.file_path) ?? continue
+            let owner = index.types.get("$pkg:${parts[0]}") ?? continue
+            parent = owner.id.clone()
+            result.contains.push(static_edge(parent, m.id, .Contains, .Some(m.start_line)))
+        }
+        if index.signatures.get_cloned(m.id) is .Some(key) {
+            let keys = sets.remove(parent) ?? Set.new()
+            keys.insert(key.clone())
+            sets.insert(parent.clone(), move keys)
+        } else { invalid.insert(parent.clone()) }
+    }
+
+    let pairs: Set<str> = Set.new()
+    for iface in index.interfaces {
+        let want = sets.get(iface.id) ?? continue
+        if invalid.contains(iface.id) || want.is_empty() { continue }
+        let pkg = index.packages.get(iface.file_path) ?? continue
+        let count: u64 = 0
+        for owner in index.structs {
+            if count >= MAX_CALLBACKS_PER_CHANNEL { break }
+            if (index.packages.get(owner.file_path) ?? "") != pkg || invalid.contains(owner.id) { continue }
+            let have = sets.get(owner.id) ?? continue
+            let covers = true
+            for key in want.items_view() {
+                if !have.contains(key) {
+                    covers = false
+                    break
+                }
+            }
+            if !covers { continue }
+            count += 1
+            pairs.insert("${iface.id}>${owner.id}")
+            go_register(mut result.implements, owner, iface, .Implements, "go-implements", iface.name, go_at(owner))
+        }
+    }
+    for assignment in index.assignments {
+        let pkg = index.packages.get(assignment.at.file) ?? continue
+        let binding = index.variables.get(assignment.name) ?? continue
+        let iface = index.types.get("$pkg:${binding.value}") ?? continue
+        let owner = index.types.get("$pkg:${assignment.value}") ?? continue
+        if !pairs.remove("${iface.id}>${owner.id}") { continue }
+        let fields: Map<str, std.json.Value> = Map.new()
+        fields.insert("via", .Str("${binding.name}:${iface.name}->${owner.name}"))
+        fields.insert("interfaceDeclaredAt", .Str("${iface.file_path}:${iface.start_line}"))
+        fields.insert("variableDeclaredAt", .Str("${binding.at.file}:${binding.at.line}"))
+        if edge(iface.id, owner.id, .References, .Some(assignment.at.line), "go-interface-assignment",
+            .Some(assignment.at.clone()), fields) is .Some(e) { result.assignments.push(move e) }
+    }
+}
+
+priv fn go_grpc(index: GoIndex, mut result: GoDispatch) {
+    let targets: Map<str, bloodcodegraph.model.Node> = Map.new()
+    let ambiguous: Set<str> = Set.new()
+    let stubs: Vec<bloodcodegraph.model.Node> = []
+    for m in index.methods {
+        let parts = m.qualified_name.split("::")
+        if parts.len() != 2 { continue }
+        if m.file_path.ends_with(".pb.go") {
+            if parts[0].starts_with("Unimplemented") && !m.name.starts_with("mustEmbed") &&
+                !m.name.starts_with("testEmbedded") { stubs.push(m.clone()) }
+        } else if !parts[0].starts_with("Unimplemented") {
+            if targets.get_cloned(m.name) is .Some(prev) {
+                if prev.file_path != m.file_path || prev.qualified_name != m.qualified_name ||
+                    prev.start_line != m.start_line || prev.end_line != m.end_line { ambiguous.insert(m.name.clone()) }
+            } else { targets.insert(m.name.clone(), m.clone()) }
+        }
+    }
+    for stub in stubs {
+        if ambiguous.contains(stub.name) { continue }
+        let target = targets.get(stub.name) ?? continue
+        go_register(mut result.grpc, stub, target, .Calls, "go-grpc-stub-impl", stub.qualified_name, go_at(stub))
+    }
+}
+
+priv fn go_gin(mut ctx: bloodcodegraph.resolve.ResolutionContext, index: GoIndex, mut result: GoDispatch)
+    needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let seen: Set<str> = Set.new()
+    for dispatcher in index.dispatchers {
+        if !seen.insert(dispatcher.id.clone()) { continue }
+        let added: Set<str> = Set.new()
+        for handler in index.handlers {
+            if added.len() >= MAX_CALLBACKS_PER_CHANNEL { break }
+            let scope = index.packages.get(handler.at.file) ?? continue
+            let matches: Vec<bloodcodegraph.model.Node> = []
+            for node in ctx.get_nodes_by_name(handler.name)? {
+                if node.language != .Go || (node.kind != .Function && node.kind != .Method) || node.id == dispatcher.id { continue }
+                if handler.value.is_empty() {
+                    if (index.packages.get(node.file_path) ?? "") != scope { continue }
+                } else {
+                    let dir = std.path.parent(node.file_path) ?? ""
+                    if dir.is_empty() || !(handler.value == dir || handler.value.ends_with("/$dir")) { continue }
+                }
+                matches.push(node.clone())
+            }
+            if matches.len() != 1 || !added.insert(matches[0].id.clone()) { continue }
+            go_register(mut result.gin, dispatcher, matches[0], .Calls, "gin-middleware-chain", handler.name, handler.at)
+        }
+    }
+}
+
+pub fn go_dispatch_edges(db: bloodcodegraph.db.Connection, mut ctx: bloodcodegraph.resolve.ResolutionContext)
+    -> GoDispatch needs { bloodcodegraph.db.Sqlite, std.sys.Fs, bloodcodegraph.syntax.TreeSitter }
+    fails { bloodcodegraph.db.SqlError } {
+    let index = GoIndex {}
+    let result = GoDispatch {}
+    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return result }
+    defer parser.close()
+    let lines = SourceLines.new()
+    for file in ctx.get_all_files()? {
+        if !file.ends_with(".go") || !lines.load(mut ctx, file) { continue }
+        let tree = parser.parse("go", lines.source, 0) catch { _ => continue }
+        defer tree.close()
+        go_scan(tree, lines, ctx.get_nodes_in_file(file)?, mut index)
+    }
+    go_structure(db, index, mut result)?
+    go_grpc(index, mut result)
+    go_gin(mut ctx, index, mut result)?
+    move result
+}
