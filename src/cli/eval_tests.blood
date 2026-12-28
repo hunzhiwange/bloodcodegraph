@@ -1,0 +1,95 @@
+namespace bloodcodegraph.cli
+
+test "agent-eval routes independent help and rejects invalid commands" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let help = command_agent_eval(["agent-eval"])
+        assert help.code == 0 && help.stdout.contains("probe-node <repo> <symbol> [code]")
+        assert command_agent_eval(["agent-eval","--help"]).stdout == help.stdout
+        assert command_agent_eval(["agent-eval","oops"]).stderr.contains("unknown agent-eval command 'oops'")
+        for op in ["probe-context","probe-trace","probe-node","parse-run","parse-session","oops"] {
+            assert command_agent_eval(["agent-eval",op.clone()]).code != 0
+        }
+        assert command_agent_eval(["agent-eval","probe-explore","."," "]).code != 0
+        assert command_agent_eval(["agent-eval","probe-explore"]).code != 0
+        assert command_agent_eval(["agent-eval","probe-sweep","--tool=context"]).code != 0
+        let empty = command_agent_eval(["agent-eval","probe-sweep","--repos=unknown"])
+        assert empty.stdout.contains("tool=explore n=0")
+        assert empty.stdout.contains("median=0c  total=0c  manifest=0/0  top-handler=0/0")
+    }
+}
+
+test "analysis forwards local log paths and isolated session home" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = std.path.resolve(tmp.path())?
+        let dir = "$root/.claude/projects/${root.replace("/", "-")}"
+        std.sys.Fs.make_dir_all(dir)?
+        let log = r#"{"type":"result","subtype":"success","num_turns":7,"duration_ms":25000,"total_cost_usd":0.5}"#
+        std.sys.write_text("$dir/local.jsonl", log)?
+        std.sys.Fs.make_dir_all("$root/gin")?
+        std.sys.write_text("$root/gin/A-r1.jsonl", log)?
+        std.sys.write_text("$root/gin/run-headless-with.jsonl", log)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", root)
+            let run = command_agent_eval(["agent-eval","parse-run","$dir/local.jsonl"])
+            assert run.stdout.contains("Result: success | duration 25s | turns 7")
+            assert command_agent_eval(["agent-eval","parse-run","$dir/missing"]).code != 0
+            let session = command_agent_eval(["agent-eval","parse-session",root.clone()])
+            assert session.stdout == bloodcodegraph.eval.parse_session_report(root, root)?
+            assert command_agent_eval(["agent-eval","parse-arms",root.clone()]).stdout == bloodcodegraph.eval.parse_arms_report(root)?
+            assert command_agent_eval(["agent-eval","parse-bench-readme",root.clone()]).stdout == bloodcodegraph.eval.parse_bench_readme_report(root)?
+            assert command_agent_eval(["agent-eval","seq-matrix",root.clone(),"--extra"]).stdout == bloodcodegraph.eval.seq_matrix_report(root, ".")?
+        }
+    }
+}
+
+test "node and explore preserve MCP source selection and exact repository" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let repo = "$root/go-mux"
+        std.sys.Fs.make_dir_all("$repo/child")?
+        let graph = bloodcodegraph.api.CodeGraph.init_sync(repo, "")?
+        defer graph.destroy()
+        graph.connection()?.exec(r#"
+            INSERT INTO files VALUES ('first.rs','a','rust',1,1,NULL,1,1,NULL), ('second.rs','b','rust',1,1,NULL,1,1,NULL);
+            INSERT INTO nodes(id,kind,name,qualified_name,file_path,language,start_line,end_line,start_column,end_column,updated_at) VALUES
+            ('a','function','task','first::task','first.rs','rust',1,1,0,1,1),
+            ('b','function','task','second::task','second.rs','rust',1,1,0,1,1);
+        "#)?
+        std.sys.write_text("$repo/first.rs", "pub fn task() { alpha_dep(); }")?
+        std.sys.write_text("$repo/second.rs", "pub fn task() { beta_dep(); }")?
+        let session = bloodcodegraph.mcp.MCPSession.new(repo, "", "", bloodcodegraph.mcp.ToolCatalog.library(""))
+        defer session.close()
+        let node = command_agent_eval(["agent-eval","probe-node",repo.clone(),"task","code"])
+        let expected = session.execute_tool("bloodcodegraph_node", std.json.Value.parse(r#"{"symbol":"task","includeCode":true}"#)?)
+        assert node.code == 0 && node.stdout == "${expected.content[0].text}\n"
+        assert node.stdout.contains("first.rs") && node.stdout.contains("second.rs")
+        assert node.stdout.contains("alpha_dep();") && node.stdout.contains("beta_dep();")
+        assert !command_agent_eval(["agent-eval","probe-node",repo.clone(),"task"]).stdout.contains("alpha_dep();")
+        let explore = command_agent_eval(["agent-eval","probe-explore",repo.clone(),"task","first"])
+        let direct = session.execute_tool("bloodcodegraph_explore", std.json.Value.parse(r#"{"query":"task first"}"#)?)
+        assert explore.code == 0 && explore.stdout == "${direct.content[0].text}\n"
+        assert explore.stdout.contains("first.rs") && explore.stderr.contains("--- PROBE STATS ---")
+        let child = command_agent_eval(["agent-eval","probe-node","$repo/child","task"])
+        assert child.code != 0 && child.stderr.contains("is not indexed")
+        assert !std.sys.Fs.exists("$repo/child/.bloodcodegraph")?
+        let report = sweep(["agent-eval","probe-sweep","--repos","go-mux,gin-rw,go-mux","--tool","explore"], root)
+        assert report.stdout.contains("n=2 ") && report.stdout.contains("gin-rw        ERROR:")
+        assert report.stdout.contains("go-mux") && !report.stdout.contains("axum-rw")
+        assert report.stdout.contains("/1  top-handler=")
+        let mux = explore_probe(repo, "How does this gorilla/mux app route a request to its handler?")
+        let chars = std.text.char_count(mux.stdout)
+        assert mux.code == 0 && chars > 0
+        assert report.stdout.contains("median=${chars}c  total=${chars}c")
+    }
+}
+
+test "probe diagnostics count Unicode characters and respect source headings" {
+    let stats = probe_stats("#### src/App.tsx\ntriggerRender${std.text.repeat("图",400)}setState({})")
+    assert stats.contains("setState({})): true") && stats.contains("source section: true")
+    assert probe_stats("图").contains("output chars: 1\n")
+    assert probe_stats("triggerRender${std.text.repeat("图",401)}setState({})").contains("setState({})): false")
+}
