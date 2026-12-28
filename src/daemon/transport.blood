@@ -13,7 +13,7 @@ pub linear struct Stream { priv fd: std.os.Fd }
 
 priv fn remove_owned(path: str, id: Option<std.sys.FileId>) needs { std.sys.Fs } {
     if id.is_some() && (try std.sys.Fs.stat(path)) is .Ok(st) && st.file_id() == id {
-        let _ = try std.sys.Fs.remove(path)
+        std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => return }
     }
 }
 

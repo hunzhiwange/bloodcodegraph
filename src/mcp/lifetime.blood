@@ -8,6 +8,7 @@ pub fn process_alive(pid: u64) -> bool needs { std.sys.Process } {
     }
 }
 
+@derive(Copy)
 pub struct Supervision {
     pub original_ppid: u64
     pub host_ppid: Option<u64> = .None

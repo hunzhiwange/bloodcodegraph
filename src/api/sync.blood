@@ -6,7 +6,12 @@ pub fn CodeGraph.init(root: str, raw: str, options: InitOptions) -> CodeGraph
     needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
     fails { ProjectError, std.sys.IoError, bloodcodegraph.db.SqlError } {
     let g = CodeGraph.init_sync(root, raw)?
-    if options.index { let _: Option<bloodcodegraph.model.IndexResult> = try g.index_all() }
+    if options.index {
+        // The project is open even when the optional initial scan cannot complete.
+        let _ = g.index_all() catch {
+            ProjectError { .. } | std.sys.IoError { .. } | bloodcodegraph.db.SqlError { .. } | regex.Refused { .. } => return move g
+        }
+    }
     move g
 }
 

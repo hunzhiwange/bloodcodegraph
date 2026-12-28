@@ -110,6 +110,7 @@ pub fn affected_files_for_changes(db: bloodcodegraph.db.Connection, changes: Vec
     files
 }
 
+@derive(Copy)
 pub struct MissingChanges {}
 
 /// The CLI passes positional paths and, when requested, the contents of stdin.

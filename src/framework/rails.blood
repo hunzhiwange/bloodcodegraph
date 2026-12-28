@@ -90,12 +90,20 @@ priv fn mvc_reference(mut result: bloodcodegraph.resolve.FrameworkExtractionResu
         file_path: node.file_path.clone(), language: node.language })
 }
 
+priv struct MvcRoute {
+    verb: str
+    key: str
+    display: str
+    handler: str
+}
+
 priv fn mvc_route(mut result: bloodcodegraph.resolve.FrameworkExtractionResult, path: str,
-    lang: bloodcodegraph.model.Language, line: u64, verb: str, key: str, display: str, handler: str) needs { std.sys.Clock } {
+    lang: bloodcodegraph.model.Language, line: u64, move route: MvcRoute) needs { std.sys.Clock } {
+    let MvcRoute { verb, key, display, handler } = move route
     let node = route_node(path, lang, line, verb, key, std.sys.Clock.wall().ns / 1000000)
     node.qualified_name = "$path::route:$key"
-    node.name = display.clone()
     node.end_column = display.len()
+    node.name = move display
     if !handler.is_empty() {
         mvc_reference(mut result, node, handler, if verb == "RESOURCE" { .Imports } else { .References })
     }
@@ -126,8 +134,8 @@ priv fn laravel_routes(path: str, code: str, mut result: bloodcodegraph.resolve.
             let resource = method == "resource" || method == "apiResource"
             let verb = if resource { "RESOURCE" } else { method.ascii_upper_str() }
             let display = if resource { "resource:$url" } else { "$verb $url" }
-            mvc_route(mut result, path, .Php, index.position(span.lo).line, verb, url, display,
-                laravel_handler(cap.text(code, 3) ?? ""))
+            mvc_route(mut result, path, .Php, index.position(span.lo).line, MvcRoute {
+                verb, key: url, display, handler: laravel_handler(cap.text(code, 3) ?? "") })
         }
     }
 }
@@ -168,7 +176,8 @@ priv fn rails_routes(path: str, code: str, mut result: bloodcodegraph.resolve.Fr
         let span = cap.get(0) ?? continue
         let verb = (cap.text(code, 1) ?? "").ascii_upper_str()
         let url = cap.text(code, 2) ?? continue
-        mvc_route(mut result, path, .Ruby, index.position(span.lo).line, verb, url, "$verb $url", cap.text(code, 3) ?? "")
+        mvc_route(mut result, path, .Ruby, index.position(span.lo).line, MvcRoute {
+            display: "$verb $url", verb, key: url, handler: cap.text(code, 3) ?? "" })
     }
     for cap in mvc_matches(r"\b(resources?)\s+:(\w+)([^\n]*)", code) {
         let span = cap.get(0) ?? continue
@@ -186,7 +195,8 @@ priv fn rails_routes(path: str, code: str, mut result: bloodcodegraph.resolve.Fr
             let verb = match action { "create" => "POST", "update" => "PATCH", "destroy" => "DELETE", _ => "GET" }
             let suffix = match action { "index" | "create" => "", "new" => "/new", "edit" => "/:id/edit", _ => "/:id" }
             let handler = "$ctrl#$action"
-            mvc_route(mut result, path, .Ruby, index.position(span.lo).line, verb, handler, "$verb /$name$suffix", handler)
+            mvc_route(mut result, path, .Ruby, index.position(span.lo).line, MvcRoute {
+                display: "$verb /$name$suffix", verb, key: handler.clone(), handler })
         }
     }
 }

@@ -162,3 +162,29 @@ test "opencode does not clean the active directory through an APPDATA alias" {
         }
     }
 }
+
+test "registry and raw XDG roots keep active and legacy opencode paths distinct" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        for xdg in ["", "$root/xdg"] {
+            let env = CopilotEnv { xdg_config_home: xdg.clone(), appdata: "$root/roaming" }
+            let reg = Registry { home: "$root/home", cwd: "$root/project", env }
+            for loc in [Location.Global, Location.Local] {
+                let .Editor(target) = reg.target(.Opencode, loc)? else { assert false; return }
+                let raw = opencode_target(loc, reg.home, reg.cwd, xdg, reg.env.appdata)
+                assert target.describe_paths()? == raw.describe_paths()?
+                assert target.legacy == raw.legacy
+                if loc == .Local {
+                    assert target.dir == reg.cwd && target.legacy.is_empty()
+                } else {
+                    let base = if xdg.is_empty() { "$root/home/.config" } else { "$root/xdg" }
+                    assert target.dir == std.path.join(base, "opencode")
+                    assert target.legacy == std.path.join(reg.env.appdata, "opencode")
+                }
+            }
+        }
+        assert std.sys.Fs.list(root)?.is_empty()
+    }
+}

@@ -19,7 +19,7 @@ priv fn property(kind: str, description: str, fallback: std.json.Value, choices:
     let obj = std.json.object()
     obj.push("type", .Str(kind.clone()))
     obj.push("description", .Str(description.clone()))
-    if !fallback.is_null() { obj.push("default", fallback.clone()) }
+    if !fallback.is_null() { obj.push("default", fallback) }
     if !choices.is_empty() {
         let items = std.buf.new<std.json.Value>()
         for choice in choices { items.push(.Str(choice.clone())) }

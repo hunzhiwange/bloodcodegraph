@@ -1,7 +1,9 @@
 namespace bloodcodegraph.api
 
 // Automatic indexing and sync belong to the high-level indexing entry points.
+@derive(Copy)
 pub struct InitOptions { pub index: bool = false }
+@derive(Copy)
 pub struct OpenOptions {
     pub sync: bool = false
     pub read_only: bool = false

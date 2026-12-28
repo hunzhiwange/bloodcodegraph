@@ -183,10 +183,9 @@ pub fn rn_cross_platform_edges(db: bloodcodegraph.db.Connection, mut ctx: bloodc
     for name in groups.keys() {
         let group = groups.get(name) ?? continue
         if group.len() < 2 { continue }
-        let cross_language = false
-        for i in group {
-            if methods[i].language != methods[group[0]].language { cross_language = true; break }
-        }
+        let cross_language = for i in group {
+            if methods[i].language != methods[group[0]].language { break true }
+        } else { false }
         if !cross_language { continue }
         let called: Set<u64> = Set.new()
         for i in group {

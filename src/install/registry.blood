@@ -70,7 +70,7 @@ pub fn Registry.target(r: Registry, id: TargetId, loc: Location) -> RegisteredTa
         .Dsh => .Profile(dsh_target(loc, r.home, r.cwd, r.dsh_home)),
         .Hermes => .Profile(hermes_target(loc, r.home, r.hermes_home)),
         .Cursor => .Editor(cursor_target(loc, r.home, r.cwd)),
-        .Opencode => .Editor(opencode_target(loc, r.home, r.cwd, r.env.xdg_config_home, r.env.appdata)),
+        .Opencode => .Editor(opencode_target(loc, r.home, r.cwd, r.env, r.env.appdata)),
         .Bob | .Droid | .Windsurf => .Ide(ide_target(id, loc, r.home, r.cwd)?),
         .Claude | .Gemini | .Antigravity | .Kiro => .Chat(chat_target(id, loc, r.home, r.cwd)?),
         .CopilotVscode | .CopilotCli | .CopilotJetbrains => .Copilot(copilot_target(id, loc, r.home, r.cwd, r.env)?),

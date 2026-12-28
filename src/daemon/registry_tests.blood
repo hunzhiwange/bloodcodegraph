@@ -160,7 +160,7 @@ with socket.socket(socket.AF_UNIX) as sock:
         conn.sendall(b'{"bloodcodegraph_stopping":1}\n')
 "#
 
-priv fn exercise_child(product: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Net, std.os.Libc, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+priv fn exercise_child(product: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Net, std.os.Libc, std.test.Asserts } fails { std.sys.IoError } {
     if std.os.target() is .Windows { return }
     let tmp = std.r#test.TempDir.new()?
     defer std.r#test.TempDir.close_quiet(move tmp)

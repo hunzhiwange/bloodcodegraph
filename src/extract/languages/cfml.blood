@@ -261,6 +261,7 @@ priv fn cf_visit(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
 }
 
 // A tag component owns a slice of its parent's children, including the closing tag.
+@derive(Copy)
 priv struct CfFrame {
     priv parent: bloodcodegraph.syntax.Node
     priv next: u64

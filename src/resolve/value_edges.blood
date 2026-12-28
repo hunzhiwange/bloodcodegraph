@@ -74,15 +74,14 @@ priv fn facade_reads(mut graph: bloodcodegraph.model.ExtractionResult, mut ix: F
                 if !ix.names.contains(name) || s[pos..s.len()].trim().starts_with("(") { continue }
                 if row == reader.start_line && start < reader.start_column ||
                     row == reader.end_line && reader.end_column > 0 && start >= reader.end_column { continue }
-                let nested = false
-                for j in owners {
+                let nested = for j in owners {
                     let child = graph.nodes[j]
                     if child.start_line < reader.start_line || child.end_line > reader.end_line ||
                         row == child.start_line && start < child.start_column ||
                         row == child.end_line && child.end_column > 0 && start >= child.end_column { continue }
                     if child.start_line > reader.start_line || child.end_line < reader.end_line ||
-                        child.start_column > reader.start_column { nested = true; break }
-                }
+                        child.start_column > reader.start_column { break true }
+                } else { false }
                 if nested { continue }
                 let receiver = facade_before(s, start)
                 if receiver.is_empty() {

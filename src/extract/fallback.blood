@@ -79,6 +79,7 @@ priv fn facade_add(mut r: bloodcodegraph.model.ExtractionResult, owner: u64, pre
     index
 }
 
+@derive(Copy)
 priv struct FacadeScope {
     priv owner: u64
     priv declaration: bool

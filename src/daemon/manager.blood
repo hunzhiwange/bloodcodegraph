@@ -27,7 +27,7 @@ pub fn build_pick_items(daemons: Vec<DaemonRecord>, cwd: str, now: i64) -> Vec<P
         let label = if current { "${rec.root}  (current project)" } else { rec.root.clone() }
         let hint = "pid ${rec.pid} - up ${format_uptime(now.saturating_sub(rec.started_at))} - Running"
         let item = PickItem { value: rec.root.clone(), label, hint }
-        if current { let _ = try items.insert(0, item) } else { items.push(item) }
+        if current { items.insert(0, item) catch { std.NotFound {} => continue } } else { items.push(item) }
     }
     if items.len() > 1 { items.push(PickItem { value: STOP_ALL, label: "Stop all" }) }
     items.push(PickItem { value: CANCEL, label: "Cancel" })

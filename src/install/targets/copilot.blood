@@ -18,37 +18,38 @@ pub struct CopilotTarget {
     path: str
 }
 
-priv fn copilot_dir(value: str, fallback: str, home: str, cwd: str) -> str {
+priv fn CopilotTarget.resolve_dir(t: CopilotTarget, value: str, fallback: str) -> str {
     let v = value.trim()
     if v.is_empty() { return fallback.clone() }
-    if v == "~" { return home.clone() }
+    if v == "~" { return t.home.clone() }
     if v.starts_with("~/") || v.starts_with("~\\") {
         let i = 2u64
         while i < v.len() && (v.byte(i) == '/' || v.byte(i) == '\\') { i += 1 }
-        return std.path.join(home, v[i..].clone())
+        return std.path.join(t.home, v[i..].clone())
     }
     if std.path.is_abs_in(std.path.host_flavor(), v) { return v.clone() }
-    std.path.join(cwd, v)
+    std.path.join(t.cwd, v)
 }
 
 pub fn copilot_target(id: TargetId, loc: Location, home: str, cwd: str, env: CopilotEnv) -> CopilotTarget fails { std.sys.IoError } {
-    let dir = match id {
-        .CopilotCli => copilot_dir(env.copilot_home, std.path.join(home, ".copilot"), home, cwd),
+    let t = CopilotTarget { id, loc, dir: "", cwd: cwd.clone(), home: home.clone(), path: env.path.clone() }
+    t.dir = match id {
+        .CopilotCli => t.resolve_dir(env.copilot_home, std.path.join(home, ".copilot")),
         .CopilotJetbrains => {
             let fallback = if std.os.windows() {
-                copilot_dir(env.localappdata, std.path.join(home, "AppData/Local"), home, cwd)
+                t.resolve_dir(env.localappdata, std.path.join(home, "AppData/Local"))
             } else { std.path.join(home, ".config") }
-            std.path.join(copilot_dir(env.xdg_config_home, fallback, home, cwd), "github-copilot/intellij")
+            std.path.join(t.resolve_dir(env.xdg_config_home, fallback), "github-copilot/intellij")
         },
         .CopilotVscode => if loc == .Local { std.path.join(cwd, ".vscode") } else {
             let base = if std.os.macos() { std.path.join(home, "Library/Application Support") }
-                else if std.os.windows() { copilot_dir(env.appdata, std.path.join(home, "AppData/Roaming"), home, cwd) }
-                else { copilot_dir(env.xdg_config_home, std.path.join(home, ".config"), home, cwd) }
+                else if std.os.windows() { t.resolve_dir(env.appdata, std.path.join(home, "AppData/Roaming")) }
+                else { t.resolve_dir(env.xdg_config_home, std.path.join(home, ".config")) }
             std.path.join(base, "Code/User")
         },
         _ => fail std.sys.io(.Invalid, id.key()),
     }
-    CopilotTarget { id, loc, dir, cwd: cwd.clone(), home: home.clone(), path: env.path.clone() }
+    t
 }
 
 pub fn CopilotTarget.describe_paths(t: CopilotTarget) -> Vec<str> {

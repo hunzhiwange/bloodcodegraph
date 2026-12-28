@@ -13,6 +13,7 @@ pub enum WireEvent {
     Error { reason: WireError },
 }
 
+@derive(Copy)
 priv enum Phase { First, Headers, Body, DiscardLine }
 
 pub struct WireReader {

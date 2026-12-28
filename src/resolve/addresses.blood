@@ -54,7 +54,7 @@ priv fn nix_address(r: UnresolvedRef, mut ctx: ResolutionContext) -> AddressReso
     }
     let file = address_file(r, spec, mut ctx) ?? return AddressResolution {}
     for n in ctx.get_nodes_in_file(file)? {
-        if n.kind == .File && n.file_path == file { return address_hit(r, n.clone(), .Import) }
+        if n.kind == .File && n.file_path == file { return address_hit(r, n, .Import) }
     }
     AddressResolution { dependency: .Some(file) }
 }
@@ -105,7 +105,7 @@ priv fn terraform_address(r: UnresolvedRef, mut ctx: ResolutionContext) -> Addre
             for file in files {
                 if address_dir(file) != dir || !(file.ends_with(".tf") || file.ends_with(".tofu")) { continue }
                 for n in ctx.get_nodes_in_file(file)? {
-                    if n.kind == .File && n.language == .Terraform { return address_hit(r, n.clone(), .Import) }
+                    if n.kind == .File && n.language == .Terraform { return address_hit(r, n, .Import) }
                 }
             }
             return AddressResolution {}

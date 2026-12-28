@@ -19,7 +19,6 @@ priv fn directories(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.
     dirs
 }
 
-@derive(Copy)
 priv struct ArmStats {
     n: u64 = 0
     repos: u64 = 0
@@ -67,17 +66,18 @@ pub fn parse_arms_report(root: str) -> str needs { std.sys.Fs } fails { std.sys.
             if !arm_file(entry.name) { continue }
             let m = run_metrics(parse_run_file(dir, entry.name)?)
             if !m.ok { continue }
-            let key = entry.name[0..1].clone()
-            let group = groups.get(key) ?? ArmStats {}
-            let total = totals.get(key) ?? ArmStats {}
-            if group.n == 0 { total.repos += 1 }
-            group.add(m)
-            total.add(m)
-            groups.insert(key.clone(), group)
-            totals.insert(move key, total)
+            let key = entry.name[0..1]
+            let group = groups.ensure_str(key, ArmStats {})
+            let total = totals.ensure_str(key, ArmStats {})
+            let first = groups.values_view()[group].n == 0
+            groups.with_value_mut(group, |mut stats: ArmStats| { stats.add(m) })
+            totals.with_value_mut(total, |mut stats: ArmStats| {
+                if first { stats.repos += 1 }
+                stats.add(m)
+            })
         }
         for label in labels {
-            let s = groups.get(label[0..1]) ?? continue
+            let s = groups.get_view(label[0..1]) ?? continue
             let n = s.n.to_f64()
             let ratio = "${s.traces}/${s.n}"
             out.push("${pad(repo, 22)} ${pad(label, 16)} ${pad("${s.tools}", 5)} ${pad(ratio, 5)} ")
@@ -87,7 +87,7 @@ pub fn parse_arms_report(root: str) -> str needs { std.sys.Fs } fails { std.sys.
     out.push("\n=== AGGREGATE PER ARM (mean across repos) ===\n")
     out.push("${pad("arm", 16)} ${pad("adoption", 9)} ${pad("reads", 7)} ${pad("greps", 7)} ${pad("cgOutK", 8)} ${pad("turns", 7)} ${pad("dur", 6)} cost\n")
     for label in labels {
-        let s = totals.get(label[0..1]) ?? continue
+        let s = totals.get_view(label[0..1]) ?? continue
         let n = s.n.to_f64()
         let ratio = "${s.traces}/${s.n}"
         let dur = "${fixed(s.seconds / n, 0)}s"
@@ -158,9 +158,9 @@ pub fn parse_bench_readme_report(root: str) -> str needs { std.sys.Fs, std.sys.E
                 if !name.starts_with("run") { continue }
                 let path = checked(dir, name)?
                 if bench_sample(path, "run-headless-with.jsonl")? is .Some(run) {
-                    if run.raced && !include { excluded += 1 } else { enabled.push(run.clone()) }
+                    if run.raced && !include { excluded += 1 } else { enabled.push(run) }
                 }
-                if bench_sample(path, "run-headless-without.jsonl")? is .Some(run) { controls.push(run.clone()) }
+                if bench_sample(path, "run-headless-without.jsonl")? is .Some(run) { controls.push(run) }
             }
         }
         out.push("${pad(repo, 11)} ")

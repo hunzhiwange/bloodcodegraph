@@ -44,6 +44,7 @@ priv fn diagnostic_key(token: str) -> str {
     }
 }
 
+@derive(Copy)
 priv struct AstOptions { depth: u64 = 8, full: bool = false }
 
 /// Receives CliResult.Delegate argv, including "add-lang".

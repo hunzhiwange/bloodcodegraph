@@ -17,6 +17,7 @@ pub enum LockResult {
     Failed
 }
 
+@derive(Copy)
 pub enum CleanupResult {
     Missing
     Removed
@@ -121,7 +122,7 @@ pub fn acquire_project_lock(root: str, raw: str) -> LockResult
 
 pub fn release_project_lock(owner: ProjectLock) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let .Ready(dir) = data_path(owner.root, owner.name) else { return }
-    let _ = try retire_lock(std.path.join(dir, LOCK_FILE), .Some(owner.clone()))
+    let _ = retire_lock(std.path.join(dir, LOCK_FILE), .Some(owner.clone())) ?? false
 }
 
 priv fn remove_entry(path: str, recursive: bool) -> CleanupResult needs { std.sys.Fs } {

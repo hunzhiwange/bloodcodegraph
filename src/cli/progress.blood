@@ -1,5 +1,6 @@
 namespace bloodcodegraph.cli
 
+@derive(Copy)
 pub enum ProgressMode { Normal, Quiet, Verbose, Json }
 
 pub struct Glyphs {
@@ -44,7 +45,7 @@ priv const REFRESH_NS: u64 = 150_000_000
 priv const CLEAR_LINE: str = "\r\x1b[2K"
 
 priv fn diagnostic(text: str) needs { std.sys.Stdio } {
-    let _ = try std.sys.Stdio.write_err_bytes_no_sigpipe(text)
+    std.sys.Stdio.write_err_bytes_no_sigpipe(text) catch { std.sys.IoError { .. } => return }
 }
 
 pub fn cli_error(message: str) -> u8 needs { std.sys.Stdio } {

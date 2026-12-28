@@ -24,13 +24,11 @@ priv fn razor_types(expr: str) -> Vec<str> {
     for token in std.text.split_whitespace(words) {
         let name = razor_segment(token)
         if name.is_empty() || !std.text.is_ascii_upper(name.byte(0)) { continue }
-        let valid = true
-        for i in 1..name.len() {
+        let valid = for i in 1..name.len() {
             if !std.text.is_ascii_alnum(name.byte(i)) && name.byte(i) != '_' {
-                valid = false
-                break
+                break false
             }
-        }
+        } else { true }
         if valid { names.push(name) }
     }
     names

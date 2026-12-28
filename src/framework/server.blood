@@ -171,14 +171,12 @@ priv fn express_routes(path: str, t: Vec<ServerToken>, mut result: bloodcodegrap
         let route = route_node(path, server_language(path), t[i].line, std.text.upper(method), url, std.sys.Clock.wall().ns / 1000000)
         let end = t[i + 3].close
         let start = i + 6
-        let arrow = false
-        for j in start..end {
+        let arrow = for j in start..end {
             if t[j].value == "=>" {
                 start = j + 1
-                arrow = true
-                break
+                break true
             }
-        }
+        } else { false }
         if arrow && start < end {
             if t[start].value == "{" && t[start].close > start { end = t[start].close }
             let seen: Set<str> = Set.new()

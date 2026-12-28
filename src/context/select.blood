@@ -215,9 +215,9 @@ priv fn exact_hits(db: bloodcodegraph.db.Connection, symbols: Vec<str>, opt: Fin
             files.insert(path.clone(),count+1)
         }
     }
-    for i in 0..exact.len() {
-        let count = files.lookup(exact[i].node.file_path) ?? 1
-        exact[i].score += (count-1).to_f64()*20.0
+    for hit in mut exact {
+        let count = files.lookup(hit.node.file_path) ?? 1
+        hit.score += (count-1).to_f64()*20.0
     }
     rank_hits(mut exact,limit*2)
     let pool = Hits {}

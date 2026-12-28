@@ -157,13 +157,11 @@ pub fn closure_collection_edges(mut ctx: bloodcodegraph.resolve.ResolutionContex
     let dispatch = callback_pattern(r#"(\w+)\.forEach\s*\{\s*(?:\$0|it)\s*\("#)?
     let protected = callback_pattern(r#"(\w+)\.write\s*\{\s*\$0(?:\.(\w+))?\.(?:append|add|push|insert)\s*\("#)?
     let direct = callback_pattern(r#"(\w+)\.(?:append|add|push|insert)\s*\("#)?
-    let active = false
-    for file in files {
+    let active = for file in files {
         if ctx.read_file(file) is .Some(code) && code.contains(".forEach") && dispatch.captures(code).is_some() {
-            active = true
-            break
+            break true
         }
-    }
+    } else { false }
     if !active { return [] }
     let channels: Map<str, CallbackChannel> = Map.new()
     let lines = SourceLines.new()
@@ -186,8 +184,7 @@ pub fn closure_collection_edges(mut ctx: bloodcodegraph.resolve.ResolutionContex
                     let .Some(span) = hit.get(0) else { continue }
                     let field = hit.text(body, 2) ?? (hit.text(body, 1) ?? "")
                     if mode == 2 {
-                        let digits = true
-                        for i in 0..field.len() { if field.byte(i) < '0' || field.byte(i) > '9' { digits = false; break } }
+                        let digits = for i in 0..field.len() { if field.byte(i) < '0' || field.byte(i) > '9' { break false } } else { true }
                         if digits { continue }
                     }
                     while offset < span.lo {

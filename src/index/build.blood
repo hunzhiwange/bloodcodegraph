@@ -64,8 +64,8 @@ priv fn build_manifest(db: bloodcodegraph.db.Connection, mut ctx: bloodcodegraph
     move manifest: Vec<str>, selection: Option<Vec<str>>, config: Option<str>, start: u64,
     progress: |bloodcodegraph.model.IndexProgress| -> () from { progress })
     -> bloodcodegraph.model.IndexResult
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
-    fails { std.sys.IoError, bloodcodegraph.db.SqlError, regex.Refused } {
+    needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { bloodcodegraph.db.SqlError, regex.Refused } {
     let root = ctx.get_project_root()
     let batch = empty_batch()
     let selected = Set.new<str>()
@@ -197,7 +197,8 @@ priv fn build_manifest(db: bloodcodegraph.db.Connection, mut ctx: bloodcodegraph
     }?
     if selection.is_some() {
         report_stage("Writing database", "Checkpointing WAL", 0, progress)
-        let _ = try db.exec("PRAGMA wal_checkpoint(PASSIVE)")
+        // The transaction is committed. SQLite can checkpoint later, so always finalize the graph.
+        db.exec("PRAGMA wal_checkpoint(PASSIVE)") ?? ()
     }
     batch.edges_created = finish_batch(db, mut ctx, before, progress)?
     batch.duration_ms = (std.sys.Clock.now() - start) / 1000000

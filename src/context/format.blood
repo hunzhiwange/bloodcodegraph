@@ -69,7 +69,7 @@ priv fn internal_edge(graph: ContextSubgraph, e: bloodcodegraph.model.Edge) -> b
 
 pub fn format_context_as_json(ctx: TaskContext) -> str {
     let report = ContextReport { query: ctx.query.clone(), summary: ctx.summary.clone(),
-        related_files: ctx.related_files.clone(), stats: ctx.stats.clone() }
+        related_files: ctx.related_files.clone(), stats: ctx.stats }
     for n in ctx.entry_points { report.entry_points.push(report_node(n)) }
     for n in ordered_nodes(ctx.subgraph) { report.nodes.push(report_node(n)) }
     for e in ctx.subgraph.edges {
@@ -240,10 +240,9 @@ priv fn covered_chain(kept: Vec<CallChain>, ids: Vec<str>) -> bool {
     for chain in kept {
         if chain.ids.len() < ids.len() { continue }
         for i in 0..=(chain.ids.len()-ids.len()) {
-            let same = true
-            for j in 0..ids.len() {
-                if chain.ids[i+j] != ids[j] { same = false; break }
-            }
+            let same = for j in 0..ids.len() {
+                if chain.ids[i+j] != ids[j] { break false }
+            } else { true }
             if same { return true }
         }
     }

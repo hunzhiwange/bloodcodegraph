@@ -271,7 +271,7 @@ priv fn clean_insert(lines: Vec<str>, start: u64, stop: u64, mut out: Vec<str>) 
     }
     if !removed { return false }
     if sibling { out.push(lines[start].clone()) }
-    else if !out.is_empty() && out[out.len() - 1].trim().is_empty() { let _ = try out.pop() }
+    else if !out.is_empty() && out[out.len() - 1].trim().is_empty() { let _ = out.try_pop() }
     for i in start + 1..first { out.push(lines[i].clone()) }
     for line in kept { out.push(line.clone()) }
     true

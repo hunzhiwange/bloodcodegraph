@@ -64,13 +64,12 @@ pub fn extract_facade(path: str, source: str, indexed_at: i64) -> bloodcodegraph
     let r = extract_from_source(path, source, .Some(lang), .None)
     for error in r.errors { if error.severity == .Error { return r } }
     let file = bloodcodegraph.model.file_node_id(path)
-    let found = false
-    for n in r.nodes { if n.id == file { found = true; break } }
+    let found = for n in r.nodes { if n.id == file { break true } } else { false }
     if !found {
         let root = extract_fallback(path, "", lang, indexed_at)
         let node = root.nodes[0].clone()
         node.end_line = bloodcodegraph.model.LineIndex.new(source).file_line_count()
-        let _ = try r.nodes.insert(0, node)
+        r.nodes.insert(0, node) catch { std.NotFound {} => return r }
     }
     supplement_fallback(mut r, path, source, lang, indexed_at)
     for i in 0..r.unresolved_references.len() {

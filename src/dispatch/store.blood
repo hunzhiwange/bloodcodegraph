@@ -426,7 +426,7 @@ priv fn vue_expand(config: VueConfig, modules: Map<str,VueConfig>, prefix: str, 
             collection: item.collection.clone(), id: item.id.clone() })
     }
     for link in config.modules {
-        let .Some(child) = modules.get_cloned(link.binding) else { continue }
+        let .Some(child) = modules.get_view(link.binding) else { continue }
         let ns = "$prefix${link.prefix}"
         if child.namespaced { ns.push("${link.name}/") }
         vue_expand(child,modules,ns,depth+1,mut members)

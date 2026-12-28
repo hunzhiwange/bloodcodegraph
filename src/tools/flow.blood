@@ -446,14 +446,12 @@ pub fn scan_dynamic_dispatch(body: str, language: str, first: u64) -> Vec<Bounda
                 },
                 _ => {}
             }
-            let duplicate = false
-            for i in 0..out.len() {
+            let duplicate = for i in 0..out.len() {
                 if out[i].form == form && out[i].key == key {
                     out[i].more_sites += 1
-                    duplicate = true
-                    break
+                    break true
                 }
-            }
+            } else { false }
             if duplicate { continue }
             let line = bloodcodegraph.model.line_number_at_byte(source,span.lo)
             let raw = source.split("\n")[line-1].trim().clone()

@@ -28,6 +28,7 @@ pub fn FrameworkRegistry.reset_defaults(mut registry: FrameworkRegistry) {
 }
 
 // Dispatch by implementation key, independent of the public registration name.
+@derive(Copy)
 priv enum Family { Rails, Server, Client, PyWeb, Spring, Backend, Apple, Mobile, Unknown }
 
 priv fn family(key: str) -> Family {

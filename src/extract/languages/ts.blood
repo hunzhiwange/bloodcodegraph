@@ -164,11 +164,10 @@ priv fn ts_contracts(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree
             if tree.kind(arg) != "literal_type" { continue }
             let name = declaration_name(tree.text(arg))
             if name.is_empty() || std.text.is_ascii_digit(name.byte(0)) { continue }
-            let valid = true
-            for i in 0..name.len() {
+            let valid = for i in 0..name.len() {
                 let b = name.byte(i)
-                if !std.text.is_ascii_alnum(b) && b != 95 && b != 36 { valid = false; break }
-            }
+                if !std.text.is_ascii_alnum(b) && b != 95 && b != 36 { break false }
+            } else { true }
             if !valid { continue }
             let signature = ""
             let length: u64 = 0
@@ -403,7 +402,7 @@ priv fn ts_register(mut state: TsState, tree: bloodcodegraph.syntax.Tree, root: 
     }
     let candidates: Vec<TsHook> = []
     for call in module.calls {
-        let .Some(factory) = module.factories.get_cloned(ts_text(tree, call, "function")) else { continue }
+        let .Some(factory) = module.factories.get_view(ts_text(tree, call, "function")) else { continue }
         let .Some(args) = tree.field(call, "arguments") else { continue }
         if factory == "createApi" {
             ts_api(mut candidates, module, tree, call, args)
@@ -416,14 +415,12 @@ priv fn ts_register(mut state: TsState, tree: bloodcodegraph.syntax.Tree, root: 
     for config in configs { ts_vue(mut state, module, tree, config) }
     for hook in candidates {
         let span = tree.range(hook.callback)
-        let ambiguous = false
-        for other in candidates {
+        let ambiguous = for other in candidates {
             let pos = tree.range(other.callback)
             if other.endpoint == hook.endpoint && pos.start_row == span.start_row && pos.start_byte != span.start_byte {
-                ambiguous = true
-                break
+                break true
             }
-        }
+        } else { false }
         if ambiguous { continue }
         ts_action(mut state, tree, hook.callback, TsAction { name: hook.endpoint.clone(), endpoint: true })
         state.hooks.push(hook.clone())

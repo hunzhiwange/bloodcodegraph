@@ -178,8 +178,7 @@ priv fn watch_project(mut g: bloodcodegraph.api.CodeGraph, args: CliArgs, p: Ind
     defer g.unwatch()
     let root = g.get_project_root()
     let t = bloodcodegraph.watch.watch_timing()
-    if args.numbers.contains("--debounce-ms") {
-        let ms = args.numbers.get("--debounce-ms") ?? t.debounce_ms
+    if (try args.numbers.get("--debounce-ms")) is .Ok(ms) {
         t.debounce_ms = ms
         let limit = bloodcodegraph.watch.parse_debounce_env(std.sys.Env.var("BLOODCODEGRAPH_WATCH_MAX_DEBOUNCE_MS") ?? "") ?? ms * 5
         t.max_debounce_ms = std.num.clamp(limit, ms, 60000)

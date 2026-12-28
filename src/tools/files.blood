@@ -112,8 +112,8 @@ priv fn tree_files(rows: Vec<bloodcodegraph.model.FileRecord>, include: bool, de
             parent = child
         }
     }
-    for i in 0..dirs.len() {
-        dirs[i].sort_by({ a, b =>
+    for dir in mut dirs {
+        dir.sort_by({ a, b =>
             if a.directory && !b.directory { return .Less }
             if b.directory && !a.directory { return .Greater }
             std.text.cmp(a.name, b.name)

@@ -304,13 +304,11 @@ priv fn go_implementations(index: GoIndex, methods: GoMethods, mut result: GoDis
             if count >= MAX_CALLBACKS_PER_CHANNEL { break }
             if (index.packages.get(owner.file_path) ?? "") != pkg || methods.invalid.contains(owner.id) { continue }
             let have = methods.sets.get(owner.id) ?? continue
-            let covers = true
-            for key in want.items_view() {
+            let covers = for key in want.items_view() {
                 if !have.contains(key) {
-                    covers = false
-                    break
+                    break false
                 }
-            }
+            } else { true }
             if !covers { continue }
             count += 1
             pairs.insert("${iface.id}>${owner.id}")
@@ -347,7 +345,7 @@ priv fn go_grpc(index: GoIndex, mut result: GoDispatch) {
             if parts[0].starts_with("Unimplemented") && !m.name.starts_with("mustEmbed") &&
                 !m.name.starts_with("testEmbedded") { stubs.push(m.clone()) }
         } else if !parts[0].starts_with("Unimplemented") {
-            if targets.get_cloned(m.name) is .Some(prev) {
+            if targets.get_view(m.name) is .Some(prev) {
                 if prev.file_path != m.file_path || prev.qualified_name != m.qualified_name ||
                     prev.start_line != m.start_line || prev.end_line != m.end_line { ambiguous.insert(m.name.clone()) }
             } else { targets.insert(m.name.clone(), m.clone()) }

@@ -69,7 +69,7 @@ priv fn relation_group(g: bloodcodegraph.api.CodeGraph, kind: str, node: bloodco
     }
     rows.sort_by({ a, b => compare_nodes(a.node, b.node) })
     let total = rows.len()
-    while rows.len() > limit { let _ = try rows.pop() }
+    if rows.len() > limit { rows.truncate(limit) }
     RelationGroup { definition: node.clone(), total: total, rows: move rows }
 }
 

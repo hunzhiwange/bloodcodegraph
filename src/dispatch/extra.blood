@@ -302,14 +302,13 @@ priv fn remote_attributes(t: bloodcodegraph.syntax.Tree, nodes: Vec<bloodcodegra
             for n in nodes {
                 if n.kind == .File || !extra_position(t, block, n) { continue }
                 let values: Map<str, str> = Map.new()
-                let valid = true
-                for attr in extra_children(t, body, "attribute") {
+                let valid = for attr in extra_children(t, body, "attribute") {
                     let .Some(key) = extra_children(t, attr, "identifier").get_cloned(0) else { continue }
                     let .Some(expr) = extra_children(t, attr, "expression").get_cloned(0) else { continue }
                     let name = t.text(key)
-                    if values.get_cloned(name).is_some() { valid = false; break }
+                    if values.contains(name) { break false }
                     values.insert(move name, t.text(expr))
-                }
+                } else { true }
                 if valid { attrs.insert(n.id.clone(), move values) }
                 break
             }

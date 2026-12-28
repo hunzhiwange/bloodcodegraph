@@ -304,10 +304,9 @@ priv fn rank_order(a: SearchResult, b: SearchResult) -> std.Ordering {
 }
 
 priv fn rank_window(mut rows: Vec<SearchResult>, r: Ranking) {
-    for i in 0..rows.len() {
-        let node = rows[i].node
-        let bonus = kind_bonus(node.kind) + r.path_bonus(node.file_path) + r.name_bonus(node.name)
-        rows[i].score += bonus
+    for row in mut rows {
+        let bonus = kind_bonus(row.node.kind) + r.path_bonus(row.node.file_path) + r.name_bonus(row.node.name)
+        row.score += bonus
     }
     rows.sort_by({ a, b => rank_order(a, b) })
 }

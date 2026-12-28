@@ -35,8 +35,8 @@ priv fn explore_families(g: bloodcodegraph.api.CodeGraph, mut files: Vec<Explore
             }
         }
     }
-    for i in 0..files.len() {
-        files[i].skeleton = siblings.contains(files[i].path) && !unique.contains(files[i].path) && files[i].focused.is_empty()
+    for file in mut files {
+        file.skeleton = siblings.contains(file.path) && !unique.contains(file.path) && file.focused.is_empty()
     }
 }
 
@@ -142,16 +142,14 @@ priv fn statement_ranges(file: ExploreFile, source: str) -> Vec<Excerpt> needs {
                     headers.push(Excerpt { first: start, last: tree.range(body).start_row.to_u64()+1 })
                 }
             }
-            let found = false
-            for i in 0..tree.named_child_count(node) {
+            let found = for i in 0..tree.named_child_count(node) {
                 let .Some(child) = tree.named_child(node,i) else { continue }
                 let pos = tree.range(child)
                 if pos.start_row.to_u64()+1 <= a.line && pos.end_row.to_u64()+1 >= a.line {
                     node = child
-                    found = true
-                    break
+                    break true
                 }
-            }
+            } else { false }
             if !found { break }
         }
         spans.push(span)

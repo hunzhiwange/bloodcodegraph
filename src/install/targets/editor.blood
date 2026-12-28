@@ -8,10 +8,25 @@ pub struct EditorTarget {
     priv legacy: str = ""
 }
 
-// Inputs are supplied by the caller so detection and editing use the same environment.
-pub fn opencode_target(loc: Location, home: str, cwd: str, xdg_config_home: str, appdata: str) -> EditorTarget {
+// Resolve the active config separately from legacy APPDATA discovery.
+// Direct callers can still supply a raw XDG_CONFIG_HOME string.
+pub trait XdgRoot {
+    fn config_dir(root: Self, home: str) -> str
+}
+
+impl XdgRoot for str {
+    fn config_dir(root: str, home: str) -> str {
+        if root.is_empty() { std.path.join(home, ".config") } else { root.clone() }
+    }
+}
+
+impl XdgRoot for CopilotEnv {
+    fn config_dir(env: CopilotEnv, home: str) -> str { XdgRoot.config_dir(env.xdg_config_home, home) }
+}
+
+pub fn opencode_target<X: XdgRoot>(loc: Location, home: str, cwd: str, xdg_config_home: X, appdata: str) -> EditorTarget {
     if loc == .Local { return EditorTarget { id: .Opencode, loc, dir: cwd.clone() } }
-    let base = if xdg_config_home.is_empty() { std.path.join(home, ".config") } else { xdg_config_home.clone() }
+    let base = XdgRoot.config_dir(xdg_config_home, home)
     let legacy = if appdata.is_empty() { "" } else { std.path.join(appdata, "opencode") }
     EditorTarget { id: .Opencode, loc, dir: std.path.join(base, "opencode"), legacy }
 }

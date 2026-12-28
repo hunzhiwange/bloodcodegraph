@@ -61,6 +61,7 @@ pub struct SeqMetrics {
     pub after_trace: Option<Vec<str>>
 }
 
+@derive(Copy)
 pub struct BenchRun {
     pub duration: f64
     pub tools: u64

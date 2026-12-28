@@ -10,6 +10,7 @@ pub enum TaskInput { Query(str), Details(TaskInputDetails) }
 @derive(Copy, std.Eq)
 pub enum ContextFormat { Markdown, Json }
 
+@derive(Copy)
 pub struct BuildContextOptions {
     pub max_nodes: u64 = 20
     pub max_code_blocks: u64 = 5
@@ -21,7 +22,7 @@ pub struct BuildContextOptions {
     pub min_score: f64 = 0.3
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 @std.Json(rename_all: "camelCase")
 pub struct TaskContextStats {
     pub node_count: u64
@@ -81,7 +82,7 @@ pub fn CodeGraph.build_context_struct(g: CodeGraph, input: TaskInput, options: O
     -> TaskContext needs { std.sys.Fs, bloodcodegraph.db.Sqlite }
     fails { ProjectError, bloodcodegraph.db.SqlError } {
     let db = g.connection()?
-    let opt = options.clone() ?? BuildContextOptions {}
+    let opt = options ?? BuildContextOptions {}
     let q = task_query(input)
     // Use the fallible selector so the facade can distinguish errors from zero hits.
     let graph = ContextSubgraph {}

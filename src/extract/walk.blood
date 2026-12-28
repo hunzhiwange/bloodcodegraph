@@ -114,6 +114,7 @@ priv fn package_scope(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tre
     }
 }
 
+@derive(Copy)
 priv struct WalkFrame { priv node: bloodcodegraph.syntax.Node, priv depth: u64 }
 
 pub struct TreeWalk {

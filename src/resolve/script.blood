@@ -266,10 +266,9 @@ priv fn ScriptIndex.follow(mut index: ScriptIndex, mut ctx: ResolutionContext, f
     let key = "$file::$name"
     if stack.contains(key) { return ScriptResolution { reason: .Cycle } }
     if stack.len() > 8 { return ScriptResolution { reason: .DepthLimit } }
-    stack.push(key.clone())
-    let hit = index.lookup(mut ctx, file, name, mut stack)?
-    let _ = try stack.pop()
-    move hit
+    stack.push(move key)
+    defer { let _ = stack.try_pop() }
+    index.lookup(mut ctx, file, name, mut stack)?
 }
 
 priv fn ScriptIndex.lookup(mut index: ScriptIndex, mut ctx: ResolutionContext, file: str, name: str,

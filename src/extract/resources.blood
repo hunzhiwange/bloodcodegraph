@@ -46,7 +46,7 @@ pub fn extract_dfm(path: str, source: str) -> bloodcodegraph.model.ExtractionRes
             continue
         }
         if text == "end" {
-            if stack.len() > 1 { let _ = try stack.pop() }
+            if stack.len() > 1 { let _ = stack.try_pop() }
             continue
         }
         let line = i + 1

@@ -1,5 +1,6 @@
 namespace bloodcodegraph.daemon
 
+@derive(Copy)
 pub struct ServerOptions {
     pub idle_ms: u64 = 300000
     pub max_idle_ms: u64 = 1800000
@@ -54,7 +55,7 @@ priv fn bind_server(root: str, home: str, directory: str, options: ServerOptions
     let owner = daemon_record(root, listener.info)
     register_daemon(registry_dir(home), owner)?
     let now = std.sys.Clock.now()
-    Server { listener: move listener, owner, home: home.clone(), directory: directory.clone(), options: options.clone(),
+    Server { listener: move listener, owner, home: home.clone(), directory: directory.clone(), options,
         clients: Vec.new_linear<Client>(), pool: bloodcodegraph.mcp.WatchRegistry.new(), last: now, swept: now }
 }
 
@@ -68,8 +69,8 @@ priv fn server_close(move s: Server) needs { std.sys.Net, std.sys.Fs } {
     let Server { listener, owner, home, clients, pool, .. } = move s
     for c in move clients { c.close(mut pool) }
     pool.destroy()
-    let _ = try deregister_daemon(registry_dir(home), owner)
-    listener.close()
+    defer listener.close()
+    deregister_daemon(registry_dir(home), owner) catch { std.sys.IoError { .. } => return }
 }
 
 priv fn server_admit(mut s: Server)
@@ -87,6 +88,7 @@ priv fn server_admit(mut s: Server)
     s.last = std.sys.Clock.now()
 }
 
+@derive(Copy)
 priv enum Progress { Worked, Stop }
 
 priv fn Client.dispatch(mut c: Client, mut pool: bloodcodegraph.mcp.WatchRegistry, event: bloodcodegraph.mcp.WireEvent)

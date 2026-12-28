@@ -1,5 +1,6 @@
 namespace bloodcodegraph.index
 
+@derive(Copy)
 pub struct StoredCounts {
     pub nodes: u64
     pub edges: u64

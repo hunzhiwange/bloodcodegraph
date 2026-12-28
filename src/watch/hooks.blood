@@ -90,6 +90,7 @@ priv fn stage_hook(staged: std.sys.AtomicFile, body: str) needs { std.sys.Fs } f
     }
 }
 
+@derive(Copy)
 priv enum HookAction { Install, Remove, Detect }
 
 priv fn change_hook(file: str, action: HookAction) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {

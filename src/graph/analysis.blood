@@ -10,6 +10,7 @@ pub struct Context {
     pub imports: Vec<bloodcodegraph.model.Node> = []
 }
 
+@derive(Copy)
 pub struct NodeMetrics {
     pub incoming_edge_count: u64 = 0
     pub outgoing_edge_count: u64 = 0
@@ -236,13 +237,11 @@ pub fn find_dead_code(db: bloodcodegraph.db.Connection, kinds: Option<Vec<bloodc
     for kind in selected {
         for n in db.get_nodes_by_kind(kind)? {
             if n.is_exported ?? false { continue }
-            let used = false
-            for e in db.get_incoming_edges(n.id, .None)? {
+            let used = for e in db.get_incoming_edges(n.id, .None)? {
                 if e.kind != .Contains {
-                    used = true
-                    break
+                    break true
                 }
-            }
+            } else { false }
             if !used { out.push(n.clone()) }
         }
     }

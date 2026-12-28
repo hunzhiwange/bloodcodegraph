@@ -75,14 +75,14 @@ pub fn list_daemons(dir: str, prune: bool) -> Vec<DaemonRecord> needs { std.sys.
             let guard = std.sys.Fs.lock_path(path) catch { std.sys.IoError { .. } => continue }
             defer guard.release()
             let current = read_record(path) catch { std.sys.IoError { .. } => continue }
-            if current == snapshot { let _ = try std.sys.Fs.remove(path) }
+            if current == snapshot { std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => continue } }
         }
     }
     order_records(mut rows)
     rows
 }
 
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub enum StopOutcome { Term, Kill, NotRunning, NoDaemon, Refused }
 
 pub struct StopResult {
@@ -149,13 +149,14 @@ pub fn stop_registered(dir: str, rec: DaemonRecord, raw: str)
         if encode_lock_info(now) != encode_lock_info(info) { return result }
     }
     if !bloodcodegraph.mcp.process_alive(rec.pid.to_u64()) {
-        let _ = try retire_dead(paths, info)
+        // A failed endpoint cleanup must not prevent retiring the registry record.
+        retire_dead(paths, info) ?? ()
         result.outcome = .NotRunning
     } else {
         request_exit(paths, rec, info) catch { std.sys.IoError { .. } => return result }
         result.outcome = .Term
     }
-    let _ = try deregister_daemon(dir, rec)
+    deregister_daemon(dir, rec) catch { std.sys.IoError { .. } => return result }
     result
 }
 
@@ -178,7 +179,7 @@ pub fn stop_all_daemons(dir: str, raw: str) -> Vec<StopResult>
     results
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 pub struct ClientPeerPids {
     @std.Json(rename: "bloodcodegraph_client") pub marker: u32
     pub pid: Option<u32> = .None
