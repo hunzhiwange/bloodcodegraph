@@ -1,0 +1,157 @@
+namespace bloodcodegraph.mcp
+
+pub const PROTOCOL_VERSION: str = "2024-11-05"
+
+@derive(std.Json)
+pub struct ServerInfo {
+    pub name: str = "bloodcodegraph"
+    pub version: str = bloodcodegraph.VERSION
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct InitializeResult {
+    pub protocol_version: str = PROTOCOL_VERSION
+    pub capabilities: std.json.Value
+    pub server_info: ServerInfo = ServerInfo {}
+    pub instructions: str
+}
+
+pub fn initialize_result(indexed: bool) -> InitializeResult {
+    let capabilities = std.json.object()
+    capabilities.push("tools", std.json.object().finish())
+    InitializeResult {
+        capabilities: capabilities.finish(),
+        instructions: server_instructions(indexed)
+    }
+}
+
+pub fn unknown_request(method: str) -> jsonrpc.RpcError {
+    jsonrpc.RpcError.method_not_found_name(method)
+}
+
+/// The caller owns the graph. No framing, root discovery or connection state here.
+priv fn run_tool(g: bloodcodegraph.api.CodeGraph, tool: str, args: std.json.Value,
+                 history: ExploreSessionState, notices: bloodcodegraph.tools.StatusNotices)
+    -> ToolResult needs { std.sys.Env, std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+    match tool {
+        "search" => bloodcodegraph.tools.search(g, args).result,
+        "files" => bloodcodegraph.tools.files(g, args).result,
+        "node" => bloodcodegraph.tools.node(g, args),
+        "explore" => bloodcodegraph.tools.explore_in_session(g, args, history),
+        "status" => bloodcodegraph.tools.status(g, notices),
+        "callers" => bloodcodegraph.tools.callers(g, args).result,
+        "callees" => bloodcodegraph.tools.callees(g, args).result,
+        "impact" => bloodcodegraph.tools.impact(g, args).result,
+        _ => error_result("Unknown tool: $tool"),
+    }
+}
+
+/// CLI calls use the selected graph independently of MCP discovery and client permissions.
+pub fn execute_for_cli(g: bloodcodegraph.api.CodeGraph, name: str, args: std.json.Value, home: str)
+    -> ToolResult needs { std.sys.Env, std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+    if ToolCatalog.library("").validate(name, args, home) is .Some(err) { return err }
+    run_tool(g, short_tool_name(name), args, ExploreSessionState.new(), bloodcodegraph.tools.StatusNotices {})
+}
+
+pub struct MCPSession {
+    priv root: str
+    priv home: str
+    priv directory: str
+    priv catalog: ToolCatalog
+    priv closed: bool = false
+    priv history: ExploreSessionState
+}
+
+pub fn MCPSession.new(root: str, home: str, directory: str, catalog: ToolCatalog) -> MCPSession {
+    MCPSession {
+        root: root.clone(), home: home.clone(), directory: directory.clone(),
+        catalog: catalog.clone(), history: ExploreSessionState.new()
+    }
+}
+
+pub fn MCPSession.initialize(mut s: MCPSession, params: std.json.Value) -> InitializeResult needs { std.sys.Fs } {
+    if s.closed { return initialize_result(false) }
+    let uri = (params.get("rootUri") ?? std.json.Value.Null).as_str() ?? ""
+    s.root = file_uri_to_path(uri) ?? first_folder(params, "workspaceFolders") ?? s.root.clone()
+    let indexed = bloodcodegraph.project.validate_project_path(s.root, s.home) is .Ready
+        && bloodcodegraph.api.CodeGraph.is_initialized(s.root, s.directory)
+    initialize_result(indexed)
+}
+
+pub fn MCPSession.list_tools(s: MCPSession) -> Vec<ToolDefinition> {
+    if s.closed { return [] }
+    s.catalog.list(.None)
+}
+
+pub fn MCPSession.close(mut s: MCPSession) {
+    s.closed = true
+    s.root = ""
+    s.history = ExploreSessionState.new()
+}
+
+priv fn refresh_notice(mut history: ExploreSessionState, g: bloodcodegraph.api.CodeGraph, root: str, mut result: ToolResult)
+    needs { bloodcodegraph.db.Sqlite } {
+    if history.warned_indexes.contains(root) { return }
+    let db = g.connection() catch { _ => return }
+    let rows = db.graph_strings("SELECT value FROM project_metadata WHERE key='indexed_with_extraction_version'") catch { _ => return }
+    if rows.is_empty() { return }
+    let version = std.num.parse_u64(rows[0]) catch { _ => return }
+    if !bloodcodegraph.api.is_outdated(.Some(version)) { return }
+    result.prepend_text_notice("Refresh notice: this index was built with extraction engine $version; the running engine is ${bloodcodegraph.api.EXTRACTION_VERSION}. The user may choose to run `bloodcodegraph index` to refresh it; do not rebuild automatically.")
+    let _ = history.warned_indexes.insert(root.clone())
+}
+
+pub fn MCPSession.validate(s: MCPSession, name: str, args: std.json.Value) -> Option<ToolResult> needs { std.sys.Fs } {
+    if s.closed { return .Some(error_result("Session closed")) }
+    s.catalog.validate(name, args, s.home)
+}
+
+priv fn MCPSession.dispatch_tool(mut s: MCPSession, g: bloodcodegraph.api.CodeGraph, name: str,
+                                 args: std.json.Value, notices: bloodcodegraph.tools.StatusNotices)
+    -> ToolResult needs { std.sys.Env, std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+    let tool = short_tool_name(name)
+    let result = run_tool(g, tool, args, s.history, notices)
+    if result.is_error == .Some(true) { return result }
+    let root = g.get_project_root()
+    refresh_notice(mut s.history, g, root, mut result)
+    if tool == "explore" && !result.content.is_empty() {
+        s.history.record_response(root, result.content[0].text)
+    }
+    result
+}
+
+/// For engines that already routed the request and own the selected connection.
+pub fn MCPSession.execute_on(mut s: MCPSession, g: bloodcodegraph.api.CodeGraph, name: str,
+                             args: std.json.Value, notices: bloodcodegraph.tools.StatusNotices)
+    -> ToolResult needs { std.sys.Env, std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+    if s.validate(name, args) is .Some(err) { return err }
+    s.dispatch_tool(g, name, args, notices)
+}
+
+/// Recheck the index on every call so an external init works without reconnecting.
+/// A per-call projectPath never changes the default or falls back to its graph.
+pub fn MCPSession.execute_tool(mut s: MCPSession, name: str, args: std.json.Value)
+    -> ToolResult needs { std.sys.Env, std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+    if s.validate(name, args) is .Some(err) { return err }
+    let requested = (args.get("projectPath") ?? std.json.Value.Null).as_str()
+    let path = requested ?? s.root.clone()
+    if path.is_empty() || path.contains("\x00") { return error_result("Invalid project path") }
+    let selected = match bloodcodegraph.project.validate_project_path(path, s.home) {
+        .Ready(real) => bloodcodegraph.project.select_project(real, .Some("."), s.directory),
+        .Sensitive => return error_result("Refusing to operate on sensitive directory: $path"),
+        _ => bloodcodegraph.project.PathResult.Unindexed,
+    }
+    if selected is .Unindexed {
+        if requested.is_some() { return text_result(unindexed_project_path_message(path)) }
+        return text_result(not_indexed_message(.Some(path.clone())))
+    }
+    let .Ready(root) = selected else {
+        return path_result(selected, path) ?? error_result("Invalid project path")
+    }
+    let g = bloodcodegraph.api.CodeGraph.open_read_only(root, s.directory) catch {
+        _ => return error_result("Failed to open BloodCodeGraph index")
+    }
+    defer g.destroy()
+    s.dispatch_tool(g, name, args, bloodcodegraph.tools.StatusNotices {})
+}

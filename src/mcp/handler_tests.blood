@@ -1,0 +1,119 @@
+namespace bloodcodegraph.mcp
+
+test "library lists four tools and dispatches all eight against one database" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let g = bloodcodegraph.api.CodeGraph.init_sync(tmp.path(), "")?
+        defer g.destroy()
+        g.connection()?.exec(r#"
+            INSERT INTO files VALUES ('main.ts','a','typescript',1,1,NULL,2,2,NULL);
+            INSERT INTO nodes(id,kind,name,qualified_name,file_path,language,start_line,end_line,start_column,end_column,updated_at) VALUES
+            ('a','function','entry','entry','main.ts','typescript',1,1,0,1,1),
+            ('b','function','finish','finish','main.ts','typescript',2,2,0,1,1);
+            INSERT INTO edges(source,target,kind,line) VALUES ('a','b','calls',1);
+        "#)?
+        std.sys.write_text("${tmp.path()}/main.ts", "function entry(){ finish(); }\nfunction finish(){ return 42; }")?
+        let s = MCPSession.new(tmp.path(), "", "", ToolCatalog.library(""))
+        let init = s.initialize(std.json.Value.Null)
+        assert init.instructions == SERVER_INSTRUCTIONS
+        assert std.json.encode(init).contains(r#""protocolVersion":"2024-11-05""#)
+        assert std.json.encode(init).contains(r#""capabilities":{"tools":{}}"#)
+        assert s.list_tools().len() == 4
+        let args = std.json.Value.parse(r#"{"query":"entry","symbol":"entry"}"#)?
+        let checks = ["Found 1 result(s) for `entry`", "## entry (function)", "function entry()", "main.ts",
+                      "Indexed: 1 files, 2 nodes, 1 edges", "## Callees for `entry`", "## Impact for `entry`"]
+        let names = ["search","node","explore","files","status","callees","impact"]
+        for i in 0..names.len() {
+            let result = s.execute_tool("bloodcodegraph_${names[i]}", args)
+            assert result.is_error.is_none()
+            assert result.content[0].text.contains(checks[i])
+        }
+        let callers = s.execute_tool("bloodcodegraph_callers", std.json.Value.parse(r#"{"symbol":"finish"}"#)?)
+        assert callers.is_error.is_none() && callers.content[0].text.contains("entry")
+        assert s.history.projects.len() == 1
+        let notices = bloodcodegraph.tools.StatusNotices { degraded: .Some("offline") }
+        assert s.execute_on(g, "status", std.json.Value.Null, notices).content[0].text.contains("offline")
+        assert s.execute_tool("unknown", args).content[0].text == "Error: Unknown tool: unknown"
+        let err = unknown_request("bogus")
+        assert err.code == jsonrpc.ERR_METHOD_NOT_FOUND && err.message == "Method not found: bogus"
+        s.close()
+        s.close()
+        assert s.history.projects.is_empty() && s.list_tools().is_empty()
+        assert s.execute_tool("search", args).is_error == .Some(true)
+    }
+}
+
+priv fn handler_args(path: str) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("projectPath", .Str(path.clone()))
+    obj.push("query", .Str("entry"))
+    obj.finish()
+}
+
+test "disabled and invalid requests precede discovery and unindexed guidance never creates a database" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let s = MCPSession.new(tmp.path(), "", "", ToolCatalog.library("search"))
+        assert s.initialize(std.json.Value.Null).instructions == SERVER_INSTRUCTIONS_UNINDEXED
+        let disabled = s.execute_tool("explore", handler_args("/etc"))
+        assert disabled.is_error == .Some(true)
+        assert disabled.content[0].text == "Error: Tool explore is disabled via BLOODCODEGRAPH_MCP_TOOLS"
+        assert s.execute_tool("search", std.json.Value.Null).is_error == .Some(true)
+        assert s.execute_tool("search", handler_args("/etc")).is_error == .Some(true)
+        let args = std.json.Value.parse(r#"{"query":"entry"}"#)?
+        let missing = s.execute_tool("search", args)
+        assert missing.is_error.is_none() && missing.content[0].text.contains("No BloodCodeGraph project")
+        assert !std.sys.Fs.exists("${tmp.path()}/.bloodcodegraph")?
+        let g = bloodcodegraph.api.CodeGraph.init_sync(tmp.path(), "")?
+        defer g.destroy()
+        assert s.execute_tool("query", args).content[0].text == "No results found for `entry`"
+        assert s.history.projects.is_empty() && s.history.warned_indexes.is_empty()
+        assert execute_for_cli(g, "status", std.json.Value.Null, "").content[0].text.contains("BloodCodeGraph Status")
+    }
+}
+
+test "client permissions, root overrides, refresh warnings and explore history are isolated" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let a = std.r#test.TempDir.new()?
+        defer a.close_quiet()
+        let b = std.r#test.TempDir.new()?
+        defer b.close_quiet()
+        let first = bloodcodegraph.api.CodeGraph.init_sync(a.path(), "")?
+        defer first.destroy()
+        first.connection()?.exec("INSERT INTO project_metadata VALUES('indexed_with_extraction_version','28',1)")?
+        let x = MCPSession.new(b.path(), "", "", ToolCatalog.library("explore"))
+        let y = MCPSession.new(b.path(), "", "", ToolCatalog.library("search,files"))
+        let params = std.json.object()
+        params.push("rootUri", .Str("file://${a.path()}"))
+        assert x.initialize(params.finish()).instructions == SERVER_INSTRUCTIONS
+        assert y.initialize(std.json.Value.Null).instructions == SERVER_INSTRUCTIONS_UNINDEXED
+        assert x.list_tools().len() == 1 && x.list_tools()[0].name == "bloodcodegraph_explore"
+        assert y.list_tools().len() == 2 && y.list_tools()[1].name == "bloodcodegraph_files"
+        let query = std.json.Value.parse(r#"{"query":"entry"}"#)?
+        let other = handler_args(b.path())
+        let missing = x.execute_tool("explore", other)
+        assert missing.is_error.is_none() && missing.content[0].text.contains("isn't indexed")
+        assert x.history.projects.is_empty() && !std.sys.Fs.exists("${b.path()}/.bloodcodegraph")?
+        assert y.execute_tool("explore", handler_args(a.path())).is_error == .Some(true)
+        assert y.history.projects.is_empty() && y.history.warned_indexes.is_empty()
+        let second = bloodcodegraph.api.CodeGraph.init_sync(b.path(), "")?
+        defer second.destroy()
+        second.connection()?.exec("INSERT INTO files VALUES ('only-b.ts','b','typescript',1,1,NULL,1,0,NULL)")?
+        assert y.execute_tool("files", query).content[0].text.contains("only-b.ts")
+        let across = y.execute_tool("files", handler_args(a.path()))
+        assert across.content[0].text.starts_with("Refresh notice:") && !across.content[0].text.contains("only-b.ts")
+        assert y.execute_tool("files", query).content[0].text.contains("only-b.ts")
+        assert x.execute_tool("explore", query).content[0].text.starts_with("Refresh notice:")
+        assert !x.execute_tool("explore", other).content[0].text.contains("Refresh notice:")
+        assert !x.execute_tool("explore", query).content[0].text.contains("Refresh notice:")
+        assert !y.execute_tool("search", handler_args(a.path())).content[0].text.starts_with("Refresh notice:")
+        assert !y.execute_tool("search", query).content[0].text.contains("Refresh notice:")
+        assert x.history.projects.len() == 2 && y.history.projects.is_empty()
+        let .Some(state) = x.history.projects.get_view(first.get_project_root()) else { assert false; return }
+        assert state.call_count == 2
+        x.close()
+        assert y.history.warned_indexes.len() == 1 && y.list_tools().len() == 2
+    }
+}
