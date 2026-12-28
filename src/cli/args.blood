@@ -1,0 +1,137 @@
+namespace bloodcodegraph.cli
+
+// Option keys always use the long spelling. Leave I/O and defaults to the handler.
+pub struct CliArgs {
+    pub command: str
+    pub path: Option<str>
+    pub positionals: Vec<str>
+    pub flags: Vec<str>
+    pub values: Map<str, str>
+    pub numbers: Map<str, u64>
+}
+
+pub enum CliResult {
+    Help { text: str }
+    Error { message: str }
+    Delegate { argv: Vec<str> }
+    Run { args: CliArgs }
+}
+
+priv fn empty_args(command: str) -> CliArgs {
+    CliArgs { command: command.clone(), path: .None, positionals: [], flags: [], values: Map.new(), numbers: Map.new() }
+}
+
+priv fn lookup_option(cmd: CliCommand, key: str) -> Option<CliOption> {
+    for option in cmd.options {
+        if key == option.name || key == option.short { return .Some(option.clone()) }
+    }
+    .None
+}
+
+priv fn unsigned_value(raw: str) -> Option<u64> {
+    let number = try { std.num.parse_u64(raw)? } catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    .Some(number)
+}
+
+priv fn parse_options(cmd: CliCommand, argv: Vec<str>) -> CliResult {
+    let args = empty_args(cmd.name)
+    let i: u64 = 1
+    while i < argv.len() {
+        let token = argv[i]
+        i += 1
+        if !token.starts_with("-") {
+            args.positionals.push(token.clone())
+            continue
+        }
+        let split = token.find("=") ?? token.len()
+        let key = token[0..split].clone()
+        let .Some(option) = lookup_option(cmd, key) else {
+            return .Error("unknown option '$key' for ${cmd.name}")
+        }
+        let name = option.name
+        if option.parameter.is_empty() {
+            if split < token.len() { return .Error("unexpected value for $name") }
+            args.flags.push(name.clone())
+            continue
+        }
+        let raw = ""
+        if split < token.len() {
+            raw = token[split + 1..token.len()].clone()
+        } else {
+            if i == argv.len() || argv[i].starts_with("-") {
+                if name == "--path" { return .Error("Missing project path after -p/--path") }
+                return .Error("missing value for $name")
+            }
+            raw = argv[i].clone()
+            i += 1
+        }
+        if name == "--path" {
+            if args.path.is_some() { return .Error("Specify only one project path") }
+            if raw.trim().is_empty() { return .Error("Project path cannot be empty") }
+            args.path = .Some(move raw)
+        } else if option.parameter == "<number>" {
+            let number = unsigned_value(raw)
+            if name == "--debounce-ms" && ((number ?? 0) < 100 || (number ?? 0) > 60000) {
+                return .Error("invalid --debounce-ms value `$raw`; expected an integer between 100 and 60000")
+            }
+            let .Some(n) = number else { return .Error("invalid $name value '$raw'") }
+            if !args.numbers.contains(name) { args.numbers.insert(name.clone(), n) }
+        } else if !args.values.contains(name) {
+            args.values.insert(name.clone(), move raw)
+        }
+    }
+    if cmd.operands == "[path]" && !args.positionals.is_empty() {
+        if args.positionals.len() > 1 || args.path.is_some() { return .Error("Specify only one project path") }
+        if args.positionals[0].trim().is_empty() { return .Error("Project path cannot be empty") }
+        args.path = args.positionals.get_cloned(0)
+        args.positionals.clear()
+    }
+    if cmd.name == "explore" {
+        let limit = args.numbers.remove("--limit")
+        if !args.numbers.contains("--max-files") {
+            if limit is .Some(n) { args.numbers.insert("--max-files", n) }
+        }
+    }
+    .Run(move args)
+}
+
+// Only pass commands with installed handlers. Development subtrees own their raw argv.
+pub fn parse_cli(argv: Vec<str>, enabled: Vec<str>) -> CliResult {
+    let first = argv.get(0) ?? "help"
+    let help = argv.contains("-h") || argv.contains("--help")
+    if first == "help" && (argv.len() < 2 || help) { return .Help(render_help(enabled)) }
+    let name = if first == "help" { argv[1].clone() } else { first.clone() }
+    let version = first == "version" || first == "--version" || first == "-version" ||
+        first == "-V" || first == "-v"
+    if !help && enabled.contains("version") && version {
+        return .Run(empty_args("version"))
+    }
+    if enabled.contains(name) {
+        for cmd in command_specs() {
+            if cmd.name != name { continue }
+            if first == "agent-eval" || first == "add-lang" { return .Delegate(argv.clone()) }
+            if help || first == "help" { return .Help(render_command_help(cmd)) }
+            return parse_options(cmd, argv)
+        }
+    }
+    if help { return .Help(render_help(enabled)) }
+    .Error("unknown command '$name'")
+}
+
+pub fn resolve_project(args: CliArgs, start: str, raw: str) -> bloodcodegraph.project.PathResult needs { std.sys.Fs } {
+    bloodcodegraph.project.select_project(start, args.path, raw)
+}
+
+pub fn affected_files(args: CliArgs, stdin_text: str) -> Vec<str> {
+    let files = args.positionals.clone()
+    if args.flags.contains("--stdin") {
+        for line in stdin_text.lines() {
+            let file = line.trim()
+            if !file.is_empty() { files.push(move file) }
+        }
+    }
+    files
+}

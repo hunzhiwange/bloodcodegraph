@@ -1,0 +1,214 @@
+namespace bloodcodegraph.cli
+
+pub struct CliOption {
+    pub short: str
+    pub name: str
+    pub parameter: str
+    pub description: str
+}
+
+pub struct CliCommand {
+    pub name: str
+    pub operands: str
+    pub description: str
+    pub options: Vec<CliOption>
+    pub visible: bool
+}
+
+priv fn opt(move short: str, move name: str, move parameter: str, move description: str) -> CliOption {
+    CliOption { short, name, parameter, description }
+}
+
+priv fn spec(move name: str, move operands: str, move description: str, visible: bool, move options: Vec<CliOption>) -> CliCommand {
+    CliCommand { name, operands, description, visible, options }
+}
+
+// Keep the public order stable. Internal commands still have individual help.
+pub fn command_specs() -> Vec<CliCommand> {
+    [
+        spec("init", "[path]", "Initialize BloodCodeGraph in a project directory", true, [
+            opt("-p", "--path", "<path>", "Project path"),
+            opt("-i", "--index", "", "Build the initial index after initialization"),
+            opt("-f", "--force", "", "Initialize unsafe roots explicitly"),
+            opt("-v", "--verbose", "", "Show worker lifecycle and memory info"),
+            opt("-q", "--quiet", "", "Suppress progress output"),
+        ]),
+        spec("uninit", "[path]", "Remove BloodCodeGraph from a project (deletes .bloodcodegraph/ directory)", true, [
+            opt("-p", "--path", "<path>", "Project path"),
+            opt("-f", "--force", "", "Skip confirmation prompt"),
+        ]),
+        spec("index", "[path]", "Index all files in the project", true, [
+            opt("-p", "--path", "<path>", "Project path"),
+            opt("-f", "--force", "", "Index unsafe roots explicitly"),
+            opt("-q", "--quiet", "", "Suppress progress output"),
+            opt("-v", "--verbose", "", "Show worker lifecycle and memory info"),
+        ]),
+        spec("sync", "[path]", "Sync changes since last index", true, [
+            opt("-p", "--path", "<path>", "Project path"),
+            opt("-q", "--quiet", "", "Suppress output"),
+        ]),
+        spec("watch", "[path]", "Watch project files and auto-sync the index on changes", true, [
+            opt("-p", "--path", "<path>", "Project path"),
+            opt("-q", "--quiet", "", "Suppress progress output"),
+            opt("", "--debounce-ms", "<number>", "Delay before auto-sync after a file change (default: 2000)"),
+        ]),
+        spec("status", "[path]", "Show index status and statistics", true, [
+            opt("-p", "--path", "<path>", "Project path"),
+            opt("-j", "--json", "", "Output as JSON"),
+        ]),
+        spec("query", "<search>", "Search for symbols in the codebase", true, [
+            opt("-p", "--path", "<path>", "Project path"),
+            opt("-l", "--limit", "<number>", "Maximum results (default: 10)"),
+            opt("-k", "--kind", "<kind>", "Filter by node kind"),
+            opt("-j", "--json", "", "Output as JSON"),
+        ]),
+        spec("explore", "<query...>", "Explore relevant symbols' source plus call paths", true, [
+            opt("-p", "--path", "<path>", "Project path"),
+            opt("", "--max-files", "<number>", "Maximum source files"),
+            opt("-j", "--json", "", "Output as JSON"),
+            opt("", "--limit", "<number>", "Alias for --max-files"),
+        ]),
+        spec("node", "<name>", "Show one symbol or file with line numbers", true, [
+            opt("-p", "--path", "<path>", "Project path"),
+            opt("-f", "--file", "<file>", "File mode or disambiguation file"),
+            opt("", "--offset", "<number>", "File mode start line"),
+            opt("", "--line", "<number>", "Select the definition at or near this line"),
+            opt("", "--limit", "<number>", "File mode line limit"),
+            opt("", "--symbols-only", "", "File mode symbol map only"),
+            opt("-j", "--json", "", "Output as JSON"),
+        ]),
+        spec("files", "", "Show project file structure from the index", true, [
+            opt("-p", "--path", "<path>", "Project path"),
+            opt("-f", "--filter", "<dir>", "Filter to directory"),
+            opt("", "--pattern", "<glob>", "Filter by glob"),
+            opt("", "--format", "<format>", "tree, flat, grouped (default: tree)"),
+            opt("", "--max-depth", "<number>", "Maximum tree depth"),
+            opt("", "--no-metadata", "", "Hide file metadata"),
+            opt("-j", "--json", "", "Output as JSON"),
+        ]),
+        spec("serve", "[path]", "Start BloodCodeGraph as an MCP server for AI assistants", false, [
+            opt("-p", "--path", "<path>", "Project path"),
+            opt("", "--mcp", "", "Run stdio MCP transport"),
+            opt("", "--no-watch", "", "Disable file watcher"),
+        ]),
+        spec("unlock", "[path]", "Remove a stale lock file that is blocking indexing", true, [
+            opt("-p", "--path", "<path>", "Project path"),
+        ]),
+        spec("callers", "<symbol>", "Find all functions/methods that call a specific symbol", true, [
+            opt("-p", "--path", "<path>", "Project path"),
+            opt("-f", "--file", "<file>", "Narrow to definition in file"),
+            opt("-l", "--limit", "<number>", "Maximum results (default: 20)"),
+            opt("-j", "--json", "", "Output as JSON"),
+        ]),
+        spec("callees", "<symbol>", "Find all functions/methods that a specific symbol calls", true, [
+            opt("-p", "--path", "<path>", "Project path"),
+            opt("-f", "--file", "<file>", "Narrow to definition in file"),
+            opt("-l", "--limit", "<number>", "Maximum results (default: 20)"),
+            opt("-j", "--json", "", "Output as JSON"),
+        ]),
+        spec("impact", "<symbol>", "Analyze what code is affected by changing a symbol", true, [
+            opt("-p", "--path", "<path>", "Project path"),
+            opt("-f", "--file", "<file>", "Narrow to definition in file"),
+            opt("-d", "--depth", "<number>", "Traversal depth (default: 2)"),
+            opt("-j", "--json", "", "Output as JSON"),
+            opt("-l", "--limit", "<number>", "Maximum results (default: 50)"),
+        ]),
+        spec("affected", "[files...]", "Find test files affected by changed source files", true, [
+            opt("-p", "--path", "<path>", "Project path"),
+            opt("", "--stdin", "", "Read file list from stdin"),
+            opt("-d", "--depth", "<number>", "Traversal depth (default: 5)"),
+            opt("-f", "--filter", "<glob>", "Custom test glob"),
+            opt("-j", "--json", "", "Output as JSON"),
+            opt("-q", "--quiet", "", "Only output file paths"),
+        ]),
+        spec("install", "", "Install BloodCodeGraph MCP server into one or more agents (Claude Code, Cursor, Codex CLI, opencode, Hermes Agent)", true, [
+            opt("-t", "--target", "<ids>", "Target agents"),
+            opt("-l", "--location", "<where>", "global or local"),
+            opt("-y", "--yes", "", "Use non-interactive defaults"),
+            opt("", "--no-permissions", "", "Skip auto-allow permissions"),
+            opt("", "--print-config", "<id>", "Print config snippet only"),
+        ]),
+        spec("uninstall", "", "Remove BloodCodeGraph from your agents (Claude Code, Cursor, Codex CLI, opencode, Hermes Agent)", true, [
+            opt("-t", "--target", "<ids>", "Target agents (default: all)"),
+            opt("-l", "--location", "<where>", "global or local"),
+            opt("-y", "--yes", "", "Use non-interactive defaults"),
+        ]),
+        spec("upgrade", "[version]", "Update BloodCodeGraph to the latest release or a specific version", true, [
+            opt("", "--check", "", "Check without installing"),
+            opt("-f", "--force", "", "Reinstall target version"),
+        ]),
+        spec("version", "", "Print the installed BloodCodeGraph version", true, [
+        ]),
+        spec("prepare-release", "[version]", "Promote CHANGELOG.md [Unreleased] entries into a version block", false, [
+        ]),
+        spec("extract-release-notes", "<version|--stdin>", "Extract and unwrap release notes from CHANGELOG.md or stdin", false, [
+            opt("", "--stdin", "", "Read release-note markdown from stdin"),
+        ]),
+        spec("agent-eval", "<command>", "Run retrieval benchmark parsers and deterministic probes", false, [
+        ]),
+        spec("add-lang", "<command>", "Run add-language development helpers", false, [
+        ]),
+    ]
+}
+
+pub fn command_names() -> Vec<str> {
+    let names: Vec<str> = []
+    for cmd in command_specs() { names.push(cmd.name.clone()) }
+    names
+}
+
+priv fn usage(cmd: CliCommand) -> str {
+    let text = cmd.name.clone()
+    if !cmd.options.is_empty() { text.push(" [options]") }
+    if !cmd.operands.is_empty() { text.push(" ${cmd.operands}") }
+    text
+}
+
+priv fn row(label: str, description: str) -> str {
+    let out = "  $label"
+    while out.len() < 34 { out.push(" ") }
+    let width: u64 = 0
+    for word in description.split(" ") {
+        if width + word.len() + 1 > 80 {
+            out.push("\n                                  ")
+            width = 0
+        }
+        if width > 0 {
+            out.push(" ")
+            width += 1
+        }
+        out.push(word)
+        width += word.len()
+    }
+    out.push("\n")
+    out
+}
+
+priv fn help_option() -> str {
+    row("-h, --help", "display help for command")
+}
+
+pub fn render_help(enabled: Vec<str>) -> str {
+    let out = "Usage: bloodcodegraph [options] [command]\n\nCode intelligence and knowledge graph for any codebase\n\nOptions:\n"
+    if enabled.contains("version") { out.push(row("-V, --version", "output the version number")) }
+    out.push(help_option())
+    out.push("\nCommands:\n")
+    for cmd in command_specs() {
+        if cmd.visible && enabled.contains(cmd.name) { out.push(row(usage(cmd), cmd.description)) }
+    }
+    out.push(row("help [command]", "display help for command"))
+    out
+}
+
+pub fn render_command_help(cmd: CliCommand) -> str {
+    let out = "Usage: bloodcodegraph ${usage(cmd)}\n\n${cmd.description}\n\nOptions:\n"
+    for option in cmd.options {
+        let label = ""
+        if !option.short.is_empty() { label.push("${option.short}, ") }
+        label.push(option.name)
+        if !option.parameter.is_empty() { label.push(" ${option.parameter}") }
+        out.push(row(label, option.description))
+    }
+    out.push(help_option())
+    out
+}

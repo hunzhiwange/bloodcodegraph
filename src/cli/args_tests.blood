@@ -1,0 +1,131 @@
+namespace bloodcodegraph.cli
+
+priv fn parsed(argv: Vec<str>) -> CliArgs {
+    let .Run(args) = parse_cli(argv, command_names()) else { assert false; return empty_args("") }
+    args
+}
+
+priv fn rejected(argv: Vec<str>) -> str {
+    let .Error(message) = parse_cli(argv, command_names()) else { assert false; return "" }
+    message
+}
+
+test "explicit project wins over current index for both path spellings" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        let start = "$root/current"
+        let target = "$root/other project"
+        for dir in [start.clone(), target.clone()] {
+            std.sys.Fs.make_dir_all("$dir/.bloodcodegraph")?
+            std.sys.write_text("$dir/.bloodcodegraph/bloodcodegraph.db", "")?
+        }
+        for flag in ["-p", "--path"] {
+            let args = parsed(["affected", flag.clone(), "../other project", "./src/a.rs"])
+            assert args.positionals == ["./src/a.rs"]
+            assert resolve_project(args, start, "") == .Ready(target.clone())
+            let status = parsed(["status", "$flag=$target"])
+            assert resolve_project(status, start, "") == .Ready(target.clone())
+        }
+        assert resolve_project(parsed(["index", "../other project"]), start, "") == .Ready(target.clone())
+    }
+}
+
+test "invalid explicit paths never fall back" {
+    assert rejected(["status", "-p", "-j"]) == "Missing project path after -p/--path"
+    assert rejected(["query", "x", "--path= "]) == "Project path cannot be empty"
+    assert rejected(["index", "a", "-p=b"]) == "Specify only one project path"
+    assert rejected(["init", "-p", "a", "--path=b"]) == "Specify only one project path"
+    assert rejected(["unlock", "a", "b"]) == "Specify only one project path"
+}
+
+test "short flags depend on command and stdin is deferred" {
+    let index = parsed(["index", "-f", "-v", "here"])
+    assert index.flags.contains("--force") && index.flags.contains("--verbose")
+    assert index.path == .Some("here")
+    for command in ["node", "callers", "callees", "impact"] {
+        let args = parsed([command.clone(), "-f", "a=b", "name"])
+        assert args.values.get_cloned("--file") == .Some("a=b")
+        assert args.positionals == ["name"]
+    }
+    assert parsed(["files", "-f=src"]).values.get_cloned("--filter") == .Some("src")
+    let affected = parsed(["affected", "a", "--stdin", "-d=0", "-f", "*.test", "-q"])
+    assert affected.flags.contains("--stdin") && affected.flags.contains("--quiet")
+    assert affected.numbers.get_cloned("--depth") == .Some(0)
+    assert affected.values.get_cloned("--filter") == .Some("*.test")
+    assert affected_files(affected, " b \r\n\n c ") == ["a", "b", "c"]
+    assert affected_files(parsed(["affected", "a"]), "b") == ["a"]
+    assert parsed(["install", "-l", "local"]).values.get_cloned("--location") == .Some("local")
+    assert parsed(["query", "-l", "12", "foo"]).numbers.get_cloned("--limit") == .Some(12)
+    assert parsed(["extract-release-notes", "--stdin"]).flags.contains("--stdin")
+}
+
+test "reject malformed numbers and combined options deterministically" {
+    for value in ["", "-1", "2.5", "abc", "18446744073709551616"] {
+        assert rejected(["query", "--limit=$value", "x"]) == "invalid --limit value '$value'"
+    }
+    assert rejected(["watch", "--debounce-ms", "99"]).contains("100 and 60000")
+    assert rejected(["node", "--line"]) == "missing value for --line"
+    assert rejected(["index", "-fq"]) == "unknown option '-fq' for index"
+    assert rejected(["init", "--force=false"]) == "unexpected value for --force"
+    assert rejected(["unknown"]) == "unknown command 'unknown'"
+    assert rejected(["help", "unknown"]) == "unknown command 'unknown'"
+}
+
+test "help only exposes registered public commands and precedes parsing" {
+    let enabled: Vec<str> = ["version", "query", "serve", "watch", "node", "explore"]
+    let .Help(top) = parse_cli([], enabled) else { assert false; return }
+    assert top.contains("Usage: bloodcodegraph") && top.contains("Commands:")
+    for key in ["version", "watch", "node", "explore"] { assert top.contains("  $key ") }
+    assert !top.contains("  serve ") && !top.contains("  init ")
+    assert parse_cli(["init"], enabled) is .Error
+    let variants: Vec<Vec<str>> = [["help"], ["--help"], ["bad", "-h"]]
+    for argv in variants {
+        let .Help(message) = parse_cli(argv, enabled) else { assert false; return }
+        assert message == top
+    }
+    let .Help(query) = parse_cli(["help", "query"], enabled) else { assert false; return }
+    assert query.starts_with("Usage: bloodcodegraph query [options] <search>")
+    assert query.contains("-l, --limit <number>") && query.contains("(default: 10)")
+    let .Help(same) = parse_cli(["query", "--limit=bad", "--help"], enabled) else { assert false; return }
+    assert same == query
+    assert parse_cli(["serve", "-h"], enabled) is .Help
+    for key in ["agent-eval", "add-lang"] {
+        assert parse_cli([key.clone(), "sub", "-h"], command_names()) is .Delegate
+    }
+    for key in ["-V", "-v", "-version", "--version", "version"] {
+        assert parsed([key.clone()]).command == "version"
+    }
+}
+
+test "dispatcher command set and visibility match the supported handlers" {
+    let public: Vec<str> = [
+        "init", "uninit", "index", "sync", "watch", "status", "query", "explore",
+        "node", "files", "unlock", "callers", "callees", "impact", "affected",
+        "install", "uninstall", "upgrade", "version"
+    ]
+    let hidden: Vec<str> = ["serve", "prepare-release", "extract-release-notes", "agent-eval", "add-lang"]
+    let names = command_names()
+    assert names.len() == public.len() + hidden.len()
+    let top = render_help(names)
+    for key in public {
+        assert top.contains("\n  $key ")
+        assert parse_cli(["help", key.clone()], names) is .Help
+    }
+    for key in hidden {
+        assert !top.contains("\n  $key ")
+        assert parse_cli(["help", key.clone()], names) is .Help
+    }
+    assert parsed(["serve", "--mcp", "here"]).path == .Some("here")
+    assert parse_cli(["affected", "--stdin", "--help"], names) is .Help
+    assert parse_cli(["uninit", "--force", "--help"], names) is .Help
+}
+
+test "explore preserves search terms and prefers max-files over its limit alias" {
+    let args = parsed(["explore", "first", "--limit=7", "second"])
+    assert args.positionals == ["first", "second"]
+    assert args.numbers.get_cloned("--max-files") == .Some(7)
+    let both = parsed(["explore", "--limit", "7", "--max-files", "4", "term"])
+    assert both.numbers.get_cloned("--max-files") == .Some(4)
+}
