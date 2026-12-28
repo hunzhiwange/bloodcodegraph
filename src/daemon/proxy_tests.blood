@@ -1,0 +1,149 @@
+namespace bloodcodegraph.daemon
+
+// The harness owns the client pipes and the deliberately faulty Unix peer.
+// All real MCP requests go through the just-built executable.
+priv const PROXY_CASES: str = r#"
+import json, os, socket, subprocess, sys, time
+from pathlib import Path
+exe, root, endpoint, version, case = sys.argv[1:]
+root = Path(root)
+data = root / '.bloodcodegraph'
+pidfile = data / 'daemon.pid'
+log = data / 'daemon.log'
+env = dict(HOME=str(root.parent/'home'), PATH='/usr/bin:/bin',
+           BLOODCODEGRAPH_DAEMON_IDLE_TIMEOUT_MS='800')
+def index(path, symbol):
+    path.mkdir(exist_ok=True)
+    (path/'a.ts').write_text('function '+symbol+'() {}')
+    subprocess.run([exe,'init','-i'],cwd=path,env=env,check=True,stderr=-1)
+def rpc(i, method, **params):
+    return (json.dumps(dict(jsonrpc='2.0',id=i,method=method,params=params))+'\n').encode()
+def call(i, name='search'):
+    return rpc(i,'tools/call',name='bloodcodegraph_'+name,arguments=dict(query='alternateSymbol'))
+def launch(*flags, **options):
+    settings = dict(env, **{'BLOODCODEGRAPH_'+k:v for k,v in options.items()})
+    return subprocess.Popen([exe,'serve','--mcp','--path',root,*flags],cwd=root.parent,
+        env=settings,stdin=-1,stdout=-1,stderr=-1)
+def finish(p, payload, ids):
+    out, err = p.communicate(payload,timeout=6)
+    assert p.returncode == 0, err
+    frames = [json.loads(line) for line in out.splitlines()]
+    assert [f['id'] for f in frames] == ids, (out,err)
+    return frames,err
+init = rpc(1,'initialize')
+listing = rpc(2,'tools/list')
+index(root,'primarySymbol')
+if case == 'direct':
+    for p, disabled in [(launch('--no-watch'),True),(launch(NO_DAEMON='1'),False)]:
+        frames, err = finish(p,init,[1])
+        assert 'serverInfo' in frames[0]['result']
+        assert (b'disabled by --no-watch' in err) == disabled, err
+        assert not pidfile.exists() and not log.exists()
+elif case == 'shared':
+    with launch(MCP_LOG_ATTACH='1',MCP_TOOLS='status') as a:
+        a.stdin.write(init)
+        a.stdin.flush()
+        assert json.loads(a.stdout.readline())['id']==1
+        a.stdin.write(listing)
+        a.stdin.flush()
+        assert [x['name'] for x in json.loads(a.stdout.readline())['result']['tools']]==['bloodcodegraph_status']
+        pid = json.loads(pidfile.read_text())['pid']
+        with launch(MCP_TOOLS='search',NO_DAEMON='FALSE') as b:
+            b.stdin.write(init)
+            b.stdin.flush()
+            assert json.loads(b.stdout.readline())['id']==1
+            _, err = finish(a,b'',[])
+            assert ('Attached to shared daemon on '+endpoint+' (pid '+str(pid)+', v'+version+')').encode() in err,err
+            query = rpc(103,'tools/call',name='bloodcodegraph_search',arguments=dict(query='primarySymbol'))
+            frames, err = finish(b,listing+b''.join(rpc(i,'ping') for i in range(3,103))+query.rstrip(),list(range(2,104)))
+            assert 'Found 1 result' in str(frames[-1]),frames[-1]
+            assert [x['name'] for x in frames[0]['result']['tools']]==['bloodcodegraph_search']
+            assert b'Attached' not in err and b'Listening' not in err and b'in-process' not in err,err
+            assert json.loads(pidfile.read_text())['pid']==pid
+    assert log.read_text().count('Listening on')==1
+    for _ in range(100):
+        if not pidfile.exists(): break
+        time.sleep(.03)
+    assert not pidfile.exists()
+else:
+    alt = root.parent/'other'
+    index(alt,'alternateSymbol')
+    info = dict(pid=os.getpid(),version=version,socketPath=endpoint,startedAt=1)
+    if case == 'version': pidfile.write_text(json.dumps(info))
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(endpoint)
+        listener.listen()
+        listener.settimeout(5)
+        with launch(MCP_TOOLS='search') as p:
+            peer,_ = listener.accept()
+            peer.settimeout(5)
+            with peer:
+                if case == 'timeout':
+                    start = time.monotonic()
+                    time.sleep(1.5)
+                    peer.sendall(b'{')
+                    frames,err = finish(p,init,[1])
+                    assert 2.7 < time.monotonic()-start < 4.3
+                else:
+                    hello = dict(bloodcodegraph='old' if case=='version' else version,
+                                 pid=os.getpid(),socketPath=endpoint,protocol=1)
+                    peer.sendall((json.dumps(hello)+'\n').encode())
+                    if case=='version':
+                        frames,err = finish(p,init,[1])
+                        assert b'version differs' in err
+                    else:
+                        with peer.makefile('rb') as f:
+                            assert json.loads(f.readline())['tools']=='search'
+                            # The proxy answers configured tools without waiting on this peer.
+                            p.stdin.write(listing+call(5,'status'))
+                            p.stdin.flush()
+                            assert json.loads(p.stdout.readline())['id']==2
+                            denied = json.loads(p.stdout.readline())
+                            assert denied['id']==5 and 'disabled via BLOODCODEGRAPH_MCP_TOOLS' in str(denied)
+                            p.stdin.write(rpc(1,'initialize',rootUri=alt.as_uri())+call('lost'))
+                            p.stdin.flush()
+                            assert json.loads(f.readline())['id']==1
+                            assert json.loads(f.readline())['id']=='lost'
+                            peer.sendall(b'{"jsonrpc":"2.0","id":1,"result":{}}\n'*2)
+                        peer.close()
+                        assert json.loads(p.stdout.readline())['id']==1
+                        lost = json.loads(p.stdout.readline())
+                        assert lost['id']=='lost' and lost['error']['code']==-32000 and 'retry' in lost['error']['message']
+                        frames,err = finish(p,call(3)+call(4,'status')+rpc(6,'tools/list'),[3,4,6])
+                        assert 'Found 1 result' in str(frames[0]), frames
+                        assert 'disabled via BLOODCODEGRAPH_MCP_TOOLS' in str(frames[1])
+                        assert [x['name'] for x in frames[2]['result']['tools']]==['bloodcodegraph_search']
+                if case != 'disconnect':
+                    assert 'serverInfo' in frames[0]['result']
+                assert b'serving this session in-process' in err and not log.exists(),err
+"#
+
+priv fn proxy_case(name: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.test.Asserts } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.new()?
+    defer tmp.close_quiet()
+    let root = "${std.path.resolve(tmp.path())?}/project"
+    std.sys.Fs.make_dir_all(root)?
+    let paths = daemon_paths(root, "")?
+    let cmd = std.sys.command("/usr/bin/python3")
+    cmd.args = ["-I", "-S", "-c", PROXY_CASES, std.sys.Env.var("BCG_BIN") ?? "", root, paths.socket.clone(), bloodcodegraph.VERSION, name.clone()]
+    cmd.timeout_ns = 18000000000
+    let out = std.sys.Process.run_status(cmd)?
+    if !(out.status is .Code(0)) { std.sys.Stdio.eprintln(out.stderr) }
+    assert out.status is .Code(0)
+}
+
+test "no-watch and no-daemon choose distinct direct modes" {
+    provide { std.sys.Host } { proxy_case("direct")? }
+}
+test "two clients share one daemon with separate tools, logs and EOF drain" {
+    provide { std.sys.Host } { proxy_case("shared")? }
+}
+test "incompatible hello falls back without launching" {
+    provide { std.sys.Host } { proxy_case("version")? }
+}
+test "partial hello has one deadline" {
+    provide { std.sys.Host } { proxy_case("timeout")? }
+}
+test "disconnect settles only lost IDs and retains initialized root and tools" {
+    provide { std.sys.Host } { proxy_case("disconnect")? }
+}

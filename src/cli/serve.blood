@@ -1,0 +1,31 @@
+namespace bloodcodegraph.cli
+
+priv fn serve_flag(key: str) -> bool needs { std.sys.Env } {
+    let value = std.text.ascii_lower_str(std.sys.Env.var(key) ?? "")
+    !value.is_empty() && value != "0" && value != "false"
+}
+
+priv fn serve(args: CliArgs)
+    needs { bloodcodegraph.daemon.ProxyPipe, std.sys.ProcSys, std.sys.Net, std.sys.Unix, std.sys.Threads, std.sys.Fs, std.sys.Env, std.os.Libc, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let cwd = std.path.resolve(".")?
+    let home = bloodcodegraph.project.home_dir()
+    let data = bloodcodegraph.project.code_graph_dir_name()
+    let watch = !args.flags.contains("--no-watch")
+    let internal = serve_flag("BLOODCODEGRAPH_DAEMON_INTERNAL")
+    if internal || (watch && !serve_flag("BLOODCODEGRAPH_NO_DAEMON")) {
+        let session = bloodcodegraph.mcp.RootSession.new(cwd, args.path, home, data)
+        if bloodcodegraph.project.select_project(session.root(), .None, data) is .Ready(root) && session.active(root) {
+            if internal { return bloodcodegraph.daemon.run_daemon(root, home, data)? }
+            return bloodcodegraph.daemon.proxy_or_direct(root, home, data)?
+        }
+        if internal { fail std.sys.io(.Invalid, session.root()) }
+    }
+    bloodcodegraph.mcp.run_mcp_stdio(cwd, args.path, home, data, watch)?
+}
+
+pub fn command_serve(args: CliArgs) -> u8
+    needs { bloodcodegraph.daemon.ProxyPipe, std.sys.ProcSys, std.sys.Net, std.sys.Unix, std.sys.Threads, std.sys.Fs, std.sys.Env, std.os.Libc, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    serve(args) catch { e => return cli_error("serve: $e") }
+    0
+}

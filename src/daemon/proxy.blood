@@ -1,0 +1,236 @@
+namespace bloodcodegraph.daemon
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Greeting {
+    bloodcodegraph: str
+    pid: u32
+    socket_path: str
+    protocol: u32
+}
+
+priv fn handshake(peer: Stream, paths: DaemonPaths, tools: str)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let line = peer.read_line(4096, 3000)?
+    let hello = std.json.decode<Greeting>(line) ?? fail std.sys.io(.Invalid, paths.socket)
+    if hello.bloodcodegraph != bloodcodegraph.VERSION {
+        std.sys.Stdio.eprintln("[BloodCodeGraph MCP] Found a daemon on ${paths.socket} but its version differs from ours.")
+        fail std.sys.io(.Invalid, paths.socket)
+    }
+    if hello.protocol != 1 || hello.pid == 0 || hello.socket_path != paths.socket {
+        fail std.sys.io(.Invalid, paths.socket)
+    }
+    peer.send(client_hello(tools), 500)?
+    if (std.sys.Env.var("BLOODCODEGRAPH_MCP_LOG_ATTACH") ?? "") == "1" {
+        std.sys.Stdio.eprintln("[BloodCodeGraph MCP] Attached to shared daemon on ${paths.socket} (pid ${hello.pid}, v${hello.bloodcodegraph}).")
+    }
+}
+
+priv fn launch_daemon(root: str, paths: DaemonPaths) -> u32
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(std.sys.Process.self_path()?)
+    cmd.args = ["serve", "--mcp", "--path", root.clone()]
+    cmd.cwd = std.sys.temp_dir()
+    let env: Vec<str> = ["BLOODCODEGRAPH_DAEMON_INTERNAL=1"]
+    for entry in std.sys.Env.vars() {
+        let (key, value) = entry
+        let lower = std.text.ascii_lower_str(key)
+        if lower != "bloodcodegraph_mcp_tools" && lower != "bloodcodegraph_daemon_internal" {
+            env.push("$key=$value")
+        }
+    }
+    cmd.env = .Some(move env)
+    let log = std.path.join(paths.dir, "daemon.log")
+    if (try std.sys.Fs.stat(log)) is .Ok(st) && (!(st.kind is .File) || st.nlink != 1) {
+        fail std.sys.io(.Denied, log)
+    }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .File { path: log, append: true }, stderr: .MergeStdout,
+        own_group: true, reset_sigpipe: true, detached: true
+    })?
+    match child.detach() {
+        .Ok(pid) => pid,
+        std.Result.Err { error: std.sys.IoDetachError { child, error } } => { child.abort(); fail error }
+    }
+}
+
+// Reap only our own child, including a launcher that lost the bind race.
+priv fn reap_launcher(mut pid: u32) needs { std.sys.ProcSys } {
+    if pid == 0 || std.os.windows() { return }
+    let status = std.sys.SpawnStatus { value: 0 }
+    if (std.sys.ProcSys.wait(pid.to_i32(), mut status, std.sys.WNOHANG) ?? 0) > 0 { pid = 0 }
+}
+
+// A Unix listener can already accept before the PID file is published.
+// Only Windows needs that file to locate the loopback port.
+priv fn proxy_connect(paths: DaemonPaths) -> Stream
+    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Process } fails { std.sys.IoError } {
+    if std.os.windows() { return connect_daemon(paths, 500)? }
+    let fd = dial_unix(paths.socket)?
+    stream(move fd)?
+}
+
+pub fn proxy_or_direct(root: str, home: str, data: str)
+    needs { ProxyPipe, std.sys.ProcSys, std.sys.Net, std.sys.Threads, std.sys.Fs, std.sys.Env, std.os.Libc, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let paths = daemon_paths(root, data)?
+    let tools = std.sys.Env.var("BLOODCODEGRAPH_MCP_TOOLS") ?? ""
+    let pid: u32 = 0
+    for attempt in 0..241 {
+        let peer = proxy_connect(paths) catch {
+            _ => {
+                if attempt == 0 { pid = launch_daemon(root, paths) catch { _ => break } }
+                reap_launcher(mut pid)
+                std.sys.Clock.sleep(std.time.millis(25))
+                continue
+            }
+        }
+        defer peer.close()
+        // Once connected, a slow or incompatible owner gets exactly one hello.
+        handshake(peer, paths, tools) catch { _ => break }
+        return relay(peer, pid, root, home, data, tools)?
+    }
+    std.sys.Stdio.eprintln("[BloodCodeGraph MCP] Shared daemon unavailable or incompatible; serving this session in-process.")
+    bloodcodegraph.mcp.run_mcp_stdio(root, .Some(root.clone()), home, data, true)?
+}
+
+priv struct Proxy {
+    online: bool = true
+    pending: Map<jsonrpc.Id, bloodcodegraph.mcp.WireFormat> = Map.new()
+    replies: bloodcodegraph.mcp.WireReader
+    local: bloodcodegraph.mcp.DirectSession
+    catalog: bloodcodegraph.mcp.ToolCatalog
+    configured: bool
+}
+
+priv fn Proxy.disconnect(mut p: Proxy) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    p.online = false
+    std.sys.Stdio.eprintln("[BloodCodeGraph MCP] Shared daemon disconnected; serving this session in-process.")
+    // Do not replay calls. The daemon might have finished work before losing the reply.
+    for id in p.pending.keys() {
+        let wire = p.pending.get(id) ?? continue
+        let err = jsonrpc.RpcError.new(-32000, "Shared daemon disconnected before replying. Please retry once.")
+        let response = jsonrpc.Response.err(id.clone(), err)
+        let text = bloodcodegraph.mcp.encode_wire(wire, .Response { response }) ?? fail std.sys.io(.Invalid, "retry")
+        std.sys.Stdio.write_out_no_sigpipe(text)?
+    }
+    p.pending = Map.new()
+}
+
+priv fn Proxy.read_peer(mut p: Proxy, peer: Stream, mut buf: std.bytes.Bytes) -> bool
+    needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+    buf.clear()
+    let n = peer.receive(mut buf, 65536) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return false,
+        _ => 0
+    }
+    if n == 0 { p.disconnect()?; return false }
+    for event in p.replies.feed(buf.view_of()) {
+        let .Frame { wire, message } = event else { p.disconnect()?; return false }
+        if message is .Response { response } && p.pending.remove(response.id).is_none() { continue }
+        let text = bloodcodegraph.mcp.encode_wire(wire, message) ?? fail std.sys.io(.Invalid, "daemon reply")
+        std.sys.Stdio.write_out_no_sigpipe(text)?
+    }
+    true
+}
+
+priv fn Proxy.local_request(p: Proxy, message: jsonrpc.Message) -> bool {
+    let .Request { request } = message else { return false }
+    if request.method == "tools/list" { return p.configured }
+    if request.method != "tools/call" { return false }
+    let params = std.json.Value.parse(request.params ?? "{}") ?? std.json.Value.Null
+    !p.catalog.is_tool_allowed((params.get("name") ?? std.json.Value.Null).as_str() ?? "")
+}
+
+priv fn Proxy.input(mut p: Proxy, peer: Stream, mut pool: bloodcodegraph.mcp.WatchRegistry, event: bloodcodegraph.mcp.WireEvent)
+    needs { std.sys.Net, std.sys.Threads, std.sys.Fs, std.sys.Env, std.os.Libc, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let .Frame { wire, message } = event else { fail std.sys.io(.Invalid, "MCP input") }
+    if p.online && !p.local_request(message) {
+        let text = bloodcodegraph.mcp.encode_wire(wire, message) ?? fail std.sys.io(.Invalid, "MCP request")
+        if (try peer.send(text, 3000)).is_ok() {
+            if message is .Request { request } {
+                p.pending.insert(request.id.clone(), wire)
+                if request.method == "initialize" {
+                    let _ = p.local.receive(mut pool, wire, message) ?? fail std.sys.io(.Invalid, "initialize")
+                }
+            }
+            return
+        }
+        p.disconnect()?
+    }
+    let reply = p.local.receive(mut pool, wire, message) ?? fail std.sys.io(.Invalid, "local response")
+    if !reply.is_empty() { std.sys.Stdio.write_out_no_sigpipe(reply)? }
+    if !p.online { p.local.after_write(mut pool) }
+}
+
+// A blocking stdin read must never hold back a daemon response. Windows
+// anonymous pipes are not sockets and cannot be included in WSAPoll.
+@derive(Copy)
+@repr(transparent)
+priv struct PipeHandle { priv addr: u64 }
+
+pub extern service ProxyPipe {
+    @target(os: "windows")
+    priv fn handle(which: i32) -> Option<PipeHandle> = "GetStdHandle";
+    @target(os: "windows")
+    priv fn peek(handle: PipeHandle, buffer: Option<PipeHandle>, size: u32, read: Option<PipeHandle>,
+        mut available: u32, left: Option<PipeHandle>) -> i32 = "PeekNamedPipe";
+}
+
+priv fn input_ready(peer: Stream, online: bool, timeout: i32) -> bool
+    needs { ProxyPipe, std.os.Libc, std.sys.Clock } fails { std.sys.IoError } {
+    if std.os.target_os() == 2u8 {
+        let .Some(handle) = ProxyPipe.handle(-10) else { return true }
+        let available: u32 = 0
+        // A closed pipe also needs a read to deliver EOF.
+        if ProxyPipe.peek(handle, .None, 0, .None, mut available, .None) == 0 || available > 0 { return true }
+        if timeout > 0 { std.sys.Clock.sleep(std.time.millis(5)) }
+        return false
+    }
+    let batch = std.os.poll_batch(0, std.os.POLLIN)
+    if online { batch.items[1] = std.os.PollFd.new(peer.fd.borrow(), std.os.POLLIN) }
+    let count = std.ffi.CNfds.from_u64(if online { 2 } else { 1 })
+    let _ = std.os.Libc.poll(mut batch, count, timeout) catch {
+        std.os.Errno { code } if code == std.os.EINTR => return false,
+        std.os.Errno { code } => fail std.sys.io_of(code, "MCP poll")
+    }
+    batch.items[0].revents != 0
+}
+
+priv fn relay(peer: Stream, child: u32, root: str, home: str, data: str, tools: str)
+    needs { ProxyPipe, std.sys.ProcSys, std.sys.Net, std.sys.Threads, std.sys.Fs, std.sys.Env, std.os.Libc, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let pid = child
+    let pool = bloodcodegraph.mcp.WatchRegistry.new()
+    defer pool.destroy()
+    let catalog = bloodcodegraph.mcp.ToolCatalog.direct(tools)
+    let p = Proxy { local: bloodcodegraph.mcp.DirectSession.new(root, .Some(root.clone()), home, data, catalog, true),
+        catalog, configured: !tools.trim().is_empty(), replies: bloodcodegraph.mcp.WireReader.new() }
+    defer p.local.close(mut pool)
+    let reader = bloodcodegraph.mcp.WireReader.new()
+    let buf = std.bytes.Bytes.new()
+    let host = std.num.parse_u64(std.sys.Env.var("BLOODCODEGRAPH_HOST_PPID") ?? "") ?? 0
+    let eof = false
+    loop {
+        reap_launcher(mut pid)
+        if host > 1 && host <= std.sys.PID_MAX && !bloodcodegraph.mcp.process_alive(host) { return }
+        if eof && p.pending.is_empty() { break }
+        let progress = p.online && p.read_peer(peer, mut buf)?
+        if eof {
+            if !progress { std.sys.Clock.sleep(std.time.millis(1)) }
+            continue
+        }
+        if !input_ready(peer, p.online, if progress { 0 } else { 200 })? { continue }
+        buf.clear()
+        if std.sys.Stdio.read_in(mut buf)? == 0 {
+            if reader.finish() is .Some(last) { p.input(peer, mut pool, last)? }
+            eof = true
+            if p.online { let _ = try std.os.shutdown_write(peer.fd) }
+        } else {
+            for event in reader.feed(buf.view_of()) { p.input(peer, mut pool, event)? }
+        }
+    }
+    let tail = p.local.finish(mut pool) ?? fail std.sys.io(.Invalid, "MCP EOF")
+    if !tail.is_empty() { std.sys.Stdio.write_out_no_sigpipe(tail)? }
+}

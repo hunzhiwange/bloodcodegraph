@@ -4,7 +4,7 @@ Package {
     caps: [.Scheduler, .Clock, .Env, .Fs, .Net, .Process, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio]
     ffi: Ffi {
-        symbols: ["bcg_sql_*", "bcg_ts_*"]
+        symbols: ["bcg_sql_*", "bcg_ts_*", "GetStdHandle", "PeekNamedPipe"]
         common: Link {
             c_sources: ["native/sqlite.c", "native/syntax.c"]
             lib_dirs: ["native/grammars"]
