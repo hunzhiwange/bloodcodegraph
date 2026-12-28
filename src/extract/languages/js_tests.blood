@@ -1,0 +1,107 @@
+namespace bloodcodegraph.extract
+
+priv fn js_sample(path: str, source: str, language: bloodcodegraph.model.Language)
+    -> bloodcodegraph.model.ExtractionResult needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    let r = extract_js(path, source, language)
+    let again = extract_js(path, source, language)
+    r.duration_ms = 0
+    again.duration_ms = 0
+    assert std.json.encode(r) == std.json.encode(again)
+    assert r.errors.is_empty() && r.nodes[0].language == language
+    for i in 1..r.nodes.len() {
+        assert r.edges[i - 1].kind == .Contains && r.edges[i - 1].target == r.nodes[i].id
+    }
+    r
+}
+
+test "JSX default component owns nested declarations and expression calls, tags are not calls" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let source = "import React, {Icon as Glyph} from 'react';\nexport default function App(){\n  function Child(){ return <Glyph data={read()}/>; }\n  const Local = () => <Child/>;\n  return <div><Local/><UI.Panel/></div>;\n}\n// function Child(){ read(); }"
+        let r = js_sample("app.jsx", source, .Jsx)
+        assert r.nodes.len() == 4 && r.edges.len() == 3
+        assert r.nodes[1].kind == .Import && r.nodes[1].qualified_name == "app.jsx::react"
+        assert r.nodes[1].signature == .Some("import React, {Icon as Glyph} from 'react';")
+        assert r.nodes[2].kind == .Function && r.nodes[2].is_exported == .Some(true)
+        assert r.nodes[2].start_line == 2 && r.nodes[2].start_column == 15
+        assert r.nodes[2].end_line == 6 && r.nodes[2].end_column == 1
+        assert r.nodes[3].kind == .Function && r.nodes[3].qualified_name == "app.jsx::App::Child"
+        assert r.edges[1].source == r.nodes[0].id && r.edges[2].source == r.nodes[2].id
+        assert r.unresolved_references.len() == 4
+        expect_ref(r, 0, .Imports, "react", 1, 0)
+        expect_ref(r, 0, .Imports, "React", 1, 7)
+        expect_ref(r, 0, .Imports, "Glyph", 1, 23)
+        expect_ref(r, 3, .Calls, "read", 3, 40)
+    }
+}
+
+test "CommonJS named expressions keep their own names and anonymous assignments keep the enclosing owner" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let source = "const lib = require('pkg');\nmodule.exports = function run(x){ lib.send(x); };\nexports.go = () => finish();\nvar work = function internal(){ tick(); };\n/* module.exports = function run(){ tick(); } */"
+        let r = js_sample("lib.js", source, .JavaScript)
+        assert r.nodes.len() == 4 && r.edges.len() == 3
+        assert r.nodes[1].kind == .Constant && r.nodes[1].name == "lib"
+        assert r.nodes[2].kind == .Function && r.nodes[2].qualified_name == "lib.js::run"
+        assert r.nodes[2].is_exported == .Some(false) && r.nodes[2].signature == .Some("(x)")
+        assert r.nodes[2].start_line == 2 && r.nodes[2].start_column == 17 && r.nodes[2].end_column == 48
+        assert r.nodes[3].kind == .Function && r.nodes[3].qualified_name == "lib.js::work"
+        assert r.nodes[3].start_column == 11 && r.nodes[3].end_column == 41
+        for edge in r.edges { assert edge.source == r.nodes[0].id }
+        assert r.unresolved_references.len() == 4
+        expect_ref(r, 0, .Calls, "require", 1, 12)
+        expect_ref(r, 2, .Calls, "lib.send", 2, 34)
+        expect_ref(r, 0, .Calls, "finish", 3, 19)
+        expect_ref(r, 3, .Calls, "tick", 4, 32)
+    }
+}
+
+test "JS namespace and side effect imports with class fields and exported arrow" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let source = "import * as Icons from './icons';\nimport './style.css';\nexport const load = async (x) => fetch(x);\nclass View {\n  title = 'Hello';\n  show = () => this.draw();\n  draw() {}\n}\n// import './style.css';"
+        let r = js_sample("ui.js", source, .JavaScript)
+        assert r.nodes.len() == 8 && r.edges.len() == 7
+        assert r.nodes[1].kind == .Import && r.nodes[1].signature == .Some("import * as Icons from './icons';")
+        assert r.nodes[2].kind == .Import && r.nodes[2].name == "./style.css"
+        assert r.nodes[3].kind == .Function && r.nodes[3].qualified_name == "ui.js::load"
+        assert r.nodes[3].is_async == .Some(true) && r.nodes[3].is_exported == .Some(true)
+        assert r.nodes[3].start_line == 3 && r.nodes[3].start_column == 20
+        assert r.nodes[4].kind == .Class && r.nodes[4].name == "View"
+        assert r.nodes[5].kind == .Property && r.nodes[5].name == "title"
+        assert r.nodes[6].kind == .Method && r.nodes[6].qualified_name == "ui.js::View::show"
+        assert r.nodes[7].kind == .Method && r.nodes[7].name == "draw"
+        for i in 4..7 { assert r.edges[i].source == r.nodes[4].id }
+        assert r.unresolved_references.len() == 5
+        expect_ref(r, 0, .Imports, "./icons", 1, 0)
+        expect_ref(r, 0, .Imports, "Icons", 1, 12)
+        expect_ref(r, 0, .Imports, "./style.css", 2, 0)
+        expect_ref(r, 3, .Calls, "fetch", 3, 33)
+        expect_ref(r, 6, .Calls, "draw", 6, 15)
+    }
+}
+
+test "only exported object bindings expose actions and destructuring is not a symbol" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let source = "const {key} = options;\nconst hidden = { go: () => ignore() };\nexport const api = { go: () => send(), data: ignore() };"
+        let r = js_sample("api.js", source, .JavaScript)
+        assert r.nodes.len() == 4 && r.edges.len() == 3
+        assert r.nodes[1].name == "hidden" && r.nodes[2].name == "api"
+        assert r.nodes[3].kind == .Function && r.nodes[3].qualified_name == "api.js::go"
+        assert r.edges[2].source == r.nodes[0].id
+        assert r.unresolved_references.len() == 1
+        expect_ref(r, 3, .Calls, "send", 3, 31)
+    }
+}
+
+test "wrapped field visits its callback body once without promoting the factory or property initializer" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let source = "export default class Panel {\n  data = init();\n  click = wrap(() => save(), 10);\n}"
+        let r = js_sample("panel.jsx", source, .Jsx)
+        assert r.nodes.len() == 4 && r.edges.len() == 3
+        assert r.nodes[1].kind == .Class && r.nodes[1].is_exported == .Some(true)
+        assert r.nodes[2].kind == .Property && r.nodes[2].name == "data"
+        assert r.nodes[3].kind == .Method && r.nodes[3].qualified_name == "panel.jsx::Panel::click"
+        assert r.nodes[3].start_line == 3 && r.nodes[3].start_column == 2
+        assert r.edges[1].source == r.nodes[1].id && r.edges[2].source == r.nodes[1].id
+        assert r.unresolved_references.len() == 1
+        expect_ref(r, 3, .Calls, "save", 3, 21)
+    }
+}

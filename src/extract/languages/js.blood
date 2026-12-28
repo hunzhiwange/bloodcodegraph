@@ -1,0 +1,74 @@
+namespace bloodcodegraph.extract
+
+priv fn js_rules() -> LanguageExtractor {
+    LanguageExtractor { declarations: [
+        SyntaxRule { kind: "function_declaration", symbol: .Function },
+        SyntaxRule { kind: "arrow_function", symbol: .Function },
+        SyntaxRule { kind: "function_expression", symbol: .Function },
+        SyntaxRule { kind: "class_declaration", symbol: .Class },
+        SyntaxRule { kind: "method_definition", symbol: .Method },
+        SyntaxRule { kind: "field_definition", symbol: .Property, name_field: "property" },
+        SyntaxRule { kind: "lexical_declaration", symbol: .Variable },
+        SyntaxRule { kind: "variable_declaration", symbol: .Variable }
+    ] }
+}
+
+priv fn visit_js(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node, kind: str) -> Visit needs { bloodcodegraph.syntax.TreeSitter } {
+    // A field method owns only the first callable's body, even when wrapped
+    // by a factory. Neither the factory nor its other arguments run in it.
+    if ctx.result.nodes[ctx.owner()].kind == .Property { return .Skip }
+    if ctx.result.nodes[ctx.owner()].kind == .Method && tree.parent(node) is .Some(parent) {
+        if tree.kind(parent) == "field_definition" {
+            if kind == "call_expression" { return .Only("arguments") }
+            if callable_value(kind) { return .Only("body") }
+        }
+        if tree.kind(parent) == "arguments" && tree.parent(parent) is .Some(call) &&
+            tree.parent(call) is .Some(field) && tree.kind(field) == "field_definition" {
+            if field_callable(tree, call) is .Some(callback) &&
+                tree.range(callback).start_byte == tree.range(node).start_byte { return .Only("body") }
+            return .Skip
+        }
+    }
+    if kind == "object" && tree.parent(node) is .Some(parent) &&
+        tree.kind(parent) == "variable_declarator" && ctx.depth() == 1 && !exported_decl(tree, parent) {
+        return .Skip
+    }
+    if kind == "pair" && tree.parent(node) is .Some(object) && action_object(tree, object) {
+        let .Some(value) = tree.field(node, "value") else { return .Skip }
+        if !callable_value(tree.kind(value)) { return .Skip }
+    }
+    if kind == "variable_declarator" {
+        let owner = ctx.result.nodes[ctx.owner()]
+        // Body traversal keeps calls and nested named functions, not local bindings.
+        if owner.kind == .Function || owner.kind == .Method { return .Children }
+        let .Some(name) = tree.field(node, "name") else { return .Skip }
+        if tree.kind(name) != "identifier" { return .Skip }
+    }
+    if kind == "function_expression" {
+        let owner = ctx.result.nodes[ctx.owner()]
+        // A declarator or exported pair already owns the span of its function.
+        // A free expression (including module.exports) only has its explicit name.
+        let span = tree.range(node)
+        if owner.kind == .Function && owner.start_line == span.start_row.to_u64() + 1 &&
+            owner.start_column == span.start_column.to_u64() { return .Children }
+        let .Some(name) = tree.field(node, "name") else { return .Children }
+        let extra = NodeExtra { exported: exported_decl(tree, node) }
+        let decorators: Vec<bloodcodegraph.syntax.Node> = []
+        declaration_modifiers(tree, node, mut extra, mut decorators)
+        callable_signature(tree, node, mut extra)
+        if ctx.create_node(tree, node, .Function, tree.text(name), extra) is .Some(index) {
+            ctx.push_scope(index)
+        }
+        return .Children
+    }
+    .Delegate
+}
+
+/// JSX elements are containers. Only expressions within them can introduce calls.
+pub fn extract_js(path: str, source: str, language: bloodcodegraph.model.Language)
+    -> bloodcodegraph.model.ExtractionResult needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    extract_with_hook(path, source, language, js_rules()) { ctx, tree, node, kind =>
+        visit_js(mut ctx, tree, node, kind)
+    }
+}
