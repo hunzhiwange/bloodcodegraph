@@ -3,6 +3,13 @@ Package {
     entry: "bloodcodegraph.main"
     caps: [.Clock, .Env, .Fs, .Process, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
+    ffi: Ffi {
+        symbols: ["bcg_sql_*"]
+        common: Link {
+            c_sources: ["native/sqlite.c"]
+            c_flags: ["-DSQLITE_THREADSAFE=1", "-DSQLITE_ENABLE_FTS5"]
+        }
+    }
     deps: [
         Dep { name: "walk", caps: [.Env, .Fs], allow_ffi: true },
         Dep { name: "watch", caps: [.Clock, .Env, .Fs], allow_ffi: true },

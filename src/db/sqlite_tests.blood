@@ -1,0 +1,115 @@
+namespace bloodcodegraph.db
+
+priv fn scalar(db: Connection, sql: str) -> SqlValue needs { Sqlite } fails { SqlError } {
+    let s = db.prepare(sql)?
+    defer s.finalize()
+    if !s.step()? { fail SqlError { code: 101, message: "expected a row" } }
+    s.column(0)?
+}
+
+test "SQLite typed parameters, reset, embedded NUL, Unicode and FTS5" {
+    provide { std.sys.Host, Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let db = open_sqlite("${tmp.path()}/test.db", false)?
+        defer db.close()
+        assert scalar(db, "PRAGMA busy_timeout")? == .Integer(5000)
+        assert scalar(db, "PRAGMA journal_mode")? == .Text("wal")
+        assert scalar(db, "PRAGMA foreign_keys")? == .Integer(1)
+        assert scalar(db, "SELECT sqlite_version()")? == .Text("3.50.2")
+        let s = db.prepare("SELECT ?, ?, ?, ?, ?, ?, ?")?
+        defer s.finalize()
+        let values: Vec<SqlValue> = [.Null, .Integer(-9000000000), .Real(2.5), .Text("中\0文"), .Blob([0, 255, 0]), .Text(""), .Blob([])]
+        for i in 0..values.len() { s.bind(i.to_i32() + 1, values[i])? }
+        assert s.step()?
+        for i in 0..values.len() { assert s.column(i.to_i32())? == values[i] }
+        assert !s.step()?
+        s.reset()?
+        assert s.step()?
+        assert s.column(1)? == .Null
+        db.exec("CREATE VIRTUAL TABLE docs USING fts5(body); INSERT INTO docs VALUES('中文 hello');")?
+        assert scalar(db, "SELECT body FROM docs WHERE docs MATCH '中文'")? == .Text("中文 hello")
+    }
+}
+
+test "readonly never creates a missing file and WAL readers see committed rows" {
+    provide { std.sys.Host, Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let path = "${tmp.path()}/test.db"
+        assert !can_open_readonly(path)
+        assert !std.sys.Fs.exists(path)?
+        let db = open_sqlite(path, false)?
+        defer db.close()
+        db.exec("CREATE TABLE t(x)")?
+        let reader = open_sqlite(path, true)?
+        defer reader.close()
+        assert (try reader.exec("INSERT INTO t VALUES(0)")).is_err()
+        db.exec("BEGIN IMMEDIATE; INSERT INTO t VALUES(1)")?
+        assert scalar(reader, "SELECT count(*) FROM t")? == .Integer(0)
+        db.exec("COMMIT")?
+        assert scalar(reader, "SELECT count(*) FROM t")? == .Integer(1)
+    }
+}
+
+priv fn can_open_readonly(path: str) -> bool needs { Sqlite } {
+    let db = open_sqlite(path, true) catch { _ => return false }
+    db.close()
+    true
+}
+
+test "failed deferred commit releases writer lock and savepoints isolate nested errors" {
+    provide { std.sys.Host, Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let path = "${tmp.path()}/test.db"
+        let db = open_sqlite(path, false)?
+        defer db.close()
+        db.exec("CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE c(id REFERENCES p DEFERRABLE INITIALLY DEFERRED)")?
+        let other = open_sqlite(path, false)?
+        defer other.close()
+        let bad = try db.transaction { tx =>
+            let insert = tx.prepare("INSERT INTO c VALUES(?)")?
+            defer insert.finalize()
+            insert.bind(1, .Integer(1))?
+            assert !insert.step()?
+        }
+        assert bad is .Err(SqlError { code: 19, .. })
+        other.exec("INSERT INTO p VALUES(1)")?
+        assert scalar(db, "SELECT count(*) FROM c")? == .Integer(0)
+        db.transaction { tx =>
+            tx.exec("INSERT INTO c VALUES(1)")?
+            let inner = try tx.transaction { nested => nested.exec("INSERT INTO c VALUES(2); INSERT INTO missing VALUES(0)")? }
+            assert inner.is_err()
+            tx.transaction { nested => nested.exec("INSERT INTO c VALUES(1)")? }?
+        }?
+        assert scalar(db, "SELECT count(*) FROM c")? == .Integer(2)
+        let failed = try db.transaction { tx => tx.exec("DELETE FROM c; invalid")? }
+        assert failed.is_err()
+        assert scalar(db, "SELECT count(*) FROM c")? == .Integer(2)
+    }
+}
+
+test "statement errors preserve diagnostics and reset permits retry" {
+    provide { std.sys.Host, Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let db = open_sqlite("${tmp.path()}/重试.db", false)?
+        defer db.close()
+        let error = try db.exec("SELECT * FROM 不存在")
+        let .Err(SqlError { code, message }) = error else { assert false; return }
+        assert code == 1
+        assert message.contains("不存在")
+        assert (try db.exec("CREATE TABLE t(x)\0bad")).is_err()
+        db.exec("CREATE TABLE t(x UNIQUE); INSERT INTO t VALUES(1)")?
+        let s = db.prepare("INSERT INTO t VALUES(?)")?
+        defer s.finalize()
+        assert (try s.bind(2, .Null)) is .Err(SqlError { code: 25, .. })
+        s.bind(1, .Integer(1))?
+        assert (try s.step()) is .Err(SqlError { code: 19, .. })
+        s.reset()?
+        s.bind(1, .Integer(2))?
+        assert !s.step()?
+        assert scalar(db, "SELECT sum(x) FROM t")? == .Integer(3)
+    }
+}

@@ -1,0 +1,131 @@
+namespace bloodcodegraph.db
+
+pub shareable extern service Sqlite {
+    priv fn open(path: std.ffi.CStr, ro: i32, mut db: u64) -> i32 = "bcg_sql_open";
+    priv fn close(db: u64) -> i32 = "bcg_sql_close";
+    priv fn autocommit(db: u64) -> i32 = "bcg_sql_auto";
+    priv fn exec(db: u64, sql: std.ffi.CStr) -> i32 = "bcg_sql_exec";
+    priv fn error(db: u64, mut buf: [u8]) -> u64 = "bcg_sql_error";
+    priv fn prepare(db: u64, sql: std.ffi.CStr, mut s: u64) -> i32 = "bcg_sql_prepare";
+    priv fn finalize(s: u64) -> i32 = "bcg_sql_finalize";
+    priv fn step(s: u64) -> i32 = "bcg_sql_step";
+    priv fn reset(s: u64) -> i32 = "bcg_sql_reset";
+    priv fn bind_null(s: u64, i: i32) -> i32 = "bcg_sql_null";
+    priv fn bind_int(s: u64, i: i32, x: i64) -> i32 = "bcg_sql_int";
+    priv fn bind_real(s: u64, i: i32, x: f64) -> i32 = "bcg_sql_real";
+    priv fn bind_bytes(s: u64, i: i32, text: i32, x: [u8]) -> i32 = "bcg_sql_bytes";
+    priv fn kind(s: u64, i: i32) -> i32 = "bcg_sql_type";
+    priv fn integer(s: u64, i: i32) -> i64 = "bcg_sql_i64";
+    priv fn real(s: u64, i: i32) -> f64 = "bcg_sql_f64";
+    priv fn copy_bytes(s: u64, i: i32, mut dst: [u8]) -> i32 = "bcg_sql_copy";
+}
+
+pub linear struct Connection { priv raw: u64 }
+pub linear struct Statement { priv raw: u64, priv db: u64 }
+pub struct SqlError { pub code: i32, pub message: str }
+
+@derive(std.Eq)
+pub enum SqlValue { Null, Integer(i64), Real(f64), Text(str), Blob(Vec<u8>) }
+
+priv fn check_sql(db: u64, rc: i32) needs { Sqlite } fails { SqlError } {
+    if rc == 0 { return }
+    let empty: Vec<u8> = []
+    let n = Sqlite.error(db, mut empty.slice_mut(0, 0))
+    let buf = Vec.zeroed_u8(n)
+    let _ = Sqlite.error(db, mut buf.slice_mut(0, n))
+    fail SqlError { code: rc, message: buf.to_str() ?? "SQLite error $rc" }
+}
+
+priv fn cstring(value: str) -> std.ffi.CStr needs { std.mem.Arena } fails { SqlError } {
+    std.ffi.CStr.from_str(value) catch { _ => fail SqlError { code: 21, message: "unexpected NUL in SQL or path" } }
+}
+
+pub fn open_sqlite(path: str, readonly: bool) -> Connection needs { Sqlite } fails { SqlError } {
+    let raw: u64 = 0
+    let rc = provide { std.mem.Arena } { Sqlite.open(cstring(path)?, if readonly { 1 } else { 0 }, mut raw) }
+    let db = Connection { raw }
+    errdefer db.close()
+    check_sql(raw, rc)?
+    db.exec("PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON")?
+    if !readonly { db.exec("PRAGMA journal_mode=WAL")? }
+    db.exec("PRAGMA synchronous=NORMAL; PRAGMA cache_size=-64000; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=268435456")?
+    move db
+}
+
+/// close_v2 keeps the underlying connection alive until outstanding statements finalize.
+pub fn Connection.close(move db: Connection) needs { Sqlite } {
+    let Connection { raw } = move db
+    let _ = Sqlite.close(raw)
+}
+
+pub fn Connection.exec(db: Connection, sql: str) needs { Sqlite } fails { SqlError } {
+    check_sql(db.raw, provide { std.mem.Arena } { Sqlite.exec(db.raw, cstring(sql)?) })?
+}
+
+pub fn Connection.prepare(db: Connection, sql: str) -> Statement needs { Sqlite } fails { SqlError } {
+    let raw: u64 = 0
+    check_sql(db.raw, provide { std.mem.Arena } { Sqlite.prepare(db.raw, cstring(sql)?, mut raw) })?
+    if raw == 0 { fail SqlError { code: 21, message: "empty SQL statement" } }
+    Statement { raw, db: db.raw }
+}
+
+pub fn Statement.finalize(move s: Statement) needs { Sqlite } {
+    let Statement { raw, .. } = move s
+    let _ = Sqlite.finalize(raw)
+}
+
+/// Bindings are one-based. SQLite copies text and blob bytes before returning.
+pub fn Statement.bind(s: Statement, i: i32, value: SqlValue) needs { Sqlite } fails { SqlError } {
+    let rc = match value {
+        .Null => Sqlite.bind_null(s.raw, i),
+        .Integer(x) => Sqlite.bind_int(s.raw, i, x),
+        .Real(x) => Sqlite.bind_real(s.raw, i, x),
+        .Text(x) => Sqlite.bind_bytes(s.raw, i, 1, x),
+        .Blob(x) => Sqlite.bind_bytes(s.raw, i, 0, x),
+    }
+    check_sql(s.db, rc)?
+}
+
+pub fn Statement.step(s: Statement) -> bool needs { Sqlite } fails { SqlError } {
+    let rc = Sqlite.step(s.raw)
+    if rc == 100 { return true }
+    if rc != 101 { check_sql(s.db, rc)? }
+    false
+}
+
+pub fn Statement.reset(s: Statement) needs { Sqlite } fails { SqlError } {
+    check_sql(s.db, Sqlite.reset(s.raw))?
+}
+
+/// Columns are zero-based. Return owned bytes, valid across step/reset/finalize.
+pub fn Statement.column(s: Statement, i: i32) -> SqlValue needs { Sqlite } fails { SqlError } {
+    let kind = Sqlite.kind(s.raw, i)
+    if kind == 5 { return .Null }
+    if kind == 1 { return .Integer(Sqlite.integer(s.raw, i)) }
+    if kind == 2 { return .Real(Sqlite.real(s.raw, i)) }
+    if kind == 0 { fail SqlError { code: 25, message: "no active column $i" } }
+    let empty: Vec<u8> = []
+    let len = Sqlite.copy_bytes(s.raw, i, mut empty.slice_mut(0, 0))
+    if len < 0 { fail SqlError { code: 7, message: "SQLite column allocation failed" } }
+    let n = len.to_u64()
+    let buf = Vec.zeroed_u8(n)
+    if Sqlite.copy_bytes(s.raw, i, mut buf.slice_mut(0, n)) != len {
+        fail SqlError { code: 7, message: "SQLite column copy failed" }
+    }
+    if kind == 4 { return .Blob(move buf) }
+    let text = buf.into_str() catch { _ => fail SqlError { code: 20, message: "invalid UTF-8 in column $i" } }
+    .Text(move text)
+}
+
+/// SQLite resolves duplicate savepoint names to the innermost active one.
+pub fn Connection.transaction(db: Connection, body: |Connection| -> () from { body } fails E) needs { Sqlite } fails { SqlError, E } {
+    let nested = Sqlite.autocommit(db.raw) == 0
+    db.exec(if nested { "SAVEPOINT bcg_nested" } else { "BEGIN IMMEDIATE" })?
+    errdefer {
+        if Sqlite.autocommit(db.raw) == 0 {
+            let _ = try db.exec(if nested { "ROLLBACK TO bcg_nested; RELEASE bcg_nested" } else { "ROLLBACK" })
+        }
+    }
+    body(db)?
+    db.exec(if nested { "RELEASE bcg_nested" } else { "COMMIT" })?
+}
