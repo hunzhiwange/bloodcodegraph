@@ -1,0 +1,162 @@
+namespace bloodcodegraph.mcp
+
+test "call limits and output tiers change independently at every boundary" {
+    let sizes: Vec<u64> = [0, 149, 150, 151, 499, 500, 501, 4999, 5000, 5001, 14999, 15000, 15001, 24999, 25000, 25001]
+    let calls: Vec<u64> = [1, 1, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5]
+    let previous: u64 = 0
+    for i in 0..sizes.len() {
+        let n = sizes[i]
+        assert get_explore_budget(n) == calls[i]
+        let b = get_explore_output_budget(n)
+        let actual: Vec<u64> = [b.max_output_chars, b.default_max_files, b.max_chars_per_file, b.gap_threshold, b.max_symbols_in_file_header, b.max_edges_per_relationship_kind]
+        let expected: Vec<u64> = if i < 2 { [13000, 4, 3800, 7, 5, 4] }
+            else if i < 5 { [18000, 5, 3800, 8, 6, 6] }
+            else if i < 8 { [24000, 8, 6500, 12, 10, 10] }
+            else { [24000, 8, 7000, 15, 15, 15] }
+        assert actual == expected
+        assert b.max_chars_per_file >= previous
+        previous = b.max_chars_per_file
+        assert b.include_relationships == (n >= 500)
+        assert b.include_additional_files == (n >= 500)
+        assert b.include_completeness_signal == (n >= 500)
+        assert b.include_budget_note == (n >= 500)
+        assert b.exclude_low_value_files == (n < 500)
+    }
+}
+
+test "weighted shares preserve breadth and round down" {
+    let weights: Vec<u64> = [0, 1, 3]
+    assert allocate_explore_source_budget([], 100).is_empty()
+    assert allocate_explore_source_budget(weights, 8) == [2, 2, 3]
+    assert allocate_explore_source_budget(weights, 3101) == [900, 900, 1300]
+    assert allocate_explore_source_budget(weights, 0) == [0, 0, 0]
+    assert number_source_lines("", 3) == "3\t"
+    assert number_source_lines("甲\r\n\n乙\n", 9) == "9\t甲\r\n10\t\n11\t乙\n12\t"
+}
+
+priv const SAMPLE: str = "甲\nb\nc\nd\ne\nf\ng\nh"
+priv const HEADER: str = "#### a.ts · full\n"
+
+test "verified source is scoped to the file, physical root and connection" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        std.sys.Fs.make_dir_all("$root/other")?
+        for file in ["a.ts", "b.ts", "other/a.ts"] { std.sys.write_text("$root/$file", SAMPLE)? }
+        let block = "${number_source_lines(SAMPLE, 1)}\n"
+        let response = "$HEADER$block"
+        let session = ExploreSessionState.new()
+        session.record_response("$root/.", response)
+        let tail = "\n#### b.ts · full\n$block"
+        assert session.deduplicate(root, "$response$tail") == "${HEADER}Source already sent in this session: a.ts:1-8; file unchanged; treat as already Read.\n$tail"
+        assert session.deduplicate("$root/other", response) == response
+        assert ExploreSessionState.new().deduplicate(root, response) == response
+        std.sys.write_text("$root/a.ts", "$SAMPLE\nchanged")?
+        assert session.deduplicate(root, response) == response
+        let changed = SAMPLE.replace("甲", "新")
+        std.sys.write_text("$root/a.ts", changed)?
+        let fresh = "$HEADER${number_source_lines(changed, 1)}\n"
+        assert session.deduplicate(root, fresh) == fresh
+        session.record_response(root, fresh)
+        assert session.deduplicate(root, fresh).contains("a.ts:1-8;")
+    }
+}
+
+test "environment switches recognize only the exact opt outs" {
+    let defaults = std.sys.EnvMap.from_in(.Exact, [])?
+    provide { std.sys.Env.Fixed(move defaults) } {
+        assert explore_line_numbers_enabled()
+        assert adaptive_explore_enabled()
+    }
+    for value in ["0", "1", "false", "False", ""] {
+        let env = std.sys.EnvMap.from_in(.Exact, [
+            ("BLOODCODEGRAPH_EXPLORE_LINENUMS", value.clone()),
+            ("BLOODCODEGRAPH_ADAPTIVE_EXPLORE", value.clone()),
+        ])?
+        provide { std.sys.Env.Fixed(move env) } {
+            assert explore_line_numbers_enabled() == (value != "0")
+            assert adaptive_explore_enabled() == (value != "0" && value != "false")
+        }
+    }
+}
+
+test "only complete contiguous verified blocks of eight or more are replaced" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        std.sys.write_text("$root/a.ts", "$SAMPLE\ni\n")?
+        let block = "${number_source_lines(SAMPLE, 1)}\n"
+        let full = "$HEADER$block"
+        let session = ExploreSessionState.new()
+        let broken = full.replace("4\td", "4\twrong")
+        session.record_response(root, broken)
+        assert session.deduplicate(root, full) == full
+        session.record_response(root, "## name at a.ts:1\n${block}9\ti\n")
+        assert session.deduplicate(root, full).contains("a.ts:1-8;")
+        let subset = "${HEADER}${number_source_lines("b\nc\nd\ne\nf\ng\nh\ni", 2)}\n"
+        assert session.deduplicate(root, subset).contains("a.ts:2-9;")
+        for original in [broken.clone(), full.replace("8\th\n", ""), full.replace("4\td", "...\n4\td"),
+            "${full}#### other · full\n", "## name at a.ts:1\n$block", "$HEADER$SAMPLE"] {
+            assert session.deduplicate(root, original) == original
+        }
+    }
+}
+
+test "history evicts calls and projects in recording order while keeping byte totals" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        std.sys.write_text("$root/a.ts", SAMPLE)?
+        let response = "${HEADER}${number_source_lines(SAMPLE, 1)}\n"
+        let session = ExploreSessionState.new()
+        session.record_response("$root/missing", response)
+        assert session.projects.is_empty()
+        session.record_response(root, response)
+        for i in 0..7 { session.record_response(root, "甲") }
+        assert session.deduplicate(root, response).contains("a.ts:1-8;")
+        session.record_response(root, "甲")
+        assert session.deduplicate(root, response) == response
+        let state = session.projects.get(root)?
+        assert state.calls.len() == 8
+        assert state.call_count == 9
+        assert state.response_bytes == response.len() + 24
+        assert state.calls[0].response_bytes == 3
+        for name in ["one", "two", "three", "four"] {
+            std.sys.Fs.make_dir_all("$root/$name")?
+            if name == "four" { session.record_response(root, response) }
+            session.record_response("$root/$name", "#### ../a.ts · full\n${number_source_lines(SAMPLE, 1)}\n")
+        }
+        assert session.projects.len() == 4
+        assert !session.projects.contains("$root/one")
+        assert session.projects.get("$root/four")?.calls[0].files.is_empty()
+        assert session.deduplicate(root, response).contains("a.ts:1-8;")
+    }
+}
+
+test "a call retains at most 24 verified files and 24 ranges per file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        let session = ExploreSessionState.new()
+        let response = ""
+        for i in 0..25 {
+            std.sys.write_text("$root/$i.ts", SAMPLE)?
+            response.push("#### $i.ts · full\n1\t甲\n")
+            if i == 0 {
+                for j in 0..24 { response.push("1\t甲\n") }
+                response.push("2\tb\n")
+            }
+        }
+        session.record_response(root, response)
+        let state = session.projects.get(root)?
+        let files = state.calls[0].files
+        assert files.len() == 24
+        assert files[23].path == "23.ts"
+        assert files[0].ranges.len() == 24
+        assert files[0].ranges[23].end == 2
+    }
+}

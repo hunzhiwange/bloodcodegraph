@@ -1,0 +1,76 @@
+namespace bloodcodegraph.mcp
+
+@derive(Copy, std.Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ExploreOutputBudget {
+    pub max_output_chars: u64
+    pub default_max_files: u64
+    pub max_chars_per_file: u64
+    pub gap_threshold: u64
+    pub max_symbols_in_file_header: u64
+    pub max_edges_per_relationship_kind: u64
+    pub include_relationships: bool
+    pub include_additional_files: bool
+    pub include_completeness_signal: bool
+    pub include_budget_note: bool
+    pub exclude_low_value_files: bool
+}
+
+pub fn get_explore_budget(file_count: u64) -> u64 {
+    if file_count < 500 { return 1 }
+    if file_count < 5000 { return 2 }
+    if file_count < 15000 { return 3 }
+    if file_count < 25000 { return 4 }
+    5
+}
+
+priv fn output_tier(chars: u64, files: u64, per_file: u64, gap: u64, symbols: u64, edges: u64, detailed: bool) -> ExploreOutputBudget {
+    ExploreOutputBudget {
+        max_output_chars: chars, default_max_files: files, max_chars_per_file: per_file,
+        gap_threshold: gap, max_symbols_in_file_header: symbols, max_edges_per_relationship_kind: edges,
+        include_relationships: detailed, include_additional_files: detailed,
+        include_completeness_signal: detailed, include_budget_note: detailed,
+        exclude_low_value_files: !detailed,
+    }
+}
+
+pub fn get_explore_output_budget(file_count: u64) -> ExploreOutputBudget {
+    if file_count < 150 { return output_tier(13000, 4, 3800, 7, 5, 4, false) }
+    if file_count < 500 { return output_tier(18000, 5, 3800, 8, 6, 6, false) }
+    if file_count < 5000 { return output_tier(24000, 8, 6500, 12, 10, 10, true) }
+    output_tier(24000, 8, 7000, 15, 15, 15, true)
+}
+
+pub fn explore_line_numbers_enabled() -> bool needs { std.sys.Env } {
+    (std.sys.Env.var("BLOODCODEGRAPH_EXPLORE_LINENUMS") ?? "") != "0"
+}
+
+pub fn adaptive_explore_enabled() -> bool needs { std.sys.Env } {
+    let value = std.sys.Env.var("BLOODCODEGRAPH_ADAPTIVE_EXPLORE") ?? ""
+    value != "0" && value != "false"
+}
+
+pub fn number_source_lines(slice: str, first_line_number: u64) -> str {
+    let output = ""
+    let lines = slice.split("\n")
+    for i in 0..lines.len() {
+        if i > 0 { output.push("\n") }
+        std.text.push_u64(mut output, first_line_number + i)
+        output.push("\t")
+        output.push(lines[i])
+    }
+    output
+}
+
+pub fn allocate_explore_source_budget(weights: Vec<u64>, total: u64) -> Vec<u64> {
+    if weights.is_empty() { return [] }
+    let floor = std.num.min(700, total / weights.len())
+    let remaining = total - floor * weights.len()
+    let sum: u64 = 0
+    for weight in weights { sum += std.num.max(weight, 1) }
+    let shares: Vec<u64> = []
+    for weight in weights {
+        shares.push(floor + remaining * std.num.max(weight, 1) / sum)
+    }
+    shares
+}

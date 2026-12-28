@@ -1,0 +1,169 @@
+namespace bloodcodegraph.mcp
+
+@derive(Copy)
+pub struct EmittedRange {
+    pub start: u64
+    pub end: u64
+}
+
+pub struct FileEmission {
+    pub path: str
+    pub ranges: Vec<EmittedRange>
+    pub fingerprint: str
+}
+
+pub struct CallRecord {
+    pub files: Vec<FileEmission>
+    pub response_bytes: u64
+}
+
+pub struct ProjectState {
+    pub call_count: u64 = 0
+    pub response_bytes: u64 = 0
+    pub calls: Vec<CallRecord> = []
+}
+
+/// One instance per connection. Insertion order tracks the last successful call.
+pub struct ExploreSessionState {
+    pub projects: Map<str, ProjectState>
+    pub warned_indexes: Set<str>
+}
+
+pub fn ExploreSessionState.new() -> ExploreSessionState {
+    ExploreSessionState { projects: Map.new(), warned_indexes: Set.new() }
+}
+
+priv fn history_root(root: str) -> Option<str> needs { std.sys.Fs } {
+    if root.is_empty() || root.contains("\x00") { return .None }
+    let real = std.path.resolve(root) catch { std.sys.IoError { .. } => return .None }
+    let info = std.sys.Fs.stat(real) catch { std.sys.IoError { .. } => return .None }
+    if !(info.kind is .Dir) { return .None }
+    .Some(real)
+}
+
+priv fn history_header(line: str) -> Option<str> {
+    if line.starts_with("#### ") {
+        let end = line.find_from(" · ", 5) catch { std.NotFound { .. } => return .None }
+        return .Some(line[5..end].clone())
+    }
+    if line.starts_with("## ") {
+        let at = std.text.rfind(line, " at ") catch { std.NotFound { .. } => return .None }
+        let end = std.text.rfind(line, ":") catch { std.NotFound { .. } => return .None }
+        if at >= 3 && end > at + 4 { return .Some(line[at + 4..end].clone()) }
+    }
+    .None
+}
+
+priv struct SourceSnapshot {
+    priv lines: Vec<str>
+    priv fingerprint: str
+}
+
+priv fn snapshot_source(root: str, path: str) -> Option<SourceSnapshot> needs { std.sys.Fs } {
+    let .Ready(target) = bloodcodegraph.project.within_root(root, path) else { return .None }
+    if bloodcodegraph.project.is_sensitive_file(path) || bloodcodegraph.project.is_sensitive_file(target) { return .None }
+    let info = std.sys.Fs.stat(target) catch { std.sys.IoError { .. } => return .None }
+    if !(info.kind is .File) { return .None }
+    let source = std.sys.Fs.read_text(target) catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    let digest = std.enc.hex_32(std.crypto.sha256(source))
+    .Some(SourceSnapshot { lines: source.lines(), fingerprint: digest })
+}
+
+priv fn FileEmission.record_line(mut file: FileEmission, number: u64) {
+    let n = file.ranges.len()
+    if n > 0 && file.ranges[n - 1].end + 1 == number {
+        file.ranges[n - 1].end = number
+    } else if n < 24 {
+        file.ranges.push(EmittedRange { start: number, end: number })
+    }
+}
+
+priv fn verified_files(root: str, response: str) -> Vec<FileEmission> needs { std.sys.Fs } {
+    let files: Vec<FileEmission> = []
+    let path = ""
+    let current: Option<SourceSnapshot> = .None
+    for line in response.lines() {
+        if history_header(line) is .Some(name) {
+            if files.len() >= 24 { break }
+            path = name.clone()
+            current = snapshot_source(root, path)
+            continue
+        }
+        let .Some(source) = current else { continue }
+        let tab = line.find("\t") catch { std.NotFound { .. } => continue }
+        let number = std.num.parse_u64(line[0..tab]) ?? 0
+        if number == 0 || number > source.lines.len() || source.lines[number - 1] != line[tab + 1..line.len()] { continue }
+        let index: u64 = 0
+        while index < files.len() && files[index].path != path { index += 1 }
+        if index == files.len() {
+            files.push(FileEmission { path: path.clone(), ranges: [], fingerprint: source.fingerprint.clone() })
+        }
+        files[index].record_line(number)
+    }
+    files
+}
+
+/// Record only the final, successful explore response after rendering and truncation.
+pub fn ExploreSessionState.record_response(mut session: ExploreSessionState, root: str, response: str) needs { std.sys.Fs } {
+    let .Some(real) = history_root(root) else { return }
+    let state = session.projects.shift_remove(real) ?? ProjectState {}
+    state.call_count = state.call_count.saturating_add(1)
+    state.response_bytes = state.response_bytes.saturating_add(response.len())
+    if state.calls.len() == 8 { state.calls = state.calls.slice(1, 8) }
+    state.calls.push(CallRecord { files: verified_files(real, response), response_bytes: response.len() })
+    session.projects.insert(real, state)
+    if session.projects.len() > 4 {
+        let oldest = session.projects.keys_view()[0].clone()
+        let _ = session.projects.shift_remove(oldest)
+    }
+}
+
+priv fn ProjectState.covers(state: ProjectState, file: FileEmission, span: EmittedRange) -> bool {
+    for call in state.calls {
+        for old in call.files {
+            if old.path != file.path || old.fingerprint != file.fingerprint { continue }
+            for prior in old.ranges {
+                if prior.start <= span.start && prior.end >= span.end { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn replace_block(output: str, path: str, source: SourceSnapshot, span: EmittedRange) -> str {
+    let header = "#### $path · "
+    let begin = if output.starts_with(header) { 0 } else {
+        let newline = output.find("\n$header") catch { std.NotFound { .. } => return output.clone() }
+        newline + 1
+    }
+    let stop = output.find_from("\n#### ", begin + header.len()) ?? output.len()
+    let block = ""
+    for number in span.start..=span.end {
+        block.push("$number\t${source.lines[number - 1]}\n")
+    }
+    let offset = output.find_from(block, begin) catch { std.NotFound { .. } => return output.clone() }
+    if offset + block.len() > stop { return output.clone() }
+    let note = "Source already sent in this session: $path:${span.start}-${span.end}; file unchanged; treat as already Read.\n"
+    "${output[0..offset]}$note${output[offset + block.len()..output.len()]}"
+}
+
+/// Only flow rendering opts in. A read never advances the connection history.
+pub fn ExploreSessionState.deduplicate(session: ExploreSessionState, root: str, response: str) -> str needs { std.sys.Fs } {
+    let .Some(real) = history_root(root) else { return response.clone() }
+    let .Some(state) = session.projects.get_view(real) else { return response.clone() }
+    let output = response.clone()
+    for file in verified_files(real, response) {
+        let checked: Option<SourceSnapshot> = .None
+        for span in file.ranges {
+            if span.end - span.start + 1 < 8 || !state.covers(file, span) { continue }
+            if checked.is_none() { checked = snapshot_source(real, file.path) }
+            let .Some(source) = checked else { break }
+            if source.fingerprint != file.fingerprint { break }
+            output = replace_block(output, file.path, source, span)
+        }
+    }
+    output
+}
