@@ -1,0 +1,148 @@
+namespace bloodcodegraph.tools
+
+pub struct FilesOutput {
+    pub result: bloodcodegraph.mcp.ToolResult
+    pub rows: Vec<bloodcodegraph.model.FileRecord>
+}
+
+// This is an index prefix, never a project root or a path to open on disk.
+priv fn directory_filter(raw: str) -> str {
+    let path = raw.replace("\\", "/")
+    let start: u64 = 0
+    let end = path.len()
+    while start < end {
+        if path.byte(start) == 47 { start += 1 }
+        else if path[start..end].starts_with("./") { start += 2 }
+        else { break }
+    }
+    while end > start && path.byte(end - 1) == 47 { end -= 1 }
+    if path[start..end] == "." { "" } else { path[start..end].clone() }
+}
+
+pub fn filter_indexed_files(all: Vec<bloodcodegraph.model.FileRecord>, path: Option<str>, pattern: Option<str>)
+    -> Vec<bloodcodegraph.model.FileRecord> {
+    let dir = directory_filter(path ?? "")
+    let prefix = "$dir/"
+    let rows: Vec<bloodcodegraph.model.FileRecord> = []
+    for file in all {
+        if !dir.is_empty() && file.path != dir && !file.path.starts_with(prefix) { continue }
+        if pattern is .Some(glob) && !bloodcodegraph.search.matches_search_path(glob, file.path) { continue }
+        rows.push(file.clone())
+    }
+    rows
+}
+
+priv fn metadata(file: bloodcodegraph.model.FileRecord, include: bool) -> str {
+    if include { " (${file.language.key()}, ${file.node_count} symbols)" } else { "" }
+}
+
+priv struct LanguageGroup {
+    language: str
+    indices: Vec<u64> = []
+}
+
+priv fn grouped_files(rows: Vec<bloodcodegraph.model.FileRecord>, include: bool) -> Vec<str> {
+    let groups: Vec<LanguageGroup> = []
+    let indices = Map.new<str, u64>()
+    for i in 0..rows.len() {
+        let lang = rows[i].language.key()
+        let index = indices.get(lang) ?? groups.len()
+        if index == groups.len() {
+            indices.insert(lang.clone(), index)
+            groups.push(LanguageGroup { language: lang })
+        }
+        groups[index].indices.push(i)
+    }
+    groups.sort_by({ a, b =>
+        if a.indices.len() != b.indices.len() { return b.indices.len().cmp(a.indices.len()) }
+        std.text.cmp(a.language, b.language)
+    })
+    let lines: Vec<str> = ["## Files by Language (${rows.len()} total)", ""]
+    for group in groups {
+        lines.push("### ${group.language} (${group.indices.len()})")
+        for i in group.indices {
+            let suffix = if include { " (${rows[i].node_count} symbols)" } else { "" }
+            lines.push("- ${rows[i].path}$suffix")
+        }
+        lines.push("")
+    }
+    lines
+}
+
+priv struct TreeEntry {
+    name: str
+    suffix: str = ""
+    directory: bool
+    index: u64
+}
+
+priv fn render_tree(dirs: Vec<Vec<TreeEntry>>, index: u64, prefix: str, mut lines: Vec<str>) {
+    for i in 0..dirs[index].len() {
+        let last = i + 1 == dirs[index].len()
+        let branch = if last { "└── " } else { "├── " }
+        let child = dirs[index][i]
+        lines.push("$prefix$branch${child.name}${child.suffix}")
+        if child.directory {
+            let indent = if last { "    " } else { "│   " }
+            render_tree(dirs, child.index, "$prefix$indent", mut lines)
+        }
+    }
+}
+
+priv fn tree_files(rows: Vec<bloodcodegraph.model.FileRecord>, include: bool, depth: u64) -> Vec<str> {
+    let dirs: Vec<Vec<TreeEntry>> = [[]]
+    let indices = Map.new<str, u64>()
+    for file in rows {
+        let parts = file.path.split("/")
+        let parent: u64 = 0
+        let path = ""
+        for i in 0..parts.len() {
+            if i >= depth { break }
+            if i + 1 == parts.len() {
+                dirs[parent].push(TreeEntry { name: parts[i].clone(), suffix: metadata(file, include), directory: false, index: 0 })
+                break
+            }
+            path.push("/${parts[i]}")
+            let child = indices.get(path) ?? dirs.len()
+            if child == dirs.len() {
+                indices.insert(path.clone(), child)
+                dirs[parent].push(TreeEntry { name: parts[i].clone(), directory: true, index: child })
+                dirs.push([])
+            }
+            parent = child
+        }
+    }
+    for i in 0..dirs.len() {
+        dirs[i].sort_by({ a, b =>
+            if a.directory && !b.directory { return .Less }
+            if b.directory && !a.directory { return .Greater }
+            std.text.cmp(a.name, b.name)
+        })
+    }
+    let lines: Vec<str> = ["## Project Structure (${rows.len()} files)", ""]
+    render_tree(dirs, 0, "", mut lines)
+    lines
+}
+
+pub fn files(g: bloodcodegraph.api.CodeGraph, args: std.json.Value)
+    -> FilesOutput needs { bloodcodegraph.db.Sqlite } {
+    let all = g.get_files()
+    if all.is_empty() {
+        return FilesOutput { result: bloodcodegraph.mcp.text_result("No files indexed. Run `bloodcodegraph index` first."), rows: [] }
+    }
+    let rows = filter_indexed_files(all, string_arg(args, "path"), string_arg(args, "pattern"))
+    if rows.is_empty() {
+        return FilesOutput { result: bloodcodegraph.mcp.text_result("No files found matching the criteria."), rows: [] }
+    }
+    rows.sort_by({ a, b => std.text.cmp(a.path, b.path) })
+    let include = (args.get("includeMetadata") ?? std.json.Value.Null).as_bool() ?? true
+    let format = string_arg(args, "format") ?? "tree"
+    let lines = if format == "flat" {
+        let flat: Vec<str> = ["## Files (${rows.len()})", ""]
+        for file in rows { flat.push("- ${file.path}${metadata(file, include)}") }
+        flat
+    } else if format == "grouped" { grouped_files(rows, include) }
+    else { tree_files(rows, include, bounded_arg(args, "maxDepth", std.u64.MAX, 20)) }
+    let output = bloodcodegraph.mcp.truncate_output(std.text.join(lines, "\n"))
+    FilesOutput { result: bloodcodegraph.mcp.text_result(output), rows: move rows }
+}

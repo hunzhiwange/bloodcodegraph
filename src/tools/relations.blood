@@ -1,0 +1,133 @@
+namespace bloodcodegraph.tools
+
+@derive(std.Json)
+pub struct RelationRow {
+    pub node: bloodcodegraph.model.Node
+    @std.Json(omit_empty) pub edge: Option<bloodcodegraph.model.Edge> = .None
+}
+
+@derive(std.Json)
+pub struct RelationGroup {
+    pub definition: bloodcodegraph.model.Node
+    pub total: u64
+    pub rows: Vec<RelationRow>
+}
+
+pub struct RelationOutput {
+    pub result: bloodcodegraph.mcp.ToolResult
+    pub groups: Vec<RelationGroup>
+    pub note: Option<str> = .None
+}
+
+priv fn definition(n: bloodcodegraph.model.Node) -> bool {
+    match n.kind {
+        .Class | .Struct | .Interface | .Trait | .Protocol | .Function | .Method | .Component => true,
+        _ => false,
+    }
+}
+
+priv fn compare_nodes(a: bloodcodegraph.model.Node, b: bloodcodegraph.model.Node) -> Ordering {
+    if a.file_path != b.file_path { return std.text.cmp(a.file_path, b.file_path) }
+    if a.start_line != b.start_line { return a.start_line.cmp(b.start_line) }
+    std.text.cmp(a.name, b.name)
+}
+
+priv fn definitions(g: bloodcodegraph.api.CodeGraph, symbol: str)
+    -> Vec<bloodcodegraph.model.Node> needs { bloodcodegraph.db.Sqlite } {
+    let nodes = g.get_nodes_by_name(symbol).filter { n => definition(n) }
+    if nodes.is_empty() { nodes = g.find_symbol_matches(symbol).filter { n => definition(n) } }
+    nodes.sort_by({ a, b => compare_nodes(a, b) })
+    move nodes
+}
+
+priv fn narrow(nodes: Vec<bloodcodegraph.model.Node>, root: str, hint: str) -> Vec<bloodcodegraph.model.Node> {
+    let path = hint.clone()
+    if path.starts_with("$root/") { path = path[root.len() + 1..path.len()].clone() }
+    while path.starts_with("./") { path = path[2..path.len()].clone() }
+    let exact = nodes.filter { n => n.file_path == path }
+    if !exact.is_empty() { return move exact }
+    nodes.filter { n => n.file_path.ends_with("/$path") }
+}
+
+priv fn relation_group(g: bloodcodegraph.api.CodeGraph, kind: str, node: bloodcodegraph.model.Node, depth: u64, limit: u64)
+    -> RelationGroup needs { bloodcodegraph.db.Sqlite } {
+    let rows: Vec<RelationRow> = []
+    if kind == "Impact" {
+        let graph = g.get_impact_radius(node.id, depth)
+        for id in graph.nodes.keys() {
+            if id == node.id { continue }
+            if graph.nodes.get_view(id) is .Some(n) { rows.push(RelationRow { node: n.to_owned() }) }
+        }
+    } else {
+        let edges = if kind == "Callers" { g.get_callers(node.id, 1) } else { g.get_callees(node.id, 1) }
+        let seen = Set.new<str>()
+        for hit in edges {
+            if seen.insert(hit.node.id.clone()) {
+                rows.push(RelationRow { node: hit.node.clone(), edge: .Some(hit.edge.clone()) })
+            }
+        }
+    }
+    rows.sort_by({ a, b => compare_nodes(a.node, b.node) })
+    let total = rows.len()
+    while rows.len() > limit { let _ = try rows.pop() }
+    RelationGroup { definition: node.clone(), total: total, rows: move rows }
+}
+
+priv fn relations(g: bloodcodegraph.api.CodeGraph, args: std.json.Value, kind: str)
+    -> RelationOutput needs { bloodcodegraph.db.Sqlite } {
+    let symbol = (string_arg(args, "symbol") ?? "").trim().clone()
+    let hint = (string_arg(args, "file") ?? "").trim().replace("\\", "/")
+    let nodes = definitions(g, symbol)
+    if nodes.is_empty() {
+        return RelationOutput { result: bloodcodegraph.mcp.text_result("No definition found for `$symbol`"), groups: [] }
+    }
+    let note: Option<str> = .None
+    let lines: Vec<str> = []
+    if !hint.is_empty() {
+        let selected = narrow(nodes, g.get_project_root(), hint)
+        if selected.is_empty() {
+            let warning = "no definition of \"$symbol\" matches file `$hint`; showing all definitions."
+            lines.push(warning.clone())
+            lines.push("")
+            note = .Some(warning)
+        } else { nodes = move selected }
+    }
+    if nodes.len() > 1 {
+        lines.push("## $kind: ${nodes.len()} distinct definitions named \"$symbol\"")
+    } else { lines.push("## $kind for `$symbol` (${location(nodes[0])})") }
+    let depth = bounded_arg(args, "depth", 2, 8)
+    let limit = bounded_arg(args, "limit", 20, 100)
+    let groups: Vec<RelationGroup> = []
+    for node in nodes {
+        if nodes.len() > 1 {
+            lines.push("")
+            lines.push("### ${symbol_label(node)} (${location(node)})")
+        }
+        let group = relation_group(g, kind, node, depth, limit)
+        if kind == "Impact" { lines.push("- affects ${group.total} symbols") }
+        else if group.total == 0 { lines.push("- No ${std.text.ascii_lower_str(kind)} found") }
+        for row in group.rows {
+            let label = "${symbol_label(row.node)} at ${location(row.node)}"
+            if row.edge is .Some(edge) { lines.push("- $label via ${edge.kind.key()}") }
+            else { lines.push("  - $label") }
+        }
+        groups.push(move group)
+    }
+    let output = bloodcodegraph.mcp.truncate_output(std.text.join(lines, "\n"))
+    RelationOutput { result: bloodcodegraph.mcp.text_result(output), groups: move groups, note: note }
+}
+
+pub fn callers(g: bloodcodegraph.api.CodeGraph, args: std.json.Value)
+    -> RelationOutput needs { bloodcodegraph.db.Sqlite } {
+    relations(g, args, "Callers")
+}
+
+pub fn callees(g: bloodcodegraph.api.CodeGraph, args: std.json.Value)
+    -> RelationOutput needs { bloodcodegraph.db.Sqlite } {
+    relations(g, args, "Callees")
+}
+
+pub fn impact(g: bloodcodegraph.api.CodeGraph, args: std.json.Value)
+    -> RelationOutput needs { bloodcodegraph.db.Sqlite } {
+    relations(g, args, "Impact")
+}

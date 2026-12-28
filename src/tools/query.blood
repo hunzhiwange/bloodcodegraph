@@ -1,0 +1,105 @@
+namespace bloodcodegraph.tools
+
+priv fn string_arg(args: std.json.Value, key: str) -> Option<str> {
+    (args.get(key) ?? std.json.Value.Null).as_str()
+}
+
+priv fn bounded_arg(args: std.json.Value, key: str, fallback: u64, maximum: u64) -> u64 {
+    let .Some(n) = (args.get(key) ?? std.json.Value.Null).as_u64() else { return fallback }
+    if n == 0 { 1 } else if n > maximum { maximum } else { n }
+}
+
+priv fn location(node: bloodcodegraph.model.Node) -> str {
+    "${node.file_path}:${node.start_line}"
+}
+
+priv fn symbol_label(node: bloodcodegraph.model.Node) -> str {
+    "${node.kind.key()} `${node.name}`"
+}
+
+pub struct SearchOutput {
+    pub result: bloodcodegraph.mcp.ToolResult
+    pub hits: Vec<bloodcodegraph.search.SearchResult>
+    pub referenced_files: Set<str>
+}
+
+pub fn search_hits(g: bloodcodegraph.api.CodeGraph, query: str, kind: Option<str>, limit: u64)
+    -> Vec<bloodcodegraph.search.SearchResult> needs { bloodcodegraph.db.Sqlite } {
+    let options = bloodcodegraph.search.SearchOptions { limit: .Some(limit) }
+    if kind is .Some(raw) {
+        let key = if raw == "type" { "type_alias" } else { raw.clone() }
+        let filter = bloodcodegraph.model.NodeKind.from_key(key) catch { _ => return [] }
+        options.kinds.push(filter)
+    }
+    g.search_nodes(query, .Some(move options))
+}
+
+pub fn search(g: bloodcodegraph.api.CodeGraph, args: std.json.Value)
+    -> SearchOutput needs { bloodcodegraph.db.Sqlite } {
+    let query = string_arg(args, "query") ?? ""
+    let hits = search_hits(g, query, string_arg(args, "kind"), bounded_arg(args, "limit", 10, 100))
+    let paths = Set.new<str>()
+    let lines: Vec<str> = ["Found ${hits.len()} result(s) for `$query`:"]
+    for hit in hits {
+        let _ = paths.insert(hit.node.file_path.replace("\\", "/"))
+        lines.push("- ${symbol_label(hit.node)} at ${location(hit.node)}")
+    }
+    let result = if hits.is_empty() { bloodcodegraph.mcp.no_results(query) }
+        else { bloodcodegraph.mcp.text_result(std.text.join(lines, "\n")) }
+    SearchOutput { result: result, hits: move hits, referenced_files: move paths }
+}
+
+// The session owns watcher and worktree state. Keep the clock explicit for pending ages.
+pub struct StatusNotices {
+    pub mismatch: Option<str> = .None
+    pub degraded: Option<str> = .None
+    pub pending: Vec<bloodcodegraph.mcp.PendingFile> = []
+    pub now_ms: i64 = 0
+}
+
+priv fn status_header(state: StatusNotices) -> Vec<str> {
+    let lines: Vec<str> = ["## BloodCodeGraph Status", ""]
+    if state.mismatch is .Some(warning) {
+        let quoted = warning.replace("\n", "\n> ")
+        lines.push("> ⚠ $quoted")
+        lines.push("")
+    }
+    lines
+}
+
+priv fn status_reply(mut lines: Vec<str>) -> bloodcodegraph.mcp.ToolResult {
+    lines.push("Blood MCP tools are active for this indexed workspace.")
+    bloodcodegraph.mcp.text_result(std.text.join(lines, "\n"))
+}
+
+pub fn status_unavailable(state: StatusNotices) -> bloodcodegraph.mcp.ToolResult {
+    let lines = status_header(state)
+    status_reply(mut lines)
+}
+
+pub fn status(g: bloodcodegraph.api.CodeGraph, state: StatusNotices)
+    -> bloodcodegraph.mcp.ToolResult needs { std.sys.Fs, bloodcodegraph.db.Sqlite } {
+    let info = g.status() catch { _ => return status_unavailable(state) }
+    let lines = status_header(state)
+    lines.push("Project root: `${g.get_project_root()}`")
+    lines.push("Backend: node-sqlite")
+    if !info.journal_mode.is_empty() { lines.push("Journal mode: ${info.journal_mode}") }
+    lines.push("Indexed: ${info.stats.file_count} files, ${info.stats.node_count} nodes, ${info.stats.edge_count} edges")
+    lines.push("")
+    if state.degraded is .Some(reason) {
+        lines.push("### Auto-sync disabled:")
+        lines.push(reason.clone())
+        lines.push("")
+    }
+    if !state.pending.is_empty() {
+        lines.push("### Pending sync:")
+        lines.push("Watcher is waiting for the next batch sync; these graph entries may be stale until it completes.")
+        for file in state.pending {
+            let age = if state.now_ms > file.last_seen_ms { state.now_ms - file.last_seen_ms } else { 0 }
+            let action = if file.indexing { "indexing in progress" } else { "waiting for batch sync" }
+            lines.push("- ${file.path} (edited ${age}ms ago, $action)")
+        }
+        lines.push("")
+    }
+    status_reply(mut lines)
+}
