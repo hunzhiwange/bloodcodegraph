@@ -124,7 +124,7 @@ pub fn CodeGraph.find_symbol_matches_at(g: CodeGraph, symbol: str, file: Option<
     let rows = g.find_symbol_matches(symbol)
     let hint = bloodcodegraph.project.normalize_path((file ?? "").trim())
     if !hint.is_empty() {
-        let prefix = "$(g.project_root)/"
+        let prefix = "${g.project_root}/"
         if hint.starts_with(prefix) { hint = hint[prefix.len()..hint.len()].clone() }
         while hint.starts_with("./") { hint = hint[2..hint.len()].clone() }
         let exact = rows.filter { n => n.file_path == hint }

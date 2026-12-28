@@ -205,8 +205,14 @@ pub fn render_help(enabled: Vec<str>) -> str {
 pub fn render_command_help(cmd: CliCommand) -> str {
     let out = "Usage: bloodcodegraph ${usage(cmd)}\n\n${cmd.description}\n\nOptions:\n"
     for option in cmd.options {
+        // Some accepted query aliases and JSON modes are absent from the reference help.
+        if cmd.name == "explore" && (option.name == "--limit" || option.name == "--json") { continue }
+        if cmd.name == "node" && option.name == "--json" { continue }
+        if cmd.name == "impact" && option.name == "--limit" { continue }
+        let long_only = (cmd.name == "files" && option.name == "--filter") ||
+            (cmd.name != "node" && option.name == "--file" && option.short == "-f")
         let label = ""
-        if !option.short.is_empty() { label.push("${option.short}, ") }
+        if !long_only && !option.short.is_empty() { label.push("${option.short}, ") }
         label.push(option.name)
         if !option.parameter.is_empty() { label.push(" ${option.parameter}") }
         out.push(row(label, option.description))

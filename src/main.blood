@@ -10,6 +10,7 @@ pub struct Reply {
 
 pub fn dispatch(args: Vec<str>) -> Reply {
     let enabled: Vec<str> = ["version", "init", "index", "sync", "watch", "status", "unlock", "uninit"]
+    for name in bloodcodegraph.cli.query_commands() { enabled.push(name.clone()) }
     match bloodcodegraph.cli.parse_cli(args, enabled) {
         .Help(text) => Reply { code: 0, message: text.clone() },
         .Error(message) => Reply { code: 1, message: "error: $message" },
@@ -24,7 +25,10 @@ pub fn dispatch(args: Vec<str>) -> Reply {
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.sys.Threads.Live, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
         let reply = dispatch(std.os.args())
-        if reply.command is .Some(cmd) { return bloodcodegraph.cli.command_project(cmd) }
+        if reply.command is .Some(cmd) {
+            if bloodcodegraph.cli.query_commands().contains(cmd.command) { return bloodcodegraph.cli.command_query(cmd) }
+            return bloodcodegraph.cli.command_project(cmd)
+        }
         if reply.code != 0 {
             std.sys.Stdio.eprintln(reply.message)
             return reply.code

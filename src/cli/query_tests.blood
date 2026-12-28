@@ -1,0 +1,115 @@
+namespace bloodcodegraph.cli
+
+priv fn query_process(root: str, args: Vec<str>, input: str = "") -> std.sys.Output
+    needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let bin = std.sys.Env.var("BCG_BIN") ?? ""
+    let cmd = std.sys.command(bin)
+    if !input.is_empty() {
+        cmd = std.sys.command("/bin/sh")
+        cmd.args = ["-c", r#"printf '%s' "$1" | "$2" affected --stdin -q"#, "stdin", input.clone(), bin.clone()]
+    } else { cmd.args = args.clone() }
+    cmd.cwd = root.clone()
+    cmd.env = .Some(["HOME=$root/../home", "PATH=/usr/bin:/bin", "BLOODCODEGRAPH_MCP_TOOLS=search"])
+    cmd.timeout_ns = 15000000000
+    std.sys.Process.run_status(cmd)?
+}
+
+test "query help and missing projects do not initialize a database" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        for name in ["query","node","explore","files","callers","callees","impact","affected"] {
+            assert query_process(root, [name.clone(), "--help"])?.stdout.contains("Usage: bloodcodegraph $name")
+        }
+        let missing = query_process(root, ["query","entry"])?
+        assert missing.status is .Code(0) && missing.stdout.contains("isn't indexed")
+        assert query_process(root, ["query","entry","-j"])?.status is .Code(1)
+        assert query_process(root, ["affected","a.ts"])?.status is .Code(1)
+        assert query_process(root, ["node"])?.stderr.contains("missing required <name>")
+        assert !std.sys.Fs.exists("$root/.bloodcodegraph")?
+    }
+}
+
+test "CLI text uses shared tools and JSON selects definitions and neighbors without writing" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = "${std.path.resolve(tmp.path())?}/project"
+        std.sys.Fs.make_dir_all("$root/src")?
+        std.sys.Fs.make_dir_all("$root/other_src")?
+        std.sys.write_text("$root/src/a.ts", "function finish() {}\nfunction entry() { finish(); }\nfunction start() { entry(); }")?
+        std.sys.write_text("$root/other_src/a.ts", "function finish() {}\nfunction unrelated() { finish(); }")?
+        assert query_process(root, ["init","-i","-q"])?.status is .Code(0)
+        let db = "$root/.bloodcodegraph/bloodcodegraph.db"
+        let before = std.sys.Fs.read(db)?
+        let g = bloodcodegraph.api.CodeGraph.open_read_only(root, "")?
+        defer g.destroy()
+        let commands: Vec<Vec<str>> = [
+            ["query","finish","-k","function","-l","1"], ["files","src","--format","flat","--no-metadata"],
+            ["node","finish","-f","src/a.ts","--line","1"], ["explore","entry","finish","--max-files","1"],
+            ["callers","finish","-f","src/a.ts"], ["callees","entry"], ["impact","finish","-f","src/a.ts","-d","1"],
+            ["node","-f","src/a.ts","--offset","1","--limit","2"]
+        ]
+        let tools = ["search","files","node","explore","callers","callees","impact","node"]
+        let params = [r#"{"query":"finish","kind":"function","limit":1}"#, r#"{"path":"src","format":"flat","includeMetadata":false}"#,
+            r#"{"symbol":"finish","file":"src/a.ts","line":1,"includeCode":true}"#, r#"{"query":"entry finish","maxFiles":1}"#,
+            r#"{"symbol":"finish","file":"src/a.ts","limit":20}"#, r#"{"symbol":"entry","limit":20}"#,
+            r#"{"symbol":"finish","file":"src/a.ts","depth":1,"limit":50}"#, r#"{"file":"src/a.ts","offset":1,"limit":2}"#]
+        let names = ["finish","","finish","","entry","finish","entry",""]
+        for i in 0..commands.len() {
+            let expected = bloodcodegraph.mcp.execute_for_cli(g, tools[i], std.json.Value.parse(params[i])?, "")
+            let text = query_process(root, commands[i])?
+            assert text.status is .Code(0) && text.stdout == "${expected.content[0].text}\n"
+            let argv = commands[i].clone()
+            argv.push("-j")
+            let json = query_process(root, argv)?
+            assert json.status is .Code(0)
+            if i == 3 || i == 7 {
+                assert std.json.decode<bloodcodegraph.mcp.ToolResult>(json.stdout)? == expected
+            } else if i == 1 {
+                let files = std.json.decode<Vec<bloodcodegraph.model.FileRecord>>(json.stdout)?
+                assert files.len() == 1 && files[0].path == "src/a.ts"
+            } else {
+                let rows = std.json.decode<Vec<Map<str,std.json.Value>>>(json.stdout)?
+                assert rows.len() == 1 && rows[0].len() == 7
+                assert (rows[0].get_cloned("name") ?? std.json.Value.Null).as_str() == .Some(names[i].clone())
+                if i != 0 { assert (rows[0].get_cloned("filePath") ?? std.json.Value.Null).as_str() == .Some("src/a.ts") }
+            }
+        }
+        assert query_process("$root/src", ["node","missing","-j"])?.stdout.trim() == "[]"
+        for hint in ["./src/a.ts", "$root/src/a.ts"] {
+            for name in ["node", "callers", "impact"] {
+                let narrowed = query_process(root, [name.clone(), "finish", "-f", hint.clone(), "-j"])?
+                assert narrowed.stdout.contains(r#""filePath": "src/a.ts""#) && !narrowed.stdout.contains("other_src")
+            }
+        }
+        let both = query_process(root, ["node","finish","-j"])?
+        assert both.stdout.contains("other_src/a.ts") && both.stdout.contains(r#""filePath": "src/a.ts""#)
+        let paths = query_process(tmp.path(), ["files",root.clone(),"--pattern","src/*.ts","-j"])?
+        assert paths.stdout.contains("src/a.ts") && !paths.stdout.contains("other_src")
+        assert std.sys.Fs.read(db)? == before
+    }
+}
+
+test "affected normalizes positional and stdin changes and honors filters" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = "${std.path.resolve(tmp.path())?}/project"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text("$root/a.ts", "export function target() {}")?
+        std.sys.write_text("$root/a.test.ts", "import { target } from './a';\nfunction check() { target(); }")?
+        assert query_process(root, ["init","-i","-q"])?.status is .Code(0)
+        for file in ["a.ts","./a.ts","$root/a.ts"] {
+            assert query_process(tmp.path(), ["affected","-p",root.clone(),file.clone(),"-q"])?.stdout == "a.test.ts\n"
+        }
+        if !(std.path.host_flavor() is .Windows) {
+            assert query_process(root, [], " ./a.ts\n\na.ts\n")?.stdout == "a.test.ts\n"
+        }
+        let only = query_process(root, ["affected","a.ts","-f","a.ts","-j"])?
+        assert std.json.decode<Vec<str>>(only.stdout)? == ["a.ts"]
+        assert query_process(root, ["affected","a.ts","-d","0"])?.stdout == "Affected files:\n  a.ts\n"
+        assert query_process(root, ["affected"])?.stderr.contains("missing changed files")
+    }
+}

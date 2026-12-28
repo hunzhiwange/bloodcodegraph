@@ -1,0 +1,211 @@
+namespace bloodcodegraph.cli
+
+pub fn query_commands() -> Vec<str> {
+    ["query", "files", "node", "explore", "callers", "callees", "impact", "affected"]
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct QueryMatch {
+    id: str
+    kind: bloodcodegraph.model.NodeKind
+    name: str
+    qualified_name: str
+    file_path: str
+    start_line: u64
+    signature: Option<str>
+}
+
+priv fn node_json(nodes: Vec<bloodcodegraph.model.Node>) -> str {
+    let rows: Vec<QueryMatch> = []
+    for n in nodes {
+        rows.push(QueryMatch { id: n.id.clone(), kind: n.kind, name: n.name.clone(),
+            qualified_name: n.qualified_name.clone(), file_path: n.file_path.clone(),
+            start_line: n.start_line, signature: n.signature.clone() })
+    }
+    std.json.encode_pretty(rows)
+}
+
+priv fn graph_limit(args: CliArgs) -> u64 {
+    args.numbers.get("--limit") ?? if args.command == "impact" { 50 } else { 20 }
+}
+
+// JSON walks each seed independently, with one deduplication set and limit across seeds.
+priv fn graph_json(g: bloodcodegraph.api.CodeGraph, args: CliArgs, symbol: str) -> str
+    needs { bloodcodegraph.db.Sqlite } {
+    let limit = graph_limit(args)
+    let seen = Set.new<str>()
+    let rows: Vec<bloodcodegraph.model.Node> = []
+    let seeds = g.find_symbol_matches_at(symbol, args.values.get_cloned("--file"), .None)
+    for seed in seeds {
+        let neighbors: Vec<bloodcodegraph.model.Node> = []
+        if args.command == "impact" {
+            let graph = g.get_impact_radius(seed.id, args.numbers.get("--depth") ?? 2)
+            for id in graph.nodes.keys() {
+                if id != seed.id && graph.nodes.get_cloned(id) is .Some(n) { neighbors.push(n.clone()) }
+            }
+        } else {
+            let edges = if args.command == "callers" { g.get_callers(seed.id, 1) } else { g.get_callees(seed.id, 1) }
+            for edge in edges { neighbors.push(edge.node.clone()) }
+        }
+        neighbors.sort_by({ a, b =>
+            if a.file_path != b.file_path { std.text.cmp(a.file_path, b.file_path) }
+            else if a.start_line != b.start_line { a.start_line.cmp(b.start_line) }
+            else if a.name != b.name { std.text.cmp(a.name, b.name) }
+            else { std.text.cmp(a.id, b.id) }
+        })
+        for n in neighbors {
+            if rows.len() >= limit { return node_json(rows) }
+            if seen.insert(n.id.clone()) { rows.push(n.clone()) }
+        }
+    }
+    node_json(rows)
+}
+
+priv fn query_json(g: bloodcodegraph.api.CodeGraph, args: CliArgs, symbol: str) -> str
+    needs { bloodcodegraph.db.Sqlite } {
+    if args.command == "files" {
+        return std.json.encode_pretty(bloodcodegraph.tools.filter_indexed_files(g.get_files(),
+            args.values.get_cloned("--filter"), args.values.get_cloned("--pattern")))
+    }
+    if args.command == "query" {
+        let hits = bloodcodegraph.tools.search_hits(g, symbol, args.values.get_cloned("--kind"), args.numbers.get("--limit") ?? 10)
+        return node_json(hits.map { hit => hit.node.clone() })
+    }
+    if args.command == "node" {
+        return node_json(g.find_symbol_matches_at(symbol, args.values.get_cloned("--file"), args.numbers.get_cloned("--line")))
+    }
+    graph_json(g, args, symbol)
+}
+
+priv fn numeric(n: u64) -> std.json.Value {
+    .Number(std.json.Number { text: "$n" })
+}
+
+priv fn tool_parameters(args: CliArgs, symbol: str) -> std.json.Value {
+    let obj = std.json.object()
+    let cmd = args.command
+    if cmd == "files" {
+        if args.values.get_cloned("--filter") is .Some(v) { obj.push("path", .Str(v.clone())) }
+        if args.values.get_cloned("--pattern") is .Some(v) { obj.push("pattern", .Str(v.clone())) }
+        if args.values.get_cloned("--format") is .Some(v) { obj.push("format", .Str(v.clone())) }
+        if args.numbers.get_cloned("--max-depth") is .Some(n) { obj.push("maxDepth", numeric(n)) }
+        if args.flags.contains("--no-metadata") { obj.push("includeMetadata", .Bool(false)) }
+    } else if cmd == "query" {
+        obj.push("query", .Str(symbol.clone()))
+        obj.push("limit", numeric(args.numbers.get("--limit") ?? 10))
+        if args.values.get_cloned("--kind") is .Some(v) { obj.push("kind", .Str(v.clone())) }
+    } else if cmd == "explore" {
+        obj.push("query", .Str(symbol.clone()))
+        obj.push("maxFiles", numeric(std.num.max(1, args.numbers.get("--max-files") ?? 5)))
+    } else {
+        if args.values.get_cloned("--file") is .Some(v) { obj.push("file", .Str(v.clone())) }
+        if !symbol.trim().is_empty() { obj.push("symbol", .Str(symbol.clone())) }
+        if cmd == "node" {
+            if !symbol.trim().is_empty() {
+                obj.push("includeCode", .Bool(true))
+                if args.numbers.get_cloned("--line") is .Some(n) { obj.push("line", numeric(n)) }
+            }
+            if args.flags.contains("--symbols-only") { obj.push("symbolsOnly", .Bool(true)) }
+            if args.numbers.get_cloned("--offset") is .Some(n) { obj.push("offset", numeric(n)) }
+            if args.numbers.get_cloned("--limit") is .Some(n) { obj.push("limit", numeric(n)) }
+        } else {
+            obj.push("limit", numeric(std.num.max(1, graph_limit(args))))
+            if cmd == "impact" { obj.push("depth", numeric(std.num.max(1, args.numbers.get("--depth") ?? 2))) }
+        }
+    }
+    obj.finish()
+}
+
+priv fn print_tool(result: bloodcodegraph.mcp.ToolResult, json: bool) -> u8
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json {
+        std.sys.Stdio.write_out("${std.json.encode_pretty(result)}\n")?
+        return 0
+    }
+    let lines: Vec<str> = []
+    for part in result.content {
+        if part.content_type == "text" { lines.push(part.text.clone()) }
+    }
+    let text = std.text.join(lines, "\n")
+    if result.is_error == .Some(true) { return cli_error(std.text.strip_prefix(text, "Error: ") ?? text.clone()) }
+    std.sys.Stdio.write_out("$text\n")?
+    0
+}
+
+priv fn print_affected(g: bloodcodegraph.api.CodeGraph, args: CliArgs) -> u8
+    needs { std.sys.Stdio, bloodcodegraph.db.Sqlite }
+    fails { std.sys.IoError, bloodcodegraph.api.ProjectError, bloodcodegraph.db.SqlError, bloodcodegraph.graph.MissingChanges } {
+    let input = ""
+    if args.flags.contains("--stdin") {
+        input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str() catch { _ => return cli_error("failed to read stdin: invalid UTF-8") }
+    }
+    let files = bloodcodegraph.graph.affected(g.connection()?, g.get_project_root(), args.positionals, input,
+        args.numbers.get("--depth") ?? 5, args.values.get_cloned("--filter"))?
+    if args.flags.contains("--json") {
+        std.sys.Stdio.write_out("${std.json.encode_pretty(files)}\n")?
+    } else if args.flags.contains("--quiet") {
+        for path in files { std.sys.Stdio.write_out("$path\n")? }
+    } else if files.is_empty() {
+        std.sys.Stdio.write_out("No affected indexed files found\n")?
+    } else {
+        std.sys.Stdio.write_out("Affected files:\n")?
+        for path in files { std.sys.Stdio.write_out("  $path\n")? }
+    }
+    0
+}
+
+priv fn run_query(mut args: CliArgs) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { std.sys.IoError, bloodcodegraph.api.ProjectError, bloodcodegraph.db.SqlError, bloodcodegraph.graph.MissingChanges } {
+    let cmd = args.command.clone()
+    let symbol = if cmd == "explore" { std.text.join(args.positionals, " ") } else { args.positionals.get_cloned(0) ?? "" }
+    let file_mode = cmd == "node" && symbol.trim().is_empty()
+    if file_mode && !args.values.contains("--file") { return cli_error("missing required <name> argument") }
+    if cmd == "explore" && symbol.trim().is_empty() { return cli_error("missing required <query> argument") }
+    if args.positionals.is_empty() {
+        if cmd == "query" { return cli_error("missing required <search> argument") }
+        if cmd == "callers" || cmd == "callees" || cmd == "impact" { return cli_error("missing required <symbol> argument") }
+    }
+    let data = bloodcodegraph.project.code_graph_dir_name()
+    if cmd == "files" && !args.positionals.is_empty() {
+        if args.path.is_none() && bloodcodegraph.api.CodeGraph.is_initialized(symbol, data) {
+            args.path = .Some(symbol.clone())
+        } else if !args.values.contains("--filter") { args.values.insert("--filter", symbol.clone()) }
+    }
+    let json = args.flags.contains("--json")
+    let direct = json && cmd != "explore" && !file_mode
+    let cwd = std.path.resolve(".")?
+    let selected = resolve_project(args, cwd, data)
+    let .Ready(root) = selected else {
+        let path = args.path ?? "$cwd/."
+        if !(selected is .Unindexed) { return cli_error("invalid project path: $path") }
+        if cmd == "affected" { return cli_error("BloodCodeGraph not initialized in $path. Run \"bloodcodegraph init -i\" first.") }
+        if direct { return cli_error("BloodCodeGraph not initialized in $path. Run init() first.") }
+        return print_tool(bloodcodegraph.mcp.text_result(bloodcodegraph.mcp.unindexed_project_path_message(path)), json)?
+    }
+    let home = bloodcodegraph.project.home_dir()
+    if bloodcodegraph.project.validate_project_path(root, home) is .Sensitive {
+        return cli_error("Refusing to operate on sensitive directory: $root")
+    }
+    let g = bloodcodegraph.api.CodeGraph.open_read_only(root, data)?
+    defer g.destroy()
+    if cmd == "affected" { return print_affected(g, args)? }
+    if direct {
+        std.sys.Stdio.write_out("${query_json(g, args, symbol)}\n")?
+        return 0
+    }
+    let tool = if cmd == "query" { "search" } else { cmd.clone() }
+    print_tool(bloodcodegraph.mcp.execute_for_cli(g, tool, tool_parameters(args, symbol), home), json)?
+}
+
+pub fn command_query(args: CliArgs) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+    let parsed = args.clone()
+    run_query(mut parsed) catch {
+        bloodcodegraph.graph.MissingChanges { .. } => cli_error("missing changed files; pass paths or --stdin"),
+        bloodcodegraph.api.ProjectError { code } => cli_error(code),
+        bloodcodegraph.db.SqlError { message, .. } => cli_error(message),
+        std.sys.IoError { path, .. } => cli_error("I/O failure: $path")
+    }
+}
