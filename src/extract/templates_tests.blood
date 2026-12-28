@@ -1,0 +1,132 @@
+namespace bloodcodegraph.extract
+
+test "Liquid snippets and sections keep byte positions, identities and ownership" {
+    provide { std.sys.Clock.Live } {
+        let path = "views/shop.liquid"
+        let r = extract_liquid(path, "{% section 'hero' %}\n中{%- render 'card', x -%}\n{% include \"price\" %}\n{% assign 标题 = x %}\n")
+        assert r.nodes.len() == 8 && r.edges.len() == 7
+        assert r.nodes[0].end_line == 5 && r.nodes[0].end_column == 0
+        assert r.nodes[1].signature == .Some("{%- render 'card'")
+        assert r.nodes[1].start_column == 3 && r.nodes[1].end_column == 20
+        assert r.nodes[2].id == bloodcodegraph.model.generate_node_id(path, .Component, "render:card", 2)
+        assert r.nodes[4].qualified_name == "views/shop.liquid::include:price"
+        assert r.nodes[6].qualified_name == "views/shop.liquid::section:hero"
+        assert r.nodes[7].kind == .Variable && r.nodes[7].name == "标题"
+        for i in 0..7 {
+            assert r.edges[i].kind == .Contains && r.edges[i].source == r.nodes[0].id
+            assert r.edges[i].target == r.nodes[i + 1].id
+        }
+        let refs = r.unresolved_references
+        assert refs.len() == 3
+        assert refs[0].reference_name == "snippets/card.liquid" && refs[0].line == 2 && refs[0].column == 3
+        assert refs[1].reference_name == "snippets/price.liquid" && refs[1].line == 3
+        assert refs[2].reference_name == "sections/hero.liquid" && refs[2].line == 1
+        for ref in refs {
+            assert ref.from_node_id == r.nodes[0].id && ref.reference_kind == .References
+            assert ref.file_path is .None && ref.language is .None
+        }
+    }
+}
+
+test "Liquid schema supports localized names and malformed JSON" {
+    provide { std.sys.Clock.Live } {
+        let r = extract_liquid("s.liquid", "{%- schema -%}\n{\"name\":{\"de\":\"Bild\",\"en\":\"Image\"}}\n{% endschema %}\n{%schema%}bad{%endschema%}")
+        assert r.nodes.len() == 3 && r.nodes[1].kind == .Constant
+        assert r.nodes[1].name == "Image" && r.nodes[1].end_line == 3
+        assert r.nodes[2].name == "schema" && r.nodes[2].start_line == 4
+    }
+}
+
+test "Shopify templates and section groups only reference distinct section types" {
+    provide { std.sys.Clock.Live } {
+        for path in ["templates/product.json", "templates/customers/login.json", "theme/sections/header.json"] {
+            let name = if path.contains("login") { "main-login" } else { "main-product" }
+            let r = extract_template(path, "{\"sections\":{\"a\":{\"type\":\"$name\"},\"b\":{\"type\":\"$name\"},\"c\":{\"type\":4}},\"text\":\"{% render 'fake' %}\"}")
+            assert r.nodes.len() == 1 && r.nodes[0].language == .Liquid
+            assert r.unresolved_references.len() == 1
+            let item = r.unresolved_references[0]
+            assert item.reference_name == "sections/${name}.liquid" && item.from_node_id == r.nodes[0].id
+            assert item.line == 1 && item.column == 0
+        }
+        assert extract_template("templates/bad.json", "{").unresolved_references.is_empty()
+    }
+}
+
+test "file only formats and ordinary JSON have no direct symbols" {
+    provide { std.sys.Clock.Live } {
+        for path in ["a.yml", "a.yaml", "a.twig", "app.properties", "conf/routes", "sub/conf/routes", "app.routes", "data.json"] {
+            let r = extract_template(path, "{\"sections\":{\"main\":{\"type\":\"hero\"}}}")
+            assert r.nodes.is_empty() && r.edges.is_empty() && r.unresolved_references.is_empty() && r.errors.is_empty()
+        }
+    }
+}
+
+test "Blazor directives and type attributes belong to the exported component" {
+    provide { std.sys.Clock.Live } {
+        let path = "Views\\Index.RAZOR"
+        let r = extract_template(path, "@inherits App.Base<App.Model>\n@inject App.IService svc\n中@typeof(App.Foo)\n  <ToastComponent TItem=\"App.Item\" />\n<InputText T=\"Ignore\"/><div/>")
+        assert r.nodes.len() == 1 && r.nodes[0].is_exported == .Some(true)
+        assert r.nodes[0].name == "Index" && r.nodes[0].kind == .Component
+        // Rust also scans <App.Model> as a tag with name App.
+        let names = ["Base", "Model", "IService", "Foo", "App", "ToastComponent", "Item"]
+        let lines: Vec<u64> = [1, 1, 2, 3, 1, 4, 4]
+        let columns: Vec<u64> = [0, 0, 0, 3, 19, 3, 0]
+        assert r.unresolved_references.len() == names.len()
+        for i in 0..names.len() {
+            let item = r.unresolved_references[i]
+            assert item.reference_name == names[i] && item.line == lines[i] && item.column == columns[i]
+            assert item.file_path == .Some(path.clone()) && item.language == .Some(.Razor)
+            assert item.from_node_id == r.nodes[0].id
+        }
+    }
+}
+
+test "cshtml ignores component tags and retains model and code block bindings" {
+    provide { std.sys.Clock.Live } {
+        let r = extract_razor("Login.cshtml", "@model App.LoginViewModel\n<ToastComponent/>\n@code {\n private CatalogService _svc = new CatalogService();\n void Refresh() { _svc.Load(); }\n}\n@functions { /* } */ Brand b; }\n@{ var s = \"}\"; Product p; }")
+        let refs = r.unresolved_references
+        assert refs.len() == 4 && refs[0].reference_name == "LoginViewModel" && refs[0].line == 1
+        assert refs[1].reference_name == "CatalogService" && refs[1].line == 3
+        assert refs[2].reference_name == "Brand" && refs[2].line == 7
+        assert refs[3].reference_name == "Product" && refs[3].line == 8
+    }
+}
+
+test "CSharp delegate preserves candidates and projects calls to Razor source" {
+    provide { std.sys.Clock.Live } {
+        let r = extract_razor_with_csharp("List.razor", "<h1/>\n\n@code {\n // }\n void Refresh() { _svc.Load(); }\n}") { path, wrapped =>
+            assert path == "List.razor"
+            assert wrapped == "class __RazorCode__ {\n\n // }\n void Refresh() { _svc.Load(); }\n\n}"
+            [bloodcodegraph.model.UnresolvedReference {
+                from_node_id: "synthetic", reference_name: "Load", reference_kind: .Calls,
+                line: 4, column: 23, candidates: .Some(["CatalogService.Load"])
+            }]
+        }
+        assert r.nodes.len() == 1 && r.unresolved_references.len() == 1
+        let call = r.unresolved_references[0]
+        assert call.from_node_id == r.nodes[0].id && call.reference_kind == .Calls
+        assert call.reference_name == "Load" && call.line == 5 && call.column == 23
+        assert call.language == .Some(.Razor) && call.file_path == .Some("List.razor")
+        assert call.candidates == .Some(["CatalogService.Load"])
+    }
+}
+
+test "Shopify object keys order section references and localized schema fallback" {
+    provide { std.sys.Clock.Live } {
+        let r = extract_template("sections/footer.json", "{\"sections\":{\"z\":{\"type\":\"footer\"},\"a\":{\"type\":\"links\"}}}")
+        assert r.unresolved_references.len() == 2
+        assert r.unresolved_references[0].reference_name == "sections/links.liquid"
+        assert r.unresolved_references[1].reference_name == "sections/footer.liquid"
+        let s = extract_template("sections/footer.liquid", "{%schema%}{\"name\":{\"zh\":\"页脚\",\"fr\":\"Pied\"}}{%endschema%}")
+        assert s.nodes[1].qualified_name == "sections/footer.liquid::schema:Pied"
+    }
+}
+
+test "Razor handles multiline strings, nested braces and incomplete code" {
+    provide { std.sys.Clock.Live } {
+        let r = extract_razor("Page.razor", "@code { var s = @\"a\n}b\"; if (ok) { Widget w; } }\n@{ Incomplete x;")
+        assert r.unresolved_references.len() == 1
+        assert r.unresolved_references[0].reference_name == "Widget"
+        assert r.unresolved_references[0].line == 1
+    }
+}

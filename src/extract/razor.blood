@@ -1,0 +1,165 @@
+namespace bloodcodegraph.extract
+
+priv fn blazor_builtin(name: str) -> bool {
+    match name {
+        "Router" | "Found" | "NotFound" | "RouteView" | "AuthorizeRouteView" | "LayoutView" |
+        "CascadingValue" | "CascadingAuthenticationState" | "AuthorizeView" | "Authorized" |
+        "NotAuthorized" | "Authorizing" | "EditForm" | "DataAnnotationsValidator" |
+        "ValidationSummary" | "ValidationMessage" | "InputText" | "InputNumber" | "InputCheckbox" |
+        "InputSelect" | "InputDate" | "InputTextArea" | "InputRadio" | "InputRadioGroup" |
+        "InputFile" | "PageTitle" | "HeadContent" | "HeadOutlet" | "Virtualize" | "DynamicComponent" |
+        "ErrorBoundary" | "SectionContent" | "SectionOutlet" | "FocusOnNavigate" | "NavLink" | "Microsoft" => true,
+        _ => false
+    }
+}
+
+priv fn razor_segment(expr: str) -> str {
+    let parts = expr.split(".")
+    parts[parts.len() - 1].clone()
+}
+
+priv fn razor_types(expr: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let words = expr.replace("<", " ").replace(">", " ").replace(",", " ")
+    for token in std.text.split_whitespace(words) {
+        let name = razor_segment(token)
+        if name.is_empty() || !std.text.is_ascii_upper(name.byte(0)) { continue }
+        let valid = true
+        for i in 1..name.len() {
+            if !std.text.is_ascii_alnum(name.byte(i)) && name.byte(i) != '_' {
+                valid = false
+                break
+            }
+        }
+        if valid { names.push(name) }
+    }
+    names
+}
+
+priv fn razor_ref(mut r: bloodcodegraph.model.ExtractionResult, name: str, line: u64, column: u64) {
+    if name.is_empty() || !std.text.is_ascii_upper(name.byte(0)) { return }
+    r.unresolved_references.push(bloodcodegraph.model.UnresolvedReference {
+        from_node_id: r.nodes[0].id.clone(), reference_name: name.clone(), reference_kind: .References,
+        line, column, file_path: .Some(r.nodes[0].file_path.clone()), language: .Some(.Razor)
+    })
+}
+
+priv fn razor_markup(mut r: bloodcodegraph.model.ExtractionResult, lines: Vec<str>, blazor: bool) fails { regex.Refused } {
+    let directive = template_matcher(r"^\s*@(?:model|inherits)\s+([A-Za-z_][\w.]*(?:\s*<[^>]+>)?)")?
+    let inject = template_matcher(r"^\s*@inject\s+([A-Za-z_][\w.]*(?:\s*<[^>]+>)?)\s+[A-Za-z_]")?
+    let typeof_expr = template_matcher(r"@typeof\(\s*([A-Za-z_][\w.]*)\s*\)")?
+    for i in 0..lines.len() {
+        let line = lines[i].clone()
+        if !line.contains("@") { continue }
+        let cap = if line.trim().starts_with("@inject") { inject.captures(line) } else { directive.captures(line) }
+        if cap is .Some(c) {
+            for name in razor_types(c.text(line, 1) ?? "") { razor_ref(mut r, name, i + 1, 0) }
+        }
+        for c in typeof_expr.captures_all(line) {
+            let .Some(span) = c.get(0) else { continue }
+            razor_ref(mut r, razor_segment(c.text(line, 1) ?? ""), i + 1, span.lo)
+        }
+    }
+    if !blazor { return }
+    let tag = template_matcher(r"<([A-Z][A-Za-z0-9_]*)\b([^>]*)>")?
+    let arg = template_matcher("\\bT[A-Za-z]*\\s*=\\s*\"([A-Za-z_][\\w.]*)\"")?
+    for i in 0..lines.len() {
+        for c in tag.captures_all(lines[i]) {
+            let .Some(span) = c.get(0) else { continue }
+            let name = c.text(lines[i], 1) ?? ""
+            if blazor_builtin(name) { continue }
+            razor_ref(mut r, name, i + 1, span.lo + 1)
+            let attrs = c.text(lines[i], 2) ?? ""
+            for a in arg.captures_all(attrs) {
+                razor_ref(mut r, razor_segment(a.text(attrs, 1) ?? ""), i + 1, 0)
+            }
+        }
+    }
+}
+
+// Start lexical scanning inside the block so quotes in surrounding HTML cannot hide braces.
+priv fn razor_close(source: str, start: u64) -> Option<u64> {
+    let depth: u64 = 1
+    let i = start
+    while i < source.len() {
+        let b = source.byte(i)
+        if b == 34 || b == 39 {
+            i = quote_end(source, i, 1, true, false)
+            continue
+        }
+        if b == '/' {
+            let span = scan_span(source, i, .CSharp, false)
+            if span.end > i {
+                i = span.end
+                continue
+            }
+        }
+        if b == '{' { depth += 1 }
+        if b == '}' {
+            depth -= 1
+            if depth == 0 { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Standalone markup and block types. Use extract_razor_with_csharp for native call references.
+pub fn extract_razor(path: str, source: str) -> bloodcodegraph.model.ExtractionResult needs { std.sys.Clock } {
+    extract_razor_with_csharp(path, source) { _, _ => [] }
+}
+
+// The single-file dispatcher supplies the C# extractor for the synthetic class.
+// Only unresolved references cross this boundary, never the synthetic class itself.
+pub fn extract_razor_with_csharp(path: str, source: str,
+    csharp: |str, str| -> Vec<bloodcodegraph.model.UnresolvedReference> from { csharp })
+    -> bloodcodegraph.model.ExtractionResult needs { std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let lines = source.split("\n")
+    let parts = path.replace("\\", "/").split("/")
+    let file = parts[parts.len() - 1].clone()
+    let lower = std.text.ascii_lower_str(file)
+    let blazor = lower.ends_with(".razor")
+    let suffix: u64 = if blazor { 6 } else if lower.ends_with(".cshtml") { 7 } else { 0 }
+    let name = file[0..file.len() - suffix].clone()
+    let component = bloodcodegraph.model.Node {
+        id: bloodcodegraph.model.generate_node_id(path, .Component, name, 1),
+        kind: .Component, name: name.clone(), qualified_name: "$path::$name", file_path: path.clone(),
+        language: .Razor, start_line: 1, start_column: 0, end_line: lines.len(),
+        end_column: lines[lines.len() - 1].len(), is_exported: .Some(true),
+        updated_at: std.sys.Clock.wall().ns / 1000000
+    }
+    let r = bloodcodegraph.model.ExtractionResult {
+        nodes: [component], edges: [], unresolved_references: [], errors: [], duration_ms: 0
+    }
+    razor_markup(mut r, lines, blazor) catch { regex.Refused { from: _, to: _, why: _ } => () }
+    let index = bloodcodegraph.model.LineIndex.new(source)
+    let next: u64 = 0
+    for c in template_matches(r"@(?:code|functions)\b\s*\{|@\{", source) {
+        let .Some(span) = c.get(0) else { continue }
+        if span.lo < next { continue }
+        let .Some(close) = razor_close(source, span.hi) else { continue }
+        next = close + 1
+        let body = source[span.hi..close].clone()
+        if body.trim().is_empty() { continue }
+        let line = index.position(span.hi).line
+        let seen = Map.new<str, bool>()
+        for ty in razor_types(body) {
+            if seen.get_view(ty) is .Some(_) { continue }
+            seen.insert(ty.clone(), true)
+            razor_ref(mut r, ty, line, 0)
+        }
+        let wrapped = "class __RazorCode__ {\n$body\n}"
+        for item in csharp(path, wrapped) {
+            let adjusted = item.line + line - 1
+            r.unresolved_references.push(bloodcodegraph.model.UnresolvedReference {
+                from_node_id: r.nodes[0].id.clone(), reference_name: item.reference_name.clone(),
+                reference_kind: item.reference_kind, line: if adjusted > 0 { adjusted - 1 } else { 0 },
+                column: item.column, file_path: .Some(path.clone()), language: .Some(.Razor),
+                candidates: item.candidates.clone()
+            })
+        }
+    }
+    r.duration_ms = (std.sys.Clock.now() - started) / 1000000
+    r
+}

@@ -1,0 +1,129 @@
+namespace bloodcodegraph.extract
+
+// The indexer adds file nodes separately for file-only formats (including Play routes).
+pub fn extract_template(path: str, source: str) -> bloodcodegraph.model.ExtractionResult needs { std.sys.Clock } {
+    match detect_language(path, .None) {
+        .Liquid => extract_liquid(path, source),
+        .Razor => extract_razor(path, source),
+        _ => bloodcodegraph.model.ExtractionResult {
+            nodes: [], edges: [], unresolved_references: [], errors: [], duration_ms: 0
+        }
+    }
+}
+
+priv fn template_matcher(pattern: str) -> regex.Matcher fails { regex.Refused } {
+    regex.Matcher.compile(pattern, regex.CompileOptions { ucp: true, budget: .Runtime })?
+}
+
+priv fn template_matches(pattern: str, source: str) -> Vec<regex.Captures> {
+    let matcher = template_matcher(pattern) catch { regex.Refused { from: _, to: _, why: _ } => return [] }
+    matcher.captures_all(source)
+}
+
+// serde_json's default object iteration is sorted by key.
+priv fn template_values(value: std.json.Value) -> Vec<std.json.Value> {
+    let result: Vec<std.json.Value> = []
+    if value is .Object { keys, values } {
+        let fields = Map.new<str, std.json.Value>()
+        for i in 0..keys.len() { fields.insert(keys.get(i).clone(), values.get(i).clone()) }
+        let names = fields.keys_view().to_vec()
+        names.sort()
+        for name in names {
+            if fields.get_view(name) is .Some(v) { result.push(v.to_owned()) }
+        }
+    }
+    result
+}
+
+priv fn schema_name(source: str) -> str {
+    let json = std.json.Value.parse(source) catch { std.json.Bad {} => return "schema" }
+    let name = json.get("name") ?? std.json.Value.Null
+    if name.as_str() is .Some(text) { return text.clone() }
+    if (name.get("en") ?? std.json.Value.Null).as_str() is .Some(text) { return text.clone() }
+    for value in template_values(name) {
+        if value.as_str() is .Some(text) { return text.clone() }
+    }
+    "schema"
+}
+
+priv fn liquid_ref(mut r: bloodcodegraph.model.ExtractionResult, target: str, pos: bloodcodegraph.model.SourcePosition) {
+    r.unresolved_references.push(bloodcodegraph.model.UnresolvedReference {
+        from_node_id: r.nodes[0].id.clone(), reference_name: target.clone(), reference_kind: .References,
+        line: pos.line, column: pos.column
+    })
+}
+
+priv fn shopify_sections(mut r: bloodcodegraph.model.ExtractionResult, source: str) {
+    let json = std.json.Value.parse(source) catch { std.json.Bad {} => return }
+    let seen = Map.new<str, bool>()
+    for item in template_values(json.get("sections") ?? std.json.Value.Null) {
+        let .Some(name) = (item.get("type") ?? std.json.Value.Null).as_str() else { continue }
+        if seen.get_view(name) is .Some(_) { continue }
+        seen.insert(name.clone(), true)
+        liquid_ref(mut r, "sections/${name}.liquid", bloodcodegraph.model.SourcePosition { line: 1, column: 0 })
+    }
+}
+
+priv fn liquid_node(mut r: bloodcodegraph.model.ExtractionResult, kind: bloodcodegraph.model.NodeKind,
+    name: str, key: str, start: bloodcodegraph.model.SourcePosition, end: bloodcodegraph.model.SourcePosition,
+    signature: Option<str>) needs { std.sys.Clock } {
+    let path = r.nodes[0].file_path.clone()
+    let identity = if kind == .Import { name.clone() } else { key.clone() }
+    let id = bloodcodegraph.model.generate_node_id(path, kind, identity, start.line)
+    r.edges.push(bloodcodegraph.model.Edge { source: r.nodes[0].id.clone(), target: id.clone(), kind: .Contains })
+    r.nodes.push(bloodcodegraph.model.Node {
+        id, kind, name: name.clone(), qualified_name: "$path::$key", file_path: path, language: .Liquid,
+        start_line: start.line, start_column: start.column, end_line: end.line, end_column: end.column,
+        signature: signature.clone(), updated_at: std.sys.Clock.wall().ns / 1000000
+    })
+}
+
+pub fn extract_liquid(path: str, source: str) -> bloodcodegraph.model.ExtractionResult needs { std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let index = bloodcodegraph.model.LineIndex.new(source)
+    let end = index.position(source.len())
+    let parts = path.replace("\\", "/").split("/")
+    let file = bloodcodegraph.model.Node {
+        id: bloodcodegraph.model.generate_node_id(path, .File, path, 1),
+        kind: .File, name: parts[parts.len() - 1].clone(), qualified_name: path.clone(),
+        file_path: path.clone(), language: .Liquid, start_line: 1, start_column: 0,
+        end_line: end.line, end_column: end.column, updated_at: std.sys.Clock.wall().ns / 1000000
+    }
+    let r = bloodcodegraph.model.ExtractionResult {
+        nodes: [file], edges: [], unresolved_references: [], errors: [], duration_ms: 0
+    }
+    if path.ends_with(".json") {
+        shopify_sections(mut r, source)
+    } else {
+        for tags in ["render|include", "section"] {
+            let pattern = "\\{%-?\\s*($tags)\\s+['\"]([^'\"]+)['\"]"
+            for cap in template_matches(pattern, source) {
+                let .Some(span) = cap.get(0) else { continue }
+                let tag = cap.text(source, 1) ?? ""
+                let name = cap.text(source, 2) ?? ""
+                let pos = index.position(span.lo)
+                let stop = bloodcodegraph.model.SourcePosition { line: pos.line, column: pos.column + span.hi - span.lo }
+                liquid_node(mut r, .Import, name, "import:$name", pos, stop, cap.text(source, 0))
+                liquid_node(mut r, .Component, name, "$tag:$name", pos, stop, .None)
+                let dir = if tag == "section" { "sections" } else { "snippets" }
+                liquid_ref(mut r, "$dir/${name}.liquid", pos)
+            }
+        }
+        let schema = r"(?s)\{%-?\s*schema\s*-?%\}(.*?)\{%-?\s*endschema\s*-?%\}"
+        for cap in template_matches(schema, source) {
+            let .Some(span) = cap.get(0) else { continue }
+            let name = schema_name(cap.text(source, 1) ?? "")
+            let stop = bloodcodegraph.model.SourcePosition { line: index.position(span.hi).line, column: 0 }
+            liquid_node(mut r, .Constant, name, "schema:$name", index.position(span.lo), stop, .None)
+        }
+        for cap in template_matches(r"\{%-?\s*assign\s+(\w+)\s*=", source) {
+            let .Some(span) = cap.get(0) else { continue }
+            let name = cap.text(source, 1) ?? ""
+            let pos = index.position(span.lo)
+            let stop = bloodcodegraph.model.SourcePosition { line: pos.line, column: pos.column + span.hi - span.lo }
+            liquid_node(mut r, .Variable, name, name, pos, stop, .None)
+        }
+    }
+    r.duration_ms = (std.sys.Clock.now() - started) / 1000000
+    r
+}
