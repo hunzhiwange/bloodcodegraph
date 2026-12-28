@@ -1,0 +1,213 @@
+namespace bloodcodegraph.dispatch
+
+// Keep references until all module declarations have been seen. Imported
+// references use a separate key so private declarations never resolve.
+priv struct QueueSite {
+    scope: str
+    receiver: str = ""
+    worker_queue: str = ""
+    job: str
+    handler: str = ""
+    producer: str = ""
+    line: u64
+    at: Option<Registration>
+}
+
+priv struct QueueIndex {
+    queues: Map<str, str> = Map.new()
+    handlers: Map<str, str> = Map.new()
+    sites: Vec<QueueSite> = []
+}
+
+priv fn queue_literal(t: bloodcodegraph.syntax.Tree, n: bloodcodegraph.syntax.Node)
+    -> str needs { bloodcodegraph.syntax.TreeSitter } {
+    if t.kind(n) != "string" || t.has_error(n) { return "" }
+    let raw = t.text(n)
+    if raw.len() < 3 || raw.contains("\\") { return "" }
+    raw[1..raw.len()-1].clone()
+}
+
+priv fn queue_args(t: bloodcodegraph.syntax.Tree, call: bloodcodegraph.syntax.Node)
+    -> Vec<bloodcodegraph.syntax.Node> needs { bloodcodegraph.syntax.TreeSitter } {
+    let args = t.field(call, "arguments") ?? return []
+    socket_children(t, args)
+}
+
+priv fn queue_declarations(mut result: QueueIndex, t: bloodcodegraph.syntax.Tree, data: SocketSyntax,
+    nodes: Vec<bloodcodegraph.model.Node>, file: str, constructors: Set<str>) needs { bloodcodegraph.syntax.TreeSitter } {
+    let handlers = socket_handlers(t, data, nodes, false)
+    for d in data.declarations {
+        let id = t.field(d, "name") ?? continue
+        if t.kind(id) != "identifier" { continue }
+        let name = t.text(id)
+        if (data.bindings.get(name) ?? 0) != 1 { continue }
+        let owner = t.parent(d) ?? continue
+        if t.kind(d) == "variable_declarator" { owner = t.parent(owner) ?? continue }
+        let exported = t.kind(owner) == "export_statement" && !t.text(owner).starts_with("export default")
+        if (try handlers.get(name)) is .Ok(target) {
+            result.handlers.insert("local:$file:$name", target.clone())
+            if exported { result.handlers.insert("export:$file:$name", target.clone()) }
+            continue
+        }
+        let value = t.field(d, "value") ?? continue
+        if t.kind(value) != "new_expression" || t.has_error(value) ||
+            !constructors.contains(socket_field(t, value, "constructor")) { continue }
+        let args = queue_args(t, value)
+        if args.is_empty() { continue }
+        let queue = queue_literal(t, args[0])
+        if queue.is_empty() { continue }
+        result.queues.insert("local:$file:$name", queue.clone())
+        if exported { result.queues.insert("export:$file:$name", queue.clone()) }
+    }
+}
+
+priv fn queue_ref(imports: Map<str, str>, file: str, name: str) -> str {
+    imports.get(name) ?? "local:$file:$name"
+}
+
+priv fn queue_calls(mut result: QueueIndex, t: bloodcodegraph.syntax.Tree, data: SocketSyntax,
+    nodes: Vec<bloodcodegraph.model.Node>, lines: SourceLines, scope: str, imports: Map<str, str>,
+    workers: Set<str>) needs { bloodcodegraph.syntax.TreeSitter } {
+    for call in data.calls {
+        let f = t.field(call, "function") ?? continue
+        if t.kind(f) != "member_expression" { continue }
+        let method = socket_field(t, f, "property")
+        if method != "add" && method != "process" { continue }
+        let obj = t.field(f, "object") ?? continue
+        if t.kind(obj) != "identifier" { continue }
+        let receiver = queue_ref(imports, lines.path, t.text(obj))
+        let args = queue_args(t, call)
+        if args.is_empty() { continue }
+        let span = t.range(call)
+        let line = span.start_row.to_u64() + 1
+        let job = queue_literal(t, args[0])
+        if method == "add" {
+            if job.is_empty() { continue }
+            let owner = enclosing_fn(nodes, line) ?? continue
+            result.sites.push(QueueSite { scope: scope.clone(), receiver: move receiver, job: move job,
+                producer: owner.id.clone(), line, at: .None })
+        } else {
+            if args.len() > 2 || (args.len() == 2 && job.is_empty()) { continue }
+            let cb = args[args.len()-1]
+            if t.kind(cb) != "identifier" { continue }
+            result.sites.push(QueueSite { scope: scope.clone(), receiver: move receiver, job: move job,
+                handler: queue_ref(imports, lines.path, t.text(cb)), line, at: lines.registration_at(span) })
+        }
+    }
+    if workers.is_empty() { return }
+    let stack: Vec<bloodcodegraph.syntax.Node> = [t.root()]
+    while !stack.is_empty() {
+        let call = stack.pop() ?? break
+        for child in socket_children(t, call) { stack.push(child) }
+        if t.kind(call) != "new_expression" || t.has_error(call) ||
+            !workers.contains(socket_field(t, call, "constructor")) { continue }
+        let args = queue_args(t, call)
+        if args.len() < 2 || t.kind(args[1]) != "identifier" { continue }
+        let queue = queue_literal(t, args[0])
+        if queue.is_empty() { continue }
+        let span = t.range(call)
+        result.sites.push(QueueSite { scope: scope.clone(), worker_queue: move queue, job: "",
+            handler: queue_ref(imports, lines.path, t.text(args[1])), line: span.start_row.to_u64()+1,
+            at: lines.registration_at(span) })
+    }
+}
+
+// Length prefixes allow arbitrary punctuation in both queue and job literals.
+priv fn queue_key(scope: str, queue: str, job: str) -> str {
+    "${scope.len()}:$scope${queue.len()}:$queue$job"
+}
+
+priv fn queue_matches(index: QueueIndex) -> Vec<bloodcodegraph.model.Edge> {
+    let consumers: Map<str, u64> = Map.new()
+    let ambiguous: Set<str> = Set.new()
+    for i in 0..index.sites.len() {
+        let site = index.sites[i]
+        if !index.handlers.contains(site.handler) { continue }
+        let queue = site.worker_queue.clone()
+        if queue.is_empty() { queue = index.queues.get(site.receiver) ?? continue }
+        let key = queue_key(site.scope, queue, site.job)
+        if consumers.contains(key) { ambiguous.insert(key.clone()) }
+        consumers.insert(move key, i)
+    }
+    let out: Vec<bloodcodegraph.model.Edge> = []
+    let seen: Set<str> = Set.new()
+    for send in index.sites {
+        if send.producer.is_empty() { continue }
+        let queue = index.queues.get(send.receiver) ?? continue
+        let key = queue_key(send.scope, queue, send.job)
+        if !consumers.contains(key) { key = queue_key(send.scope, queue, "") }
+        if ambiguous.contains(key) { continue }
+        let i = consumers.get(key) ?? continue
+        let site = index.sites[i]
+        let target = index.handlers.get(site.handler) ?? continue
+        if target == send.producer || !seen.insert("${send.producer}>$target") { continue }
+        let meta: Map<str, std.json.Value> = Map.new()
+        meta.insert("channel", .Str("queue"))
+        meta.insert("queue", .Str(queue.clone()))
+        meta.insert("event", .Str(send.job.clone()))
+        if edge(send.producer, target, .Calls, .Some(send.line), "queue-job", site.at, meta) is .Some(e) {
+            out.push(move e)
+        }
+    }
+    move out
+}
+
+pub fn queue_dispatch_edges(mut ctx: bloodcodegraph.resolve.ResolutionContext) -> Vec<bloodcodegraph.model.Edge>
+    needs { std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { bloodcodegraph.db.SqlError } {
+    // Registration-only modules need no graph node of their own.
+    let files = ctx.get_all_files()?
+    let scripts = bloodcodegraph.resolve.ScriptIndex.new(bloodcodegraph.resolve.load_module_maps(mut ctx)?)
+    let selected: Set<str> = Set.new()
+    let bull = false
+    for file in files {
+        if !socket_script(file) { continue }
+        let source = ctx.read_file(file) ?? continue
+        if !source.contains("bull") && !source.contains("add") && !source.contains("process") { continue }
+        selected.insert(file.clone())
+        for imp in scripts.read(mut ctx, file).imports {
+            if imp.source == "bull" || imp.source == "bullmq" { bull = true }
+            else if scripts.path(file, imp.source) is .Some(path) { selected.insert(path.clone()) }
+        }
+    }
+    if !bull { return [] }
+    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return [] }
+    defer parser.close()
+    let result = QueueIndex {}
+    let lines = SourceLines.new()
+    for file in files {
+        if !selected.contains(file) || !socket_script(file) || !lines.load(mut ctx, file) { continue }
+        let lang = bloodcodegraph.extract.detect_language(file, .None)
+        let tree = parser.parse(lang.key(), lines.source, 0) catch { _ => continue }
+        defer tree.close()
+        let data = socket_syntax(tree)
+        let scope = socket_scope(mut ctx, file)
+        let module = scripts.read(mut ctx, file)
+        let constructors: Set<str> = Set.new()
+        let workers: Set<str> = Set.new()
+        let imports: Map<str, str> = Map.new()
+        let counts: Map<str, u64> = Map.new()
+        for imp in module.imports {
+            let count = counts.get(imp.local_name) ?? 0
+            counts.insert(imp.local_name.clone(), count + 1)
+        }
+        for imp in module.imports {
+            let name = imp.local_name.clone()
+            if imp.is_namespace || module.type_only.contains(name) || data.bindings.contains(name) ||
+                (counts.get(name) ?? 0) != 1 { continue }
+            if imp.source == "bullmq" || imp.source == "bull" {
+                if imp.exported_name == "Queue" || (imp.source == "bull" && imp.is_default) {
+                    constructors.insert(name.clone())
+                }
+                if imp.source == "bullmq" && imp.exported_name == "Worker" { workers.insert(name.clone()) }
+                continue
+            }
+            let path = scripts.path(file, imp.source) ?? continue
+            if socket_scope(mut ctx, path) == scope { imports.insert(name.clone(), "export:$path:${imp.exported_name}") }
+        }
+        let nodes = ctx.get_nodes_in_file(file)?
+        queue_declarations(mut result, tree, data, nodes, file, constructors)
+        queue_calls(mut result, tree, data, nodes, lines, scope, imports, workers)
+    }
+    queue_matches(result)
+}

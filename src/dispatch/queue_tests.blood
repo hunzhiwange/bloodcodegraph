@@ -1,0 +1,160 @@
+namespace bloodcodegraph.dispatch
+
+priv fn queue_file(db: bloodcodegraph.db.Connection, root: str, path: str, source: str)
+    needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { std.sys.IoError, bloodcodegraph.db.SqlError } {
+    std.sys.write_text("$root/$path", source)?
+    let lang = bloodcodegraph.extract.detect_language(path, .None)
+    let result = if lang == .JavaScript || lang == .Jsx { bloodcodegraph.extract.extract_js(path, source, lang) }
+        else { bloodcodegraph.extract.extract_ts(path, source, lang) }
+    assert result.errors.is_empty()
+    db.replace_file_nodes(bloodcodegraph.model.FileRecord { path: path.clone(), content_hash: source.clone(),
+        language: lang, size: source.len(), modified_at: 1, indexed_at: 1, node_count: result.nodes.len() }, .None, result.nodes)?
+}
+
+test "Bull aliases, job specificity, queue isolation and registration withdrawal" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let queues = "import Q from 'bull';\nexport const jobs = new Q('email');"
+        queue_file(db, root, "queues.ts", queues)?
+        queue_file(db, root, "producer.ts", r#"import { jobs as q } from './queues';
+export function publish() {
+  q.add(/* job */ 'welcome', {});
+  q.add('welcome', {});
+}
+function dynamic(name) { q.add(name); q.add(`welcome`); }"#)?
+        let consumer = "import { jobs } from './queues';\nfunction receive(job) {}\n"
+        queue_file(db, root, "consumer.ts", "${consumer}jobs.process('welcome', receive);")?
+        queue_file(db, root, "other.ts", r#"import { Queue, Worker } from 'bullmq';
+const other = new Queue('sms');
+function wrong(job) {}
+other.process('welcome', wrong);
+new Worker('email', wrong);"#)?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root,
+            bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let calls = queue_dispatch_edges(mut ctx)?
+        assert calls.len() == 1
+        assert calls[0].source == ctx.get_nodes_by_name("publish")?[0].id
+        assert calls[0].target == ctx.get_nodes_by_name("receive")?[0].id
+        assert calls[0].kind == .Calls && calls[0].provenance == .Some(.Heuristic)
+        assert calls[0].line == .Some(3)
+        assert calls[0].metadata_key() == .Some(r#"{"channel":"queue","event":"welcome","queue":"email","registeredAt":"consumer.ts:3","synthesizedBy":"queue-job"}"#)
+        queue_file(db, root, "queues.ts", "import Q from 'bull'; export const jobs = new Q(name);")?
+        ctx.clear_caches()
+        assert queue_dispatch_edges(mut ctx)?.is_empty()
+        queue_file(db, root, "queues.ts", queues)?
+        db.delete_file("other.ts")?
+        ctx.clear_caches()
+        assert queue_dispatch_edges(mut ctx)?.len() == 1
+        queue_file(db, root, "consumer.ts", "${consumer}// jobs.process('welcome', receive);")?
+        ctx.clear_caches()
+        assert queue_dispatch_edges(mut ctx)?.is_empty()
+    }
+}
+
+test "BullMQ resolves imported workers only in the same package with stable bindings" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        std.sys.Fs.make_dir_all("$root/app")?
+        std.sys.write_text("$root/app/package.json", "{}")?
+        queue_file(db, root, "producer.js", "import { Queue as Q } from 'bullmq'; const q = new Q('email');\nfunction send() { q.add('mail'); }")?
+        queue_file(db, root, "handler.js", "export function receive(job) {}")?
+        queue_file(db, root, "app/worker.js", "import { Worker } from 'bullmq'; function wrong() {} new Worker('email', wrong);")?
+        let worker = "import { Worker as W } from 'bullmq';\nimport { receive as handle } from './handler';\nnew W('email', handle);"
+        queue_file(db, root, "worker.js", worker)?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root,
+            bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let calls = queue_dispatch_edges(mut ctx)?
+        assert calls.len() == 1
+        assert calls[0].source == ctx.get_nodes_by_name("send")?[0].id
+        assert calls[0].target == ctx.get_nodes_by_name("receive")?[0].id
+        assert calls[0].line == .Some(2)
+        assert calls[0].metadata_key() == .Some(r#"{"channel":"queue","event":"mail","queue":"email","registeredAt":"worker.js:3","synthesizedBy":"queue-job"}"#)
+        for extra in ["function shadow(handle) {}", "handle = unknown;", "const f = W => W;", "new W('email', handle);"] {
+            queue_file(db, root, "worker.js", "$worker\n$extra")?
+            ctx.clear_caches()
+            assert queue_dispatch_edges(mut ctx)?.is_empty()
+        }
+        queue_file(db, root, "worker.js", worker)?
+        queue_file(db, root, "handler.js", "function receive(job) {}")?
+        ctx.clear_caches()
+        assert queue_dispatch_edges(mut ctx)?.is_empty()
+    }
+}
+
+test "Bull rejects shadowed receivers, fake constructors, ambiguous jobs and dynamic names" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root,
+            bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let base = "import Q from 'bull'; const q = new Q('email');\nfunction receive() {}\n"
+        let send = "function send() { q.add('mail'); }"
+        for body in ["q.process(receive);\n$send", "q.process('mail', receive);\n$send"] {
+            queue_file(db, root, "jobs.ts", "$base$body")?
+            ctx.clear_caches()
+            let calls = queue_dispatch_edges(mut ctx)?
+            assert calls.len() == 1 && calls[0].target == ctx.get_nodes_by_name("receive")?[0].id
+        }
+        for body in ["q.process(receive);\nfunction send(q) { q.add('mail'); }",
+            "q.process(name, receive);\n$send", "q.process('wrong', receive);\n$send",
+            "q.process('mail', receive); q.process('mail', receive);\n$send",
+            "q.process(receive);\nfunction send() { q.add(`mail`); }",
+            "q.process(send);\n$send", "q.process(receive); receive = unknown;\n$send", "q.process(receive); const { q } = other;\n$send"] {
+            queue_file(db, root, "jobs.ts", "$base$body")?
+            ctx.clear_caches()
+            assert queue_dispatch_edges(mut ctx)?.is_empty()
+        }
+        queue_file(db, root, "jobs.ts", "import Q from './fake'; const q = new Q('email');\nfunction receive() {}\nq.process(receive);\n$send")?
+        ctx.clear_caches()
+        assert queue_dispatch_edges(mut ctx)?.is_empty()
+    }
+}
+
+test "Imported queues require direct public bindings in the producer package" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        std.sys.Fs.make_dir_all("$root/app")?
+        std.sys.write_text("$root/app/package.json", "{}")?
+        let queues = "import Queue from 'bull'; const hidden = new Queue('mail'); export const jobs = new Queue('mail');"
+        queue_file(db, root, "queues.ts", queues)?
+        queue_file(db, root, "app/queues.ts", queues)?
+        queue_file(db, root, "worker.ts", "import { Worker } from 'bullmq';\nfunction receive() {}\nnew Worker('mail', receive);")?
+        queue_file(db, root, "producer.ts", r#"import { hidden, jobs, jobs as valid } from './queues';
+import { jobs as foreign } from './app/queues';
+function privateQueue() { hidden.add('send'); }
+function crossPackage() { foreign.add('send'); }
+function shadow(jobs) { jobs.add('send'); }
+const arrow = jobs => jobs.add('send');
+function publish() { valid.add('send'); }"#)?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root,
+            bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let calls = queue_dispatch_edges(mut ctx)?
+        assert calls.len() == 1
+        assert calls[0].source == ctx.get_nodes_by_name("publish")?[0].id
+        assert calls[0].target == ctx.get_nodes_by_name("receive")?[0].id
+        assert calls[0].line == .Some(7)
+        queue_file(db, root, "queues.ts", "import Queue from 'bull'; export const jobs = new Queue('renamed');")?
+        ctx.clear_caches()
+        assert queue_dispatch_edges(mut ctx)?.is_empty()
+    }
+}
