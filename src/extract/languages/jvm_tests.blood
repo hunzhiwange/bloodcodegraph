@@ -1,0 +1,124 @@
+namespace bloodcodegraph.extract
+
+priv fn jvm_sample(language: bloodcodegraph.model.Language, source: str, owners: Vec<u64>)
+    -> bloodcodegraph.model.ExtractionResult needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    let path = if language == .Java { "src/A.java" } else { "src/A.kt" }
+    let r = extract_jvm(path, source, language)
+    let again = extract_jvm(path, source, language)
+    r.duration_ms = 0
+    again.duration_ms = 0
+    assert std.json.encode(r) == std.json.encode(again)
+    assert r.errors.is_empty() && r.nodes.len() == owners.len() + 1
+    let edge: u64 = 0
+    for i in 0..owners.len() {
+        let n = r.nodes[i + 1]
+        assert n.language == language
+        if n.kind == .Namespace { continue }
+        assert r.edges[edge].kind == .Contains && r.edges[edge].source == r.nodes[owners[i]].id
+        assert r.edges[edge].target == n.id
+        edge += 1
+    }
+    assert edge == r.edges.len()
+    r
+}
+
+test "Java anonymous override stays under the enclosing method inside a lambda" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = jvm_sample(.Java, "package com.app;\nimport api.Base;\npublic class A {\n Base make() { return wrap(x -> new Base() {\n  @Override int compute() { return run(); }\n }); }\n}", [0,1,1,3,4,5])
+        assert r.nodes[1].kind == .Namespace && r.nodes[1].name == "com.app"
+        assert r.nodes[2].kind == .Import && r.nodes[2].signature == .Some("import api.Base;")
+        assert r.nodes[3].visibility == .Some(.Public) && r.nodes[4].return_type == .Some("Base")
+        assert r.nodes[5].kind == .Class && r.nodes[5].start_column == 32 && r.nodes[5].end_line == 6
+        assert r.nodes[6].qualified_name == "A.java::com.app::A::make::<Base$$anon@4>::compute"
+        assert r.nodes[6].kind == .Method && r.nodes[6].return_type == .None
+        expect_ref(r, 1, .Imports, "api.Base", 2, 0)
+        expect_ref(r, 4, .Instantiates, "Base", 4, 32)
+        expect_ref(r, 5, .Extends, "Base", 4, 36)
+        expect_ref(r, 6, .Decorates, "Override", 5, 2)
+        expect_ref(r, 6, .Calls, "run", 5, 35)
+        for ref in r.unresolved_references { assert ref.reference_kind != .Returns }
+    }
+}
+
+test "Java members keep grouped field types and ordinary new has no anonymous class" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = jvm_sample(.Java, "@interface Tag {}\n@Tag class A extends Base implements Task {\n static final int X=1, Y=2;\n private Repo repo;\n A() {}\n public static api.Box<Item> get() { return new Box<>(); }\n}\nenum Mode { ON, OFF }", [0,0,2,2,2,2,2,0,8,8])
+        assert r.nodes[1].kind == .Interface && r.nodes[2].qualified_name == "A.java::A"
+        assert r.nodes[3].kind == .Constant && r.nodes[4].signature == .Some("int Y")
+        assert r.nodes[5].kind == .Field && r.nodes[5].signature == .Some("Repo repo")
+        assert r.nodes[6].kind == .Method && r.nodes[6].signature == .Some("()")
+        assert r.nodes[7].is_static == .Some(true) && r.nodes[7].return_type == .Some("Box")
+        assert r.nodes[7].signature == .Some("api.Box<Item> ()")
+        assert r.nodes[8].kind == .Enum && r.nodes[9].kind == .EnumMember && r.nodes[10].name == "OFF"
+        expect_ref(r, 2, .Decorates, "Tag", 2, 0)
+        expect_ref(r, 2, .Extends, "Base", 2, 21)
+        expect_ref(r, 2, .Implements, "Task", 2, 37)
+        expect_ref(r, 5, .TypeOf, "Repo", 4, 9)
+        for ref in r.unresolved_references { assert ref.reference_kind != .Extends || ref.reference_name == "Base" }
+    }
+}
+
+test "Kotlin companion bindings stay on the class and locals do not escape" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = jvm_sample(.Kotlin, "package demo.api\nimport io.Task as Job\nimport api.util.*\nclass A : Job {\n companion object {\n  const val LIMIT = 2\n  var count = 0\n }\n val field = 1\n @Trace internal suspend fun load(): Item? { val local = 1; return fetch() }\n}\n", [0,1,1,1,4,4,4,4])
+        assert r.nodes[1].name == "demo.api" && r.nodes[2].name == "io.Task" && r.nodes[3].name == "api.util"
+        assert r.nodes[5].kind == .Constant && r.nodes[5].qualified_name == "A.kt::demo.api::A::LIMIT"
+        assert r.nodes[5].start_line == 6 && r.nodes[5].end_column == 21
+        assert r.nodes[6].kind == .Variable && r.nodes[7].kind == .Field
+        let m = r.nodes[8]
+        assert m.kind == .Method && m.is_async == .Some(true) && m.visibility == .Some(.Internal)
+        assert m.return_type == .Some("Item") && m.decorators == .None
+        expect_ref(r, 1, .Imports, "io.Task", 2, 0)
+        expect_ref(r, 1, .Imports, "api.util", 3, 0)
+        expect_ref(r, 4, .Extends, "Job", 4, 10)
+        expect_ref(r, 8, .Decorates, "Trace", 10, 1)
+        expect_ref(r, 8, .Calls, "fetch", 10, 67)
+        for ref in r.unresolved_references { if ref.reference_name == "local" { assert ref.reference_kind == .TypeOf } }
+    }
+}
+
+test "Kotlin platform modifiers are independent of annotations and ordinary declarations" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = jvm_sample(.Kotlin, "expect class Lock\nexpect fun get(): Lock\nactual typealias NativeLock = api.Lock\nactual fun create(): NativeLock = build()\nfun interface Listener {\n fun accept()\n}\nfun String.clean(): Unit {}\n", [0,0,0,0,0,5,0])
+        assert r.nodes[1].kind == .Class && r.nodes[1].decorators == .Some(["expect"])
+        assert r.nodes[2].kind == .Function && r.nodes[2].decorators == .Some(["expect"])
+        assert r.nodes[3].kind == .TypeAlias && r.nodes[3].decorators == .Some(["actual"])
+        assert r.nodes[4].decorators == .Some(["actual"]) && r.nodes[4].start_line == 4
+        assert r.nodes[5].kind == .Interface && r.nodes[6].qualified_name == "A.kt::Listener::accept"
+        assert r.nodes[7].kind == .Method && r.nodes[7].qualified_name == "String.clean"
+        assert r.nodes[7].return_type == .None && r.nodes[7].decorators == .None
+        expect_ref(r, 4, .Calls, "build", 4, 34)
+        for ref in r.unresolved_references { assert ref.reference_kind != .Decorates }
+    }
+}
+
+test "Java package annotations do not replace the namespace or create member references" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = jvm_sample(.Java, "@Deprecated package demo;\nimport Single;\nclass Worker {\n Item[] read() { return null; }\n}", [0, 1, 2])
+        assert r.nodes[1].name == "demo" && r.nodes[1].kind == .Namespace
+        assert r.nodes[1].id == bloodcodegraph.model.generate_node_id("src/A.java", .Namespace, "demo", 1)
+        assert r.nodes[3].qualified_name == "A.java::demo::Worker::read"
+        assert r.nodes[3].return_type == .None && r.nodes[3].signature == .Some("Item[] ()")
+        expect_ref(r, 3, .TypeOf, "Item", 4, 1)
+        for ref in r.unresolved_references { assert ref.reference_kind == .TypeOf }
+    }
+}
+
+test "Kotlin companion constants have value readers but instance fields do not" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let source = "actual class Widget {\n companion object {\n  const val MAX_RETRIES = 3\n }\n val FIELD = 1\n actual fun retries(): Int = MAX_RETRIES + FIELD\n}\n"
+        let r = extract_jvm("Widget.kt", source, .Kotlin)
+        let again = extract_jvm("Widget.kt", source, .Kotlin)
+        r.duration_ms = 0
+        again.duration_ms = 0
+        assert std.json.encode(r) == std.json.encode(again)
+        assert r.errors.is_empty() && r.nodes.len() == 5 && r.edges.len() == 5
+        assert r.nodes[1].decorators == .Some(["actual"]) && r.nodes[4].decorators == .Some(["actual"])
+        assert r.nodes[4].qualified_name == "Widget.kt::Widget::retries"
+        assert r.nodes[2].kind == .Constant && r.nodes[3].kind == .Field
+        let e = r.edges[4]
+        assert e.kind == .References && e.source == r.nodes[4].id && e.target == r.nodes[2].id
+        assert e.line == .Some(6) && e.column == .Some(29)
+        for ref in r.unresolved_references { assert ref.reference_kind == .TypeOf }
+    }
+}

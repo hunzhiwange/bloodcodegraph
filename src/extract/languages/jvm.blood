@@ -1,0 +1,305 @@
+namespace bloodcodegraph.extract
+
+pub fn extract_jvm(path: str, source: str, language: bloodcodegraph.model.Language)
+    -> bloodcodegraph.model.ExtractionResult needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    let kotlin = language == .Kotlin
+    let rules = LanguageExtractor { packages: if kotlin { ["package_header"] } else { ["package_declaration"] } }
+    extract_with_hook(path, source, language, rules) { ctx, tree, node, kind =>
+        match kind {
+            "package_declaration" => {
+                // The shared walker seeded the namespace from the first named
+                // child, which can be an annotation in a Java package header.
+                if ctx.result.nodes[ctx.owner()].kind == .Namespace {
+                    let id = jvm_child(tree, node, "scoped_identifier")
+                    if id is .None { id = jvm_child(tree, node, "identifier") }
+                    if id is .Some(part) {
+                        let name = tree.text(part)
+                        let index = ctx.owner()
+                        ctx.result.nodes[index].name = name.clone()
+                        ctx.result.nodes[index].id = bloodcodegraph.model.generate_node_id(
+                            ctx.result.nodes[0].file_path, .Namespace, name, ctx.result.nodes[index].start_line)
+                    }
+                }
+                .Skip
+            },
+            "package_header" | "modifiers" | "type_identifier" => .Skip,
+            "import" | "import_header" | "import_declaration" => {
+                jvm_import(mut ctx, tree, node, kotlin)
+                .Skip
+            },
+            "class_body" if !kotlin => java_body(mut ctx, tree, node),
+            "field_declaration" | "local_variable_declaration" => .Children,
+            "variable_declarator" => java_binding(mut ctx, tree, node),
+            "property_declaration" => kotlin_property(mut ctx, tree, node),
+            "superclass" | "extends_interfaces" | "super_interfaces" | "delegation_specifier" => {
+                jvm_bases(mut ctx, tree, node, if kind == "super_interfaces" { .Implements } else { .Extends })
+                .Skip
+            },
+            "class_declaration" | "object_declaration" | "interface_declaration" |
+            "annotation_type_declaration" | "enum_declaration" | "enum_constant" |
+            "enum_entry" | "type_alias" | "function_declaration" | "method_declaration" |
+            "constructor_declaration" => jvm_declaration(mut ctx, tree, node, kind, kotlin),
+            _ => .Delegate
+        }
+    }
+}
+
+priv fn jvm_child(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node, kind: str)
+    -> Option<bloodcodegraph.syntax.Node> needs { bloodcodegraph.syntax.TreeSitter } {
+    for i in 0..tree.child_count(node) {
+        if tree.child(node, i) is .Some(child) && tree.kind(child) == kind { return .Some(child) }
+    }
+    .None
+}
+
+priv fn jvm_import(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node, kotlin: bool) needs { bloodcodegraph.syntax.TreeSitter } {
+    let signature = tree.text(node).trim()
+    let name = ""
+    if kotlin {
+        if !signature.starts_with("import") { return }
+        name = signature[6..signature.len()].trim().split(" as ")[0].trim()
+        if name.ends_with(".*") { name = name[0..name.len() - 2].trim() }
+    } else {
+        let .Some(id) = jvm_child(tree, node, "scoped_identifier") else { return }
+        name = tree.text(id)
+    }
+    if name.is_empty() { return }
+    let extra = NodeExtra { signature: .Some(signature) }
+    if kotlin { extra.visibility = .Some(.Public) }
+    if ctx.create_node(tree, node, .Import, name, extra) is .Some(_) {
+        ctx.pending(tree, node, name, .Imports)
+    }
+}
+
+// The creation expression itself stays in the caller. Only its class body
+// opens a new scope, so constructor arguments retain their original owner.
+priv fn java_body(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node) -> Visit needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(parent) = tree.parent(node) else { return .Children }
+    if tree.kind(parent) != "object_creation_expression" { return .Children }
+    let part = tree.field(parent, "type") ?? parent
+    let base = ref_simple_name(tree.text(part))
+    let line = tree.range(parent).start_row.to_u64() + 1
+    if ctx.create_node(tree, parent, .Class, "<${base}$$anon@$line>", NodeExtra {}) is .Some(index) {
+        ctx.push_scope(index)
+        ctx.pending(tree, part, base, .Extends)
+    }
+    .Children
+}
+
+priv fn jvm_bases(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node, role: bloodcodegraph.model.ReferenceKind)
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    for i in 0..tree.named_child_count(node) {
+        let .Some(child) = tree.named_child(node, i) else { continue }
+        match tree.kind(child) {
+            "type_list" | "constructor_invocation" | "explicit_delegation" =>
+                jvm_bases(mut ctx, tree, child, role),
+            "user_type" | "generic_type" | "type_identifier" | "scoped_type_identifier" =>
+                ctx.pending(tree, child, ref_simple_name(tree.text(child)), role),
+            _ => ()
+        }
+    }
+}
+
+priv fn jvm_extra(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node, kotlin: bool)
+    -> NodeExtra needs { bloodcodegraph.syntax.TreeSitter } {
+    let extra = NodeExtra {}
+    let sites: Vec<bloodcodegraph.syntax.Node> = []
+    declaration_modifiers(tree, node, mut extra, mut sites)
+    if !kotlin { return extra }
+    if extra.visibility is .None { extra.visibility = .Some(.Public) }
+    if jvm_child(tree, node, "modifiers") is .Some(mods) {
+        let platforms: Vec<str> = []
+        for i in 0..tree.named_child_count(mods) {
+            let .Some(m) = tree.named_child(mods, i) else { continue }
+            if tree.kind(m) == "platform_modifier" { platforms.push(tree.text(m)) }
+            if tree.kind(m) == "function_modifier" && tree.text(m) == "suspend" { extra.asynchronous = true }
+        }
+        if !platforms.is_empty() { extra.decorators = .Some(platforms) }
+    }
+    extra
+}
+
+priv fn jvm_annotations(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node) needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(mods) = jvm_child(tree, node, "modifiers") else { return }
+    for i in 0..tree.named_child_count(mods) {
+        let .Some(site) = tree.named_child(mods, i) else { continue }
+        if !decorator_kind(tree.kind(site)) { continue }
+        let raw = tree.text(site).split("(")[0]
+        let parts = raw.split(":")
+        let name = ref_simple_name(parts[parts.len() - 1].replace("@", ""))
+        if !name.is_empty() { ctx.pending(tree, site, name, .Decorates) }
+    }
+}
+
+// Match the reference declaration scan, including identifiers in the body.
+// The regular walker still handles calls, instantiations and value reads.
+priv fn jvm_type_refs(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node) needs { bloodcodegraph.syntax.TreeSitter } {
+    let stack: Vec<bloodcodegraph.syntax.Node> = [node]
+    while !stack.is_empty() {
+        let current = stack.pop() catch { std.NotFound {} => break }
+        let kind = tree.kind(current)
+        if (kind == "identifier" || kind == "type_identifier" || kind == "simple_identifier") && !tree.is_missing(current) {
+            ctx.pending(tree, current, tree.text(current), .TypeOf)
+        }
+        let i = tree.named_child_count(current)
+        while i > 0 {
+            i -= 1
+            if tree.named_child(current, i) is .Some(child) { stack.push(child) }
+        }
+    }
+}
+
+priv fn java_binding(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node) -> Visit needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(group) = tree.parent(node) else { return .Skip }
+    let .Some(key) = tree.field(node, "name") else { return .Skip }
+    let name = tree.text(key)
+    if tree.kind(group) == "local_variable_declaration" {
+        let _ = ctx.create_node(tree, node, .Variable, name, NodeExtra {})
+        return .Skip
+    }
+    if tree.kind(group) != "field_declaration" { return .Children }
+    let extra = jvm_extra(tree, group, false)
+    let symbol: bloodcodegraph.model.NodeKind = .Field
+    if extra.is_static && jvm_child(tree, group, "modifiers") is .Some(mods) &&
+        jvm_child(tree, mods, "final") is .Some(_) { symbol = .Constant }
+    if tree.field(group, "type") is .Some(ty) { extra.signature = .Some("${tree.text(ty)} $name") }
+    if ctx.create_node(tree, node, symbol, name, extra) is .Some(index) {
+        ctx.push_scope(index)
+        jvm_annotations(mut ctx, tree, group)
+        jvm_type_refs(mut ctx, tree, group)
+    }
+    .Skip
+}
+
+priv fn kotlin_property(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node) -> Visit needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(binding) = jvm_child(tree, node, "variable_declaration") else { return .Skip }
+    let .Some(key) = jvm_child(tree, binding, "identifier") else { return .Skip }
+    let symbol: bloodcodegraph.model.NodeKind = if jvm_child(tree, node, "val") is .Some(_) { .Constant } else { .Variable }
+    let cursor = node
+    while tree.parent(cursor) is .Some(parent) {
+        match tree.kind(parent) {
+            "function_body" | "function_declaration" | "lambda_literal" | "anonymous_initializer" |
+            "control_structure_body" | "getter" | "setter" => return .Skip,
+            "companion_object" | "object_declaration" => break,
+            "class_declaration" => { symbol = .Field; break },
+            _ => cursor = parent
+        }
+    }
+    let extra = jvm_extra(tree, node, true)
+    if ctx.create_node(tree, node, symbol, tree.text(key), extra) is .Some(index) {
+        ctx.push_scope(index)
+        jvm_annotations(mut ctx, tree, node)
+    }
+    .Skip
+}
+
+priv fn jvm_return(raw: str) -> Option<str> {
+    let depth: u64 = 0
+    let clean = ""
+    for c in raw.chars() {
+        if c == '<' { depth += 1 }
+        else if c == '>' { if depth > 0 { depth -= 1 } }
+        else if depth == 0 { std.text.push_scalar(mut clean, c) }
+    }
+    let name = ref_simple_name(clean)
+    if name.is_empty() || std.text.is_ascii_digit(name.byte(0)) { return .None }
+    for i in 0..name.len() {
+        if !std.text.is_ascii_alnum(name.byte(i)) && name.byte(i) != '_' { return .None }
+    }
+    .Some(name)
+}
+
+priv fn java_signature(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node,
+    mut extra: NodeExtra) needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(params) = tree.field(node, "parameters") else { return }
+    let signature = tree.text(params)
+    if tree.field(node, "type") is .Some(ret) {
+        let raw = tree.text(ret)
+        signature = "$raw $signature"
+        match tree.kind(ret) {
+            "void_type" | "integral_type" | "floating_point_type" | "boolean_type" | "array_type" => (),
+            _ => extra.return_type = jvm_return(raw)
+        }
+    }
+    extra.signature = .Some(signature)
+}
+
+priv fn kotlin_signature(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node,
+    name: str, mut extra: NodeExtra) needs { bloodcodegraph.syntax.TreeSitter } {
+    let params = ""
+    for i in 0..tree.named_child_count(node) {
+        let .Some(part) = tree.named_child(node, i) else { continue }
+        match tree.kind(part) {
+            "function_value_parameters" => params = tree.text(part),
+            "user_type" | "nullable_type" => {
+                let raw = tree.text(part)
+                if params.is_empty() {
+                    let receiver = ref_simple_name(raw)
+                    extra.qualified_name = .Some("$receiver.$name")
+                } else {
+                    params.push(": $raw")
+                    let ty = ref_simple_name(raw.replace("?", ""))
+                    if ty != "Unit" && ty != "Nothing" { extra.return_type = jvm_return(ty) }
+                    break
+                }
+            },
+            "function_body" | "type_constraints" => break,
+            _ => ()
+        }
+    }
+    if !params.is_empty() { extra.signature = .Some(params) }
+}
+
+priv fn jvm_declaration(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node, kind: str, kotlin: bool)
+    -> Visit needs { bloodcodegraph.syntax.TreeSitter } {
+    let key = tree.field(node, "name")
+    if kind == "type_alias" { key = tree.field(node, "type") }
+    if key is .None { key = jvm_child(tree, node, "identifier") }
+    let .Some(part) = key else { return .Children }
+    let name = tree.text(part)
+    if name.is_empty() { return .Children }
+    let extra = jvm_extra(tree, node, kotlin)
+    let symbol: bloodcodegraph.model.NodeKind = match kind {
+        "interface_declaration" | "annotation_type_declaration" => .Interface,
+        "enum_declaration" => .Enum,
+        "enum_constant" | "enum_entry" => .EnumMember,
+        "type_alias" => .TypeAlias,
+        "method_declaration" | "constructor_declaration" => {
+            java_signature(tree, node, mut extra)
+            .Method
+        },
+        "function_declaration" => {
+            kotlin_signature(tree, node, name, mut extra)
+            let owner = ctx.result.nodes[ctx.owner()].kind
+            if owner == .Class || owner == .Interface || owner == .Enum || extra.qualified_name is .Some(_) {
+                .Method
+            } else { .Function }
+        },
+        _ => .Class
+    }
+    if kotlin && kind == "class_declaration" {
+        if jvm_child(tree, node, "interface") is .Some(_) { symbol = .Interface }
+        if jvm_child(tree, node, "modifiers") is .Some(mods) &&
+            jvm_child(tree, mods, "class_modifier") is .Some(m) && tree.text(m) == "enum" { symbol = .Enum }
+    }
+    let .Some(index) = ctx.create_node(tree, node, symbol, name, extra) else { return .Skip }
+    ctx.push_scope(index)
+    if symbol == .Method || symbol == .Function { jvm_type_refs(mut ctx, tree, node) }
+    jvm_annotations(mut ctx, tree, node)
+    if symbol == .TypeAlias {
+        if tree.named_child_count(node) > 0 && tree.named_child(node, tree.named_child_count(node) - 1) is .Some(value) {
+            jvm_type_refs(mut ctx, tree, value)
+        }
+        return .Skip
+    }
+    if symbol == .EnumMember { return .Skip }
+    .Children
+}
