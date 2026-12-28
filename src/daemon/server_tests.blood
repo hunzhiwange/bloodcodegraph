@@ -1,0 +1,198 @@
+namespace bloodcodegraph.daemon
+
+priv const LIST_RPC: str = r#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}"#
+priv const SEARCH_RPC: str = r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"bloodcodegraph_search","arguments":{"query":"survivor"}}}"#
+
+test "two sockets isolate identical IDs and catalogs, share a watcher and survive a disconnect" {
+    provide { std.sys.Host, std.os.Libc, std.sys.Threads.Live, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = "${tmp.path()}/project"
+        std.sys.Fs.make_dir_all(root)?
+        let graph = bloodcodegraph.api.CodeGraph.init_sync(root, "")?
+        defer graph.destroy()
+        std.sys.write_text("$root/a.ts", "function survivor() {}")?
+        let _ = graph.sync()
+        let paths = daemon_paths(root, "")?
+        let dir = registry_dir(tmp.path())
+        {
+            let server = bind_server(root, tmp.path(), "", ServerOptions { idle_ms: 10 })?
+            defer server_close(move server)
+            assert list_daemons(dir, false) == [server.owner.clone()]
+            let duplicate = try {
+                let other = bind_server(root, tmp.path(), "", ServerOptions {})?
+                server_close(move other)
+                false
+            } catch { std.sys.IoError { kind: .Exists, .. } => true, e => fail e }
+            assert duplicate
+            provide { std.sys.Stdio.Capture } {
+                run_daemon(root, tmp.path(), "")?
+                assert std.sys.Stdio.Capture.stderr_text()?.contains("already holds the lock")
+                assert list_daemons(dir, false) == [server.owner.clone()]
+            }
+            {
+                let b = connect_daemon(paths, 500)?
+                defer b.close()
+                let hello = daemon_hello(server.listener.info).trim()
+                let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#
+                {
+                    let a = connect_daemon(paths, 500)?
+                    defer a.close()
+                    assert server_tick(mut server)? && server_tick(mut server)?
+                    assert a.read_line(4096, 500)? == hello && b.read_line(4096, 500)? == hello
+                    a.send("${client_hello("status")}$init\n$LIST_RPC\n", 500)?
+                    b.send("${client_hello("search")}$init\n$LIST_RPC\n", 500)?
+                    let right = read_batch(mut server, b, 2)?
+                    let left = read_batch(mut server, a, 2)?
+                    assert left[0].contains("protocolVersion") && right[0].contains("protocolVersion")
+                    assert server.pool.count() == 1
+                    assert left[1].contains(r#""id":7"#) && right[1].contains(r#""id":7"#)
+                    assert left[1].contains("bloodcodegraph_status") && !left[1].contains("bloodcodegraph_search")
+                    assert right[1].contains("bloodcodegraph_search") && !right[1].contains("bloodcodegraph_status")
+                }
+                b.send("$SEARCH_RPC\n", 500)?
+                for _ in 0..4 { assert server_tick(mut server)? }
+                assert server.pool.count() == 1
+                let found = read_batch(mut server, b, 1)?[0].clone()
+                assert found.contains(r#""id":8"#) && found.contains("Found 1 result")
+            }
+            assert server_tick(mut server)?
+            assert server.pool.count() == 0
+            std.sys.Clock.sleep(std.time.millis(20))
+            assert !server_tick(mut server)?
+        }
+        assert list_daemons(dir, false).is_empty() && !std.sys.Fs.exists(paths.pid)?
+        let again = listen_daemon(paths)?
+        again.close()
+    }
+}
+
+priv fn read_batch(mut server: Server, socket: Stream, count: u64) -> Vec<str>
+    needs { std.sys.Net, std.sys.Unix, std.sys.Threads, std.sys.Fs, std.sys.Env, std.os.Libc, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    let start = std.sys.Clock.now()
+    let lines: u64 = 0
+    while !elapsed(start, 5000) && server_tick(mut server)? {
+        let pos = buf.len()
+        let n = socket.receive(mut buf, 4096) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => continue,
+            e => fail e
+        }
+        if n == 0 { break }
+        for i in pos..buf.len() {
+            if buf.view_of()[i] == 10 { lines += 1 }
+        }
+        if lines >= count {
+            let raw = buf.to_str() ?? fail std.sys.io(.Invalid, "response")
+            return raw.trim().split("\n")
+        }
+    }
+    fail std.sys.io(.TimedOut, "batch")
+}
+
+test "a delayed roots reply survives max idle and only resumes its own request" {
+    provide { std.sys.Host, std.os.Libc, std.sys.Threads.Live, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let server = bind_server(tmp.path(), tmp.path(), "", ServerOptions { max_idle_ms: 50 })?
+        defer server_close(move server)
+        let paths = daemon_paths(tmp.path(), "")?
+        let a = connect_daemon(paths, 500)?
+        defer a.close()
+        let b = connect_daemon(paths, 500)?
+        defer b.close()
+        let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{"roots":{}}}}"#
+        a.send("$init\n$SEARCH_RPC\n", 500)?
+        b.send("$init\n$SEARCH_RPC\n", 500)?
+        assert read_batch(mut server, a, 3)?[2].contains("roots/list:1")
+        assert read_batch(mut server, b, 3)?[2].contains("roots/list:1")
+        let answer = r#"{"jsonrpc":"2.0","id":"roots/list:1","result":{"roots":[]}}"#
+        b.send("$answer\n", 500)?
+        assert read_batch(mut server, b, 1)?[0].contains(r#""id":8"#)
+        std.sys.Clock.sleep(std.time.millis(70))
+        assert server_tick(mut server)?
+        assert server.clients[0].session.has_pending() && !server.clients[1].session.has_pending()
+        a.send("$answer\n", 500)?
+        let reply = read_batch(mut server, a, 1)?[0].clone()
+        assert reply.contains(r#""id":8"#) && reply.contains("bloodcodegraph init -i")
+        std.sys.Clock.sleep(std.time.millis(70))
+        assert !server_tick(mut server)?
+    }
+}
+
+test "reap a dead host, reject stale stop and drain an accepted response on matching stop" {
+    provide { std.sys.Host, std.os.Libc, std.sys.Threads.Live, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let server = bind_server(tmp.path(), tmp.path(), "", ServerOptions { sweep_ms: 1 })?
+        defer server_close(move server)
+        let paths = daemon_paths(tmp.path(), "")?
+        let live = connect_daemon(paths, 500)?
+        defer live.close()
+        let dead = connect_daemon(paths, 500)?
+        defer dead.close()
+        dead.send("{\"bloodcodegraph_client\":1,\"pid\":${std.sys.Process.pid()},\"hostPid\":4294967295}\n", 500)?
+        for _ in 0..5 { assert server_tick(mut server)? }
+        assert server.clients.len_linear() == 1
+        let stale = connect_daemon(paths, 500)?
+        defer stale.close()
+        let old = server.owner.clone()
+        old.started_at += 1
+        stale.send(stop_request(old), 500)?
+        for _ in 0..3 { assert server_tick(mut server)? }
+        assert server.clients.len_linear() == 1
+        let control = connect_daemon(paths, 500)?
+        defer control.close()
+        let ping = r#"{"jsonrpc":"2.0","id":42,"method":"ping"}"#
+        live.send("Content-Length: ${ping.len()}\r\n\r\n$ping", 500)?
+        assert server_tick(mut server)?
+        let hello = daemon_hello(server.listener.info).trim()
+        assert control.read_line(4096, 500)? == hello && live.read_line(4096, 500)? == hello
+        control.send(stop_request(server.owner), 500)?
+        let stopped = false
+        for _ in 0..10 {
+            if !server_tick(mut server)? { stopped = true; break }
+        }
+        assert stopped
+        assert control.read_line(256, 500)? == STOP_ACK
+        let buf = std.bytes.Bytes.new()
+        assert live.receive(mut buf, 4096)? > 0
+        let reply = buf.to_str()?
+        assert reply.starts_with("Content-Length:") && reply.contains(r#""id":42"#)
+    }
+}
+
+test "public daemon loop logs its version and releases an unused endpoint" {
+    provide { std.sys.Host, std.os.Libc, std.sys.Threads.Live, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("BLOODCODEGRAPH_DAEMON_IDLE_TIMEOUT_MS", "5")
+            run_daemon(tmp.path(), tmp.path(), "")?
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("v${bloodcodegraph.VERSION}")
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+            assert !std.sys.Fs.exists(daemon_paths(tmp.path(), "")?.pid)?
+            assert list_daemons(registry_dir(tmp.path()), false).is_empty()
+        }
+    }
+}
+
+test "registration failure unwinds the listener and lock" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let home = "${tmp.path()}/home"
+        std.sys.write_text(home, "file")?
+        let failed = try {
+            let s = bind_server(tmp.path(), home, "", ServerOptions {})?
+            server_close(move s)
+            false
+        } catch { std.sys.IoError { .. } => true }
+        assert failed
+        let paths = daemon_paths(tmp.path(), "")?
+        assert !std.sys.Fs.exists(paths.pid)?
+        let listener = listen_daemon(paths)?
+        listener.close()
+    }
+}

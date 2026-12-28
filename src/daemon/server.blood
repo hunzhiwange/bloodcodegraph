@@ -1,0 +1,222 @@
+namespace bloodcodegraph.daemon
+
+pub struct ServerOptions {
+    pub idle_ms: u64 = 300000
+    pub max_idle_ms: u64 = 1800000
+    pub sweep_ms: u64 = 30000
+}
+
+pub fn ServerOptions.from_env() -> ServerOptions needs { std.sys.Env } {
+    ServerOptions {
+        idle_ms: std.num.parse_u64(std.sys.Env.var("BLOODCODEGRAPH_DAEMON_IDLE_TIMEOUT_MS") ?? "") ?? 300000,
+        max_idle_ms: std.num.parse_u64(std.sys.Env.var("BLOODCODEGRAPH_DAEMON_MAX_IDLE_MS") ?? "") ?? 1800000,
+        sweep_ms: std.num.parse_u64(std.sys.Env.var("BLOODCODEGRAPH_DAEMON_CLIENT_SWEEP_MS") ?? "") ?? 30000
+    }
+}
+
+/// Optional first line, before either MCP framing format. Never inherit the
+/// launching proxy's allowlist for connections without a hello.
+pub fn client_hello(tools: str) -> str needs { std.sys.Process, std.sys.Env } {
+    let host = std.num.parse_u64(std.sys.Env.var("BLOODCODEGRAPH_HOST_PPID") ?? "") ?? 0
+    let extra = if host > 1 && host <= std.sys.PID_MAX { ",\"hostPid\":$host" } else { "" }
+    "{\"bloodcodegraph_client\":1,\"pid\":${std.sys.Process.pid()}$extra,\"tools\":${std.json.encode(tools)}}\n"
+}
+
+priv linear struct Client {
+    socket: Stream
+    session: bloodcodegraph.mcp.DirectSession
+    reader: bloodcodegraph.mcp.WireReader
+    peer: Option<ClientPeerPids> = .None
+    first: bool = true
+    prefix: std.bytes.Bytes
+    output: std.bytes.Bytes
+    sent: u64 = 0
+    eof: bool = false
+}
+
+priv linear struct Server {
+    listener: Listener
+    owner: DaemonRecord
+    home: str
+    directory: str
+    options: ServerOptions
+    clients: Vec<Client>
+    pool: bloodcodegraph.mcp.WatchRegistry
+    last: u64
+    swept: u64
+    stopping: Option<u64> = .None
+}
+
+priv fn bind_server(root: str, home: str, directory: str, options: ServerOptions) -> Server
+    needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+    let listener = listen_daemon(daemon_paths(root, directory)?)?
+    errdefer listener.close()
+    let owner = daemon_record(root, listener.info)
+    register_daemon(registry_dir(home), owner)?
+    let now = std.sys.Clock.now()
+    Server { listener: move listener, owner, home: home.clone(), directory: directory.clone(), options: options.clone(),
+        clients: Vec.new_linear<Client>(), pool: bloodcodegraph.mcp.WatchRegistry.new(), last: now, swept: now }
+}
+
+priv fn Client.close(move c: Client, mut pool: bloodcodegraph.mcp.WatchRegistry) needs { std.sys.Net } {
+    let Client { socket, session, .. } = move c
+    socket.close()
+    session.close(mut pool)
+}
+
+priv fn server_close(move s: Server) needs { std.sys.Net, std.sys.Fs } {
+    let Server { listener, owner, home, clients, pool, .. } = move s
+    for c in move clients { c.close(mut pool) }
+    pool.destroy()
+    let _ = try deregister_daemon(registry_dir(home), owner)
+    listener.close()
+}
+
+priv fn server_admit(mut s: Server)
+    needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let socket = s.listener.accept(2) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => return,
+        e => fail e
+    }
+    let session = bloodcodegraph.mcp.DirectSession.new(s.owner.root, .Some(s.owner.root.clone()), s.home, s.directory,
+        bloodcodegraph.mcp.ToolCatalog.direct(""), true)
+    let output = std.bytes.Bytes.new()
+    output.push_str(daemon_hello(s.listener.info))
+    s.clients.push_linear(Client { socket: move socket, session, reader: bloodcodegraph.mcp.WireReader.new(),
+        prefix: std.bytes.Bytes.new(), output })
+    s.last = std.sys.Clock.now()
+}
+
+priv enum Progress { Worked, Stop }
+
+priv fn Client.dispatch(mut c: Client, mut pool: bloodcodegraph.mcp.WatchRegistry, event: bloodcodegraph.mcp.WireEvent)
+    needs { std.sys.Threads, std.sys.Fs, std.sys.Env, std.os.Libc, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError } {
+    let .Frame { wire, message } = event else { fail std.sys.io(.Invalid, "daemon frame") }
+    let reply = c.session.receive(mut pool, wire, message) ?? fail std.sys.io(.Invalid, "daemon response")
+    c.output.push_str(reply)
+}
+
+// Only one dispatcher mutates watcher leases. Never block on a partial frame
+// or a slow reader, and stop reading until this client's output has drained.
+priv fn Client.step(mut c: Client, mut pool: bloodcodegraph.mcp.WatchRegistry, owner: DaemonRecord, home: str, directory: str, stopping: bool)
+    -> Progress needs { std.sys.Net, std.sys.Threads, std.sys.Fs, std.sys.Env, std.os.Libc, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError } {
+    if c.sent < c.output.len() {
+        let n = std.sys.Net.send_from(c.socket.fd, c.output, c.sent)?
+        if n == 0 { fail std.sys.io(.BrokenPipe, "daemon") }
+        c.sent += n
+        if c.sent == c.output.len() {
+            c.sent = 0
+            c.output.clear()
+            c.session.after_write(mut pool)
+        }
+        return .Worked
+    }
+    if c.eof { fail std.sys.io(.UnexpectedEof, "daemon") }
+    let buf = std.bytes.Bytes.new()
+    let n = if stopping { 0 } else { c.socket.receive(mut buf, 8192)? }
+    for byte in buf.view_of() {
+        if c.first {
+            c.prefix.push_byte(byte)
+            if byte != '\n' && c.prefix.len() < 16384 { continue }
+            c.first = false
+            let line = (c.prefix.to_str() ?? "").trim()
+            if accepts_stop(line, owner) {
+                c.socket.send("$STOP_ACK\n", 500)?
+                return .Stop
+            }
+            if parse_client_hello_line(line) is .Some(peer) {
+                c.peer = .Some(peer)
+                let obj = std.json.Value.parse(line) ?? std.json.Value.Null
+                let tools = (obj.get("tools") ?? std.json.Value.Null).as_str() ?? ""
+                c.session = bloodcodegraph.mcp.DirectSession.new(owner.root, .Some(owner.root.clone()), home, directory,
+                    bloodcodegraph.mcp.ToolCatalog.direct(tools), true)
+            } else {
+                for event in c.reader.feed(c.prefix.view_of()) { c.dispatch(mut pool, event)? }
+            }
+            c.prefix.clear()
+        } else if c.reader.push(byte) is .Some(event) {
+            c.dispatch(mut pool, event)?
+        }
+    }
+    if n == 0 {
+        c.eof = true
+        for event in c.reader.feed(c.prefix.view_of()) { c.dispatch(mut pool, event)? }
+        if c.reader.finish() is .Some(event) { c.dispatch(mut pool, event)? }
+        c.output.push_str(c.session.finish(mut pool) ?? fail std.sys.io(.Invalid, "daemon EOF"))
+        if c.output.len() == 0 { fail std.sys.io(.UnexpectedEof, "daemon") }
+    }
+    .Worked
+}
+
+priv fn elapsed(start: u64, ms: u64) -> bool needs { std.sys.Clock } {
+    ms > 0 && (std.sys.Clock.now() - start) / 1000000 >= ms
+}
+
+priv fn server_tick(mut s: Server) -> bool
+    needs { std.sys.Net, std.sys.Unix, std.sys.Threads, std.sys.Fs, std.sys.Env, std.os.Libc, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError } {
+    // Drain accepted calls before releasing the endpoint. Bound shutdown
+    // even when a client has stopped reading, within request_exit's deadline.
+    if s.stopping is .Some(start) {
+        if elapsed(start, 2000) { return false }
+        std.sys.Clock.sleep(std.time.millis(1))
+    } else {
+        server_admit(mut s)?
+    }
+    s.pool.reap()
+    let sweep = elapsed(s.swept, s.options.sweep_ms)
+    if sweep { s.swept = std.sys.Clock.now() }
+    let busy = false
+    let i = s.clients.len_linear()
+    while i > 0 {
+        i -= 1
+        let dead = sweep && (s.clients[i].peer is .Some(peer) && peer_is_dead(peer, |pid: u32| bloodcodegraph.mcp.process_alive(pid.to_u64())))
+        let result: Result<Progress, std.sys.IoError> = if dead { .Err(std.sys.io(.BrokenPipe, "dead peer")) } else {
+            try s.clients[i].step(mut s.pool, s.owner, s.home, s.directory, s.stopping.is_some())
+        }
+        match result {
+            .Ok(.Stop) => { s.stopping = .Some(std.sys.Clock.now()) },
+            .Ok(.Worked) => { s.last = std.sys.Clock.now() },
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {},
+            .Err(_) => {
+                let tail = s.clients.pop_linear() ?? fail std.sys.io(.Invalid, "clients")
+                let gone = if i == s.clients.len_linear() { move tail } else { std.mem.replace(mut s.clients[i], move tail) }
+                gone.close(mut s.pool)
+                s.last = std.sys.Clock.now()
+                continue
+            }
+        }
+        if s.clients[i].session.has_pending() || s.clients[i].output.len() > 0 { busy = true }
+    }
+    if s.stopping.is_some() { return busy }
+    let limit = if s.clients.is_empty_linear() { s.options.idle_ms } else { s.options.max_idle_ms }
+    busy || !elapsed(s.last, limit)
+}
+
+pub fn run_daemon(root: str, home: str, directory: str)
+    needs { std.sys.Net, std.sys.Unix, std.sys.Threads, std.sys.Fs, std.sys.Env, std.os.Libc, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let paths = daemon_paths(root, directory)?
+    let options = ServerOptions.from_env()
+    for _ in 0..5 {
+        let s = bind_server(root, home, directory, options) catch {
+            std.sys.IoError { kind: .Exists, .. } => {
+                if read_lock_info(paths.pid) is .Some(info) && bloodcodegraph.mcp.process_alive(info.pid.to_u64()) {
+                    std.sys.Stdio.eprintln("[BloodCodeGraph daemon] Another daemon (pid ${info.pid}) already holds the lock; exiting.")
+                    return
+                }
+                // A competing launcher may still be publishing its PID.
+                std.sys.Clock.sleep(std.time.millis(100))
+                continue
+            },
+            e => fail e
+        }
+        defer server_close(move s)
+        std.sys.Stdio.eprintln("[BloodCodeGraph daemon] Listening on ${s.owner.socket_path} (pid ${s.owner.pid}, v${s.owner.version}).")
+        while server_tick(mut s)? {}
+        return
+    }
+    fail std.sys.io(.Exists, paths.pid)
+}

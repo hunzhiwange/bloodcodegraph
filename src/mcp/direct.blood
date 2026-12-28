@@ -177,3 +177,6 @@ pub fn run_mcp_stdio(cwd: str, path: Option<str>, home: str, directory: str, wat
     let pending = s.finish(mut pool) ?? fail std.sys.io(.Invalid, "MCP pending response")
     if !pending.is_empty() { std.sys.Stdio.write_out_no_sigpipe(pending)? }
 }
+
+/// A roots/list exchange still owns the original calls between socket reads.
+pub fn DirectSession.has_pending(s: DirectSession) -> bool { !s.roots.waiting.is_empty() }
