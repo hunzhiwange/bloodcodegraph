@@ -1,0 +1,488 @@
+namespace bloodcodegraph.resolve
+
+priv fn chain_type(raw: str) -> str {
+    let end = raw.find("<") ?? raw.len()
+    let parts = raw[0..end].clone().replace("::", ".").split(".")
+    parts[parts.len() - 1].trim()
+}
+
+// The extractor flattens Rust impl functions into file-level functions.
+// Recover the actual impl from the declaration position, even for two impls
+// in one file. A filename is never receiver evidence.
+priv fn chain_path(tree: bloodcodegraph.syntax.Tree, line: u64, column: u64)
+    -> Vec<bloodcodegraph.syntax.Node> needs { bloodcodegraph.syntax.TreeSitter } {
+    let node = tree.root()
+    let path: Vec<bloodcodegraph.syntax.Node> = [node]
+    while true {
+        let found = false
+        for i in 0..tree.named_child_count(node) {
+            let .Some(child) = tree.named_child(node, i) else { continue }
+            let span = tree.range(child)
+            let start = span.start_row.to_u64() + 1
+            let end = span.end_row.to_u64() + 1
+            if start > line || (start == line && span.start_column.to_u64() > column) { break }
+            if end < line || (end == line && span.end_column.to_u64() <= column) { continue }
+            node = child
+            path.push(child)
+            found = true
+            break
+        }
+        if !found { break }
+    }
+    move path
+}
+
+priv fn chain_owner(n: bloodcodegraph.model.Node, mut ctx: ResolutionContext) -> str
+    needs { std.sys.Fs, bloodcodegraph.syntax.TreeSitter } {
+    if n.language == .Rust && n.kind == .Function {
+        let source = ctx.read_file(n.file_path) ?? return ""
+        let parser = bloodcodegraph.syntax.new_parser() catch { _ => return "" }
+        defer parser.close()
+        let tree = parser.parse("rust", source, 0) catch { _ => return "" }
+        defer tree.close()
+        let owner = ""
+        for part in chain_path(tree, n.start_line, n.start_column) {
+            if tree.kind(part) == "impl_item" {
+                let ty = tree.field(part, "type") ?? return ""
+                owner = chain_type(tree.text(ty))
+            }
+        }
+        return move owner
+    }
+    let q = n.qualified_name
+    for sep in ["::", "."] {
+        let suffix = "$sep${n.name}"
+        if q.ends_with(suffix) { return q[0..q.len() - suffix.len()].clone() }
+    }
+    ""
+}
+
+priv fn chain_parts(raw: str, separator: u8) -> Vec<str> {
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    let depth: u64 = 0
+    let quote: u8 = 0
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if quote != 0 {
+            if c == quote && raw.byte(i - 1) != '\\' { quote = 0 }
+        } else if c == '"' || c == '\'' {
+            quote = c
+        } else if c == '(' || c == '<' || c == '[' {
+            depth += 1
+        } else if c == ')' || c == '>' || c == ']' {
+            if depth == 0 { return [] }
+            depth -= 1
+        } else if depth == 0 && c == separator {
+            parts.push(raw[start..i].trim())
+            start = i + 1
+        }
+    }
+    if depth != 0 || quote != 0 { return [] }
+    if !raw.trim().is_empty() { parts.push(raw[start..raw.len()].trim()) }
+    move parts
+}
+
+priv fn chain_literal(arg: str) -> str {
+    if arg.starts_with("\"") { return "String" }
+    if arg.starts_with("'") { return "char" }
+    if arg == "true" || arg == "false" { return "boolean" }
+    if arg.starts_with("new ") { return chain_type(arg[4..arg.len()].clone().split("(")[0]) }
+    if !arg.is_empty() && std.text.is_ascii_digit(arg.byte(0)) {
+        if arg.ends_with("L") || arg.ends_with("l") { return "long" }
+        if arg.ends_with("F") || arg.ends_with("f") { return "float" }
+        if arg.contains(".") { return "double" }
+        return "int"
+    }
+    ""
+}
+
+priv fn chain_conversion(arg: str, param: str) -> Option<u64> {
+    if arg == "" || arg == param { return .Some(0) }
+    let numeric = ["byte", "short", "int", "long", "float", "double", "boolean", "char"]
+    let boxed = ["Byte", "Short", "Integer", "Long", "Float", "Double", "Boolean", "Character"]
+    for i in 0..numeric.len() {
+        if (numeric[i] == arg && boxed[i] == param) || (boxed[i] == arg && numeric[i] == param) { return .Some(10) }
+        if numeric[i] == arg && i < 6 {
+            for j in i + 1..6 { if numeric[j] == param { return .Some(j - i) } }
+        }
+    }
+    if arg == "char" && param != "short" && param != "Short" { return chain_conversion("short", param) }
+    .None
+}
+
+@derive(Copy, Eq)
+priv enum MemberAccess { Field, Instance, Scoped }
+
+// C++ extraction records the return type but omits the parameter list.
+priv fn cpp_signature(n: bloodcodegraph.model.Node, mut ctx: ResolutionContext) -> Option<str>
+    needs { std.sys.Fs, bloodcodegraph.syntax.TreeSitter } {
+    let source = ctx.read_file(n.file_path) ?? return .None
+    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return .None }
+    defer parser.close()
+    let tree = parser.parse("cpp", source, 0) catch { _ => return .None }
+    defer tree.close()
+    for node in chain_path(tree, n.start_line, n.start_column) {
+        if tree.kind(node) != "function_definition" { continue }
+        let decl = node
+        while tree.field(decl, "declarator") is .Some(inner) {
+            decl = inner
+            if tree.field(decl, "parameters") is .Some(params) { return .Some(tree.text(params)) }
+        }
+    }
+    .None
+}
+
+priv fn chain_score(n: bloodcodegraph.model.Node, arguments: Option<Vec<str>>, access: MemberAccess,
+    mut ctx: ResolutionContext) -> Option<u64> needs { std.sys.Fs, bloodcodegraph.syntax.TreeSitter } {
+    if arguments is .None && n.language != .Rust { return .Some(0) }
+    let signature = n.signature.clone()
+    if signature is .None && n.language == .Cpp { signature = cpp_signature(n, mut ctx) }
+    let .Some(sig) = signature else { return .Some(1000) }
+    let open = sig.find("(") ?? return .Some(1000)
+    let close = std.text.rfind(sig, ")") ?? return .None
+    if close <= open { return .None }
+    let params = chain_parts(sig[open + 1..close], ',')
+    let offset: u64 = 0
+    if n.language == .Rust && !params.is_empty() && (params[0] == "self" || params[0] == "&self" || params[0] == "&mut self" || params[0] == "mut self") { offset = 1 }
+    if n.language == .Rust {
+        if access == .Instance && offset == 0 { return .None }
+        if access == .Scoped { offset = 0 }
+    }
+    let .Some(args) = arguments else { return .Some(0) }
+    if n.language == .Cpp {
+        if params.len() == 1 && params[0] == "void" { return if args.is_empty() { .Some(0) } else { .None } }
+        let required: u64 = 0
+        for param in params { if !param.contains("=") && param != "..." { required += 1 } }
+        if args.len() < required || (args.len() > params.len() && !params.contains("...")) { return .None }
+    } else if params.len() != args.len() + offset { return .None }
+    let score: u64 = 0
+    if n.language == .Java {
+        for i in 0..args.len() {
+            let words = params[i + offset].replace("\t", " ").split(" ")
+            let ty = if words.len() > 1 { words[words.len() - 2] } else { words[0] }
+            let cost = chain_conversion(args[i], chain_type(ty)) ?? return .None
+            score += cost
+        }
+    }
+    .Some(score)
+}
+
+// Keep the package in an explicit JVM import. Method availability alone
+// cannot disambiguate two classes with the same short name.
+priv fn chain_jvm_owner(ty: str, r: UnresolvedRef, mut ctx: ResolutionContext)
+    -> Option<str> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    if ty.is_empty() || ty.contains("::") { return .Some(ty.clone()) }
+    let imported = ""
+    for item in ctx.get_nodes_in_file(r.file_path)? {
+        if item.kind != .Import || !item.name.ends_with(".$ty") { continue }
+        if !imported.is_empty() && imported != item.name { return .None }
+        imported = item.name.clone()
+    }
+    let chosen = ""
+    let ext = if r.language == .Kotlin { ".kt" } else { ".java" }
+    for n in ctx.get_nodes_by_name(ty)? {
+        if n.language != r.language || (n.kind != .Class && n.kind != .Interface && n.kind != .Enum) { continue }
+        if !imported.is_empty() {
+            let key = n.qualified_name.replace("::", ".")
+            let path = imported.replace(".", "/")
+            path.push(ext)
+            if key != imported && !key.ends_with(".$imported") && !n.file_path.ends_with(path) { continue }
+        }
+        if !chosen.is_empty() { return .None }
+        chosen = n.qualified_name.clone()
+    }
+    if chosen.is_empty() && !imported.is_empty() { return .None }
+    if chosen.is_empty() { return .Some(ty.clone()) }
+    .Some(move chosen)
+}
+
+priv fn chain_member(owner: str, name: str, args: Option<Vec<str>>, access: MemberAccess, r: UnresolvedRef, mut ctx: ResolutionContext)
+    -> Option<bloodcodegraph.model.Node> needs { bloodcodegraph.db.Sqlite, std.sys.Fs, bloodcodegraph.syntax.TreeSitter } fails { bloodcodegraph.db.SqlError } {
+    let nodes = ctx.get_nodes_by_name(name)?
+    let frontier: Vec<str> = [owner.clone()]
+    let seen = frontier.clone()
+    for depth in 0..6 {
+        let next: Vec<str> = []
+        let best = std.u64.MAX
+        let hit: Option<bloodcodegraph.model.Node> = .None
+        let declared = false
+        for candidate in frontier {
+            let ty = candidate.clone()
+            if r.language == .Java || r.language == .Kotlin {
+                ty = chain_jvm_owner(candidate, r, mut ctx)? ?? return .None
+            }
+            for n in nodes {
+                if n.language != r.language || (r.reference_kind == .FunctionRef && n.id == r.from_node_id) { continue }
+                if access == .Field {
+                    if n.kind != .Field && n.kind != .Property { continue }
+                } else if n.kind != .Method && n.kind != .Function { continue }
+                if ty.is_empty() {
+                    if n.kind != .Function || (n.language == .Rust && !chain_owner(n, mut ctx).is_empty()) { continue }
+                } else {
+                    let actual = chain_owner(n, mut ctx)
+                    if actual != ty && !actual.ends_with("::$ty") { continue }
+                }
+                declared = true
+                let cost = chain_score(n, args, access, mut ctx) ?? continue
+                if cost < best {
+                    best = cost
+                    hit = .Some(n.clone())
+                } else if cost == best { hit = .None }
+            }
+            if !declared && !ty.is_empty() && depth < 5 {
+                for parent in ctx.get_supertypes(chain_type(ty), r.language)? {
+                    if !seen.contains(parent) {
+                        seen.push(parent.clone())
+                        next.push(parent.clone())
+                    }
+                }
+            }
+        }
+        if declared || next.is_empty() { return move hit }
+        frontier = move next
+    }
+    .None
+}
+
+priv fn chain_enclosing(r: UnresolvedRef, mut ctx: ResolutionContext) -> str needs { bloodcodegraph.db.Sqlite, std.sys.Fs, bloodcodegraph.syntax.TreeSitter } fails { bloodcodegraph.db.SqlError } {
+    let source = ctx.get_node_by_id(r.from_node_id)? ?? return ""
+    match source.kind {
+        .Class | .Struct | .Interface | .Module | .Trait | .Enum | .Protocol => source.qualified_name.clone()
+        _ => chain_owner(source, mut ctx)
+    }
+}
+
+priv fn chain_result(n: bloodcodegraph.model.Node, owner: str) -> str {
+    if n.return_type is .Some(ty) {
+        if ty == "self" || ty == "Self" { return owner.clone() }
+        return ty.clone()
+    }
+    if n.kind != .Field && n.kind != .Property { return "" }
+    let sig = n.signature ?? return ""
+    let pos = std.text.rfind(sig, n.name) ?? return ""
+    let words = chain_parts(sig[0..pos].trim(), ' ')
+    if words.is_empty() { return "" }
+    chain_type(words[words.len() - 1])
+}
+
+priv fn chain_arguments(raw: str) -> Option<Vec<str>> {
+    let open = raw.find("(") ?? return .None
+    if !raw.ends_with(")") { return .None }
+    let args: Vec<str> = []
+    for arg in chain_parts(raw[open + 1..raw.len() - 1], ',') {
+        args.push(chain_literal(arg))
+    }
+    .Some(move args)
+}
+
+priv struct ChainSite {
+    priv receiver: str = ""
+    priv args: Option<Vec<str>> = .None
+}
+
+// Walk only scopes enclosing the call. A local shadows an injected field
+// from its declaration until the end of its own block.
+priv fn java_local_type(tree: bloodcodegraph.syntax.Tree, path: Vec<bloodcodegraph.syntax.Node>,
+    call: bloodcodegraph.syntax.Node, name: str) -> str needs { bloodcodegraph.syntax.TreeSitter } {
+    let result = ""
+    for scope in path {
+        let kind = tree.kind(scope)
+        if kind == "class_declaration" { result = "" }
+        let group = tree.field(scope, "parameters") ?? scope
+        if tree.kind(group) != "formal_parameters" && kind != "block" { continue }
+        for i in 0..tree.named_child_count(group) {
+            let decl = tree.named_child(group, i) ?? continue
+            if tree.range(decl).start_byte >= tree.range(call).start_byte { break }
+            let ty = tree.field(decl, "type") ?? continue
+            if tree.kind(decl) == "formal_parameter" {
+                let id = tree.field(decl, "name") ?? continue
+                if tree.text(id) == name { result = chain_type(tree.text(ty)) }
+            } else if tree.kind(decl) == "local_variable_declaration" {
+                for j in 0..tree.named_child_count(decl) {
+                    let item = tree.named_child(decl, j) ?? continue
+                    let id = tree.field(item, "name") ?? continue
+                    if tree.text(id) == name { result = chain_type(tree.text(ty)) }
+                }
+            }
+        }
+    }
+    move result
+}
+
+// The reference stores the callee without its final argument list.
+priv fn chain_site(r: UnresolvedRef, mut ctx: ResolutionContext) -> ChainSite
+    needs { std.sys.Fs, bloodcodegraph.syntax.TreeSitter } {
+    if r.reference_kind != .Calls { return ChainSite {} }
+    let key = match r.language {
+        .Java => "java", .Cpp => "cpp", .Rust => "rust", _ => return ChainSite {}
+    }
+    let source = ctx.read_file(r.file_path) ?? return ChainSite {}
+    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return ChainSite {} }
+    defer parser.close()
+    let tree = parser.parse(key, source, 0) catch { _ => return ChainSite {} }
+    defer tree.close()
+    let path = chain_path(tree, r.line, r.column)
+    for node in path {
+        let span = tree.range(node)
+        if span.start_row.to_u64() + 1 != r.line || span.start_column.to_u64() != r.column { continue }
+        let arguments = tree.field(node, "arguments") ?? continue
+        let callee = tree.field(node, "name") ?? tree.field(node, "function") ?? continue
+        if !r.reference_name.ends_with(tree.text(callee)) { continue }
+        let args: Vec<str> = []
+        for i in 0..tree.named_child_count(arguments) {
+            let arg = tree.named_child(arguments, i) ?? continue
+            let kind = tree.kind(arg)
+            if kind.ends_with("comment") { continue }
+            if r.language == .Java && kind == "identifier" {
+                args.push(java_local_type(tree, path, node, tree.text(arg)))
+            } else if r.language == .Java && kind == "cast_expression" {
+                let ty = tree.field(arg, "type") ?? return ChainSite {}
+                args.push(chain_type(tree.text(ty)))
+            } else { args.push(chain_literal(tree.text(arg))) }
+        }
+        let receiver = ""
+        if r.language == .Java && tree.field(node, "object") is .Some(obj) {
+            if tree.kind(obj) == "identifier" { receiver = java_local_type(tree, path, node, tree.text(obj)) }
+        }
+        return ChainSite { receiver: move receiver, args: .Some(move args) }
+    }
+    ChainSite {}
+}
+
+priv fn chain_factory(expr: str, r: UnresolvedRef, mut ctx: ResolutionContext) -> str needs { bloodcodegraph.db.Sqlite, std.sys.Fs, bloodcodegraph.syntax.TreeSitter } fails { bloodcodegraph.db.SqlError } {
+    let name = expr.split("(")[0].trim()
+    if r.language == .Cpp {
+        for maker in ["make_unique<", "make_shared<"] {
+            if name.starts_with(maker) || name.starts_with("std::$maker") {
+                let at = name.find("<") ?? return ""
+                return chain_type(name[at + 1..name.len()].clone().split(">")[0])
+            }
+        }
+    }
+    let owner = ""
+    let method = name.clone()
+    let pos = std.text.rfind(name, "::") ?? name.len()
+    if pos < name.len() {
+        owner = name[0..pos].clone()
+        method = name[pos + 2..name.len()].clone()
+        if owner == "Self" { owner = chain_enclosing(r, mut ctx)? }
+        if owner.is_empty() { return "" }
+    }
+    if chain_member(owner, method, chain_arguments(expr), .Scoped, r, mut ctx)? is .Some(n) {
+        return chain_result(n, owner)
+    }
+    match r.language {
+        .Cpp | .Kotlin | .Swift | .Scala | .Dart | .Pascal => {
+            for n in ctx.get_nodes_by_name(name)? {
+                if n.language == r.language && (n.kind == .Class || n.kind == .Struct) { return name.clone() }
+            }
+        }
+        _ => ()
+    }
+    ""
+}
+
+priv fn cpp_local(name: str, r: UnresolvedRef, mut ctx: ResolutionContext) -> Option<str> needs { bloodcodegraph.db.Sqlite, std.sys.Fs, bloodcodegraph.syntax.TreeSitter } fails { bloodcodegraph.db.SqlError } {
+    let source = ctx.read_file(r.file_path) ?? return .None
+    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return .None }
+    defer parser.close()
+    let tree = parser.parse("cpp", source, 0) catch { _ => return .None }
+    defer tree.close()
+    let local: Option<str> = .None
+    for scope in chain_path(tree, r.line, r.column) {
+        if tree.kind(scope) != "compound_statement" { continue }
+        for i in 0..tree.named_child_count(scope) {
+            let decl = tree.named_child(scope, i) ?? continue
+            let span = tree.range(decl)
+            let line = span.end_row.to_u64() + 1
+            if line > r.line || (line == r.line && span.end_column.to_u64() > r.column) { break }
+            if tree.kind(decl) != "declaration" { continue }
+            let init = tree.field(decl, "declarator") ?? continue
+            let id = init
+            while tree.field(id, "declarator") is .Some(inner) { id = inner }
+            if tree.text(id) != name { continue }
+            local = .Some("")
+            let ty = tree.field(decl, "type") ?? continue
+            if tree.text(ty) != "auto" {
+                local = bloodcodegraph.extract.normalize_cpp_return_type(tree.text(ty))
+                continue
+            }
+            let value = tree.field(init, "value") ?? continue
+            if tree.kind(value) == "new_expression" {
+                let target = tree.field(value, "type") ?? continue
+                local = .Some(chain_type(tree.text(target)))
+            } else if tree.kind(value) == "call_expression" {
+                local = .Some(chain_factory(tree.text(value), r, mut ctx)?)
+            }
+        }
+    }
+    move local
+}
+
+priv fn chain_receiver(first: str, r: UnresolvedRef, mut ctx: ResolutionContext) -> str needs { bloodcodegraph.db.Sqlite, std.sys.Fs, bloodcodegraph.syntax.TreeSitter } fails { bloodcodegraph.db.SqlError } {
+    if first.ends_with(")") { return chain_factory(first, r, mut ctx)? }
+    if first == "this" || first == "self" || first == "Self" { return chain_enclosing(r, mut ctx)? }
+    if r.language == .Cpp {
+        if cpp_local(first, r, mut ctx)? is .Some(local) { return local.clone() }
+    }
+    if r.language == .Java || r.language == .Kotlin {
+        let owner = chain_enclosing(r, mut ctx)?
+        if !owner.is_empty() {
+            if chain_member(owner, first, .None, .Field, r, mut ctx)? is .Some(field) { return chain_result(field, owner) }
+        }
+    }
+    first.clone()
+}
+
+// Only a unique endpoint on the evidenced receiver is eligible. A miss
+// belongs in the deferred queue, never in a bare-name fallback.
+pub fn match_chain(r: UnresolvedRef, mut ctx: ResolutionContext) -> Option<ResolvedRef> needs { bloodcodegraph.db.Sqlite, std.sys.Fs, bloodcodegraph.syntax.TreeSitter } fails { bloodcodegraph.db.SqlError } {
+    if r.reference_kind != .Calls && r.reference_kind != .FunctionRef { return .None }
+    let raw = r.reference_name.replace("->", ".")
+    let parts = chain_parts(raw, '.')
+    if parts.is_empty() { return .None }
+    let scoped = parts.len() == 1
+    if scoped {
+        let pos = std.text.rfind(raw, "::") ?? return .None
+        parts = [raw[0..pos].clone(), raw[pos + 2..raw.len()].clone()]
+    }
+    let site = chain_site(r, mut ctx)
+    let owner = if !site.receiver.is_empty() { site.receiver.clone() } else { chain_receiver(parts[0], r, mut ctx)? }
+    for i in 1..parts.len() {
+        if owner.is_empty() { return .None }
+        let last = i + 1 == parts.len()
+        let part = parts[i]
+        let name = part.split("(")[0].trim()
+        if name.is_empty() { return .None }
+        let args = if last && !part.ends_with(")") { site.args.clone() } else { chain_arguments(part) }
+        let access: MemberAccess = if !last && args is .None { .Field } else if scoped { .Scoped } else { .Instance }
+        let n = chain_member(owner, name, args, access, r, mut ctx)? ?? return .None
+        if last {
+            let callback = r.reference_kind == .FunctionRef
+            let confidence = if callback {
+                if n.file_path == r.file_path { 0.95 } else { 0.85 }
+            } else if raw.contains("(") || !raw.contains(".") { 0.85 } else { 0.9 }
+            return .Some(ResolvedRef { original: r.clone(), target_node_id: n.id.clone(), confidence: confidence,
+                resolved_by: if callback { .FunctionRef } else { .InstanceMethod } })
+        }
+        owner = chain_result(n, owner)
+    }
+    .None
+}
+
+pub struct ChainPass {
+    pub resolved: Vec<ResolvedRef> = []
+    pub pending: Vec<UnresolvedRef> = []
+}
+
+// Pass the pending references back after adding type/implementation edges.
+pub fn resolve_chains(refs: Vec<UnresolvedRef>, mut ctx: ResolutionContext) -> ChainPass needs { bloodcodegraph.db.Sqlite, std.sys.Fs, bloodcodegraph.syntax.TreeSitter } fails { bloodcodegraph.db.SqlError } {
+    ctx.clear_caches()
+    let result = ChainPass {}
+    for r in refs {
+        if move match_chain(r, mut ctx)? is .Some(hit) { result.resolved.push(move hit) }
+        else { result.pending.push(r.clone()) }
+    }
+    move result
+}

@@ -1,0 +1,192 @@
+namespace bloodcodegraph.resolve
+
+priv fn chain_ref(name: str, lang: bloodcodegraph.model.Language) -> UnresolvedRef {
+    UnresolvedRef { from_node_id: "caller", reference_name: name.clone(), reference_kind: .Calls,
+        language: lang, line: 1, column: 0, file_path: "main" }
+}
+
+priv fn chain_target(hit: Option<ResolvedRef>, id: str) {
+    assert hit is .Some(_)
+    if hit is .Some(h) {
+        assert h.target_node_id == id
+        assert h.resolved_by == .InstanceMethod
+    }
+}
+
+test "C++ scoped and free factories follow each return and reject foreign methods" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let db = bloodcodegraph.db.open_graph(tmp.path(), "")?
+        let factory = bloodcodegraph.extract.extract_cxx("make.cpp", "Builder Factory::get() {}\nBuilder make() {}\nItem Builder::build() {}", .Cpp)
+        let items = bloodcodegraph.extract.extract_cxx("item.cpp", "void Other::run() {}\nvoid Item::run() {}\nvoid Other::wrong() {}", .Cpp)
+        let ctx = chain_database(tmp.path(), move db, [factory, items.clone()])?
+        defer ctx.close()
+        for call in ["Factory::get().build().run", "make()->build().run"] {
+            chain_target(match_chain(chain_ref(call, .Cpp), mut ctx)?, items.nodes[2].id)
+        }
+        for call in ["make().build().wrong", "unknown().run", "Other::get().build().run"] {
+            assert match_chain(chain_ref(call, .Cpp), mut ctx)? is .None
+        }
+    }
+}
+
+priv fn chain_database(root: str, move db: bloodcodegraph.db.Connection, fixtures: Vec<bloodcodegraph.model.ExtractionResult>)
+    -> ResolutionContext needs { bloodcodegraph.db.Sqlite, std.sys.Env } fails { bloodcodegraph.db.SqlError } {
+    errdefer db.close()
+    for result in fixtures {
+        assert result.errors.is_empty()
+        for n in result.nodes { db.insert_node(n)? }
+    }
+    ResolutionContext.new(root, move db)
+}
+
+test "Java injected field selects overload by actual arguments including explicit this" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let source = "class App { private api.Repo<Item> svc; void go() {\nthis.svc.save(1);\nsvc.save(\"x\");\nsvc.save(true);\nsvc.save();\n} }"
+        std.sys.write_text("${tmp.path()}/App.java", source)?
+        let app = bloodcodegraph.extract.extract_jvm("App.java", source, .Java)
+        let repo = bloodcodegraph.extract.extract_jvm("Repo.java", "class Repo {\nvoid save(String name) {}\nvoid save(int id) {}\nvoid save(long id) {}\n}", .Java)
+        let other = bloodcodegraph.extract.extract_jvm("Other.java", "class Other { void save(boolean flag) {} }", .Java)
+        let ctx = chain_database(tmp.path(), bloodcodegraph.db.open_graph(tmp.path(), "")?, [app.clone(), repo.clone(), other])?
+        defer ctx.close()
+        let calls: Vec<UnresolvedRef> = []
+        for ref in app.unresolved_references {
+            if ref.reference_kind != .Calls { continue }
+            calls.push(UnresolvedRef { from_node_id: ref.from_node_id.clone(), reference_kind: .Calls,
+                reference_name: ref.reference_name.clone(), line: ref.line, column: ref.column, file_path: "App.java", language: .Java })
+        }
+        assert calls.len() == 4
+        chain_target(match_chain(calls[0], mut ctx)?, repo.nodes[3].id)
+        chain_target(match_chain(calls[1], mut ctx)?, repo.nodes[2].id)
+        assert match_chain(calls[2], mut ctx)? is .None
+        assert match_chain(calls[3], mut ctx)? is .None
+    }
+}
+
+test "Rust associated self return resolves by impl even with misleading file and same-name methods" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let src = "impl Other { fn new() -> Self {} fn run(&self) {} }\nimpl Unit { fn new() -> Self {} fn run(&self) {} }"
+        std.sys.write_text("${tmp.path()}/Fake.rs", src)?
+        let rust = bloodcodegraph.extract.extract_rust("Fake.rs", src)
+        let ctx = chain_database(tmp.path(), bloodcodegraph.db.open_graph(tmp.path(), "")?, [rust.clone()])?
+        defer ctx.close()
+        chain_target(match_chain(chain_ref("Unit::new().run", .Rust), mut ctx)?, rust.nodes[4].id)
+        chain_target(match_chain(chain_ref("Other::new", .Rust), mut ctx)?, rust.nodes[1].id)
+        assert match_chain(chain_ref("Unit::new().new", .Rust), mut ctx)? is .None
+        assert match_chain(chain_ref("Fake::new().run", .Rust), mut ctx)? is .None
+        assert match_chain(chain_ref("Unit::new(1).run", .Rust), mut ctx)? is .None
+    }
+}
+
+test "second pass follows extends and implements through cycles and preserves missing calls" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let app = bloodcodegraph.extract.extract_jvm("App.java", "class App { static App make() {} void go() {} }", .Java)
+        let parent = bloodcodegraph.extract.extract_jvm("Parent.java", "class Parent { void work() {} }", .Java)
+        let api = bloodcodegraph.extract.extract_jvm("Api.java", "interface Api { default void send() {} }", .Java)
+        let writer = bloodcodegraph.db.open_graph(tmp.path(), "")?
+        defer writer.close()
+        let db = bloodcodegraph.db.open_sqlite("${tmp.path()}/.bloodcodegraph/bloodcodegraph.db", false)?
+        let ctx = chain_database(tmp.path(), move db, [app.clone(), parent.clone(), api.clone()])?
+        defer ctx.close()
+        let cb = chain_ref("this.send", .Java)
+        cb.reference_kind = .FunctionRef
+        cb.from_node_id = app.nodes[3].id.clone()
+        cb.file_path = "App.java"
+        let first = resolve_chains([chain_ref("App.make().work", .Java), chain_ref("App.make().send", .Java),
+            cb, chain_ref("App.make().missing", .Java)], mut ctx)?
+        assert first.resolved.is_empty() && first.pending.len() == 4
+        writer.insert_edge(bloodcodegraph.model.Edge { source: app.nodes[1].id.clone(), target: parent.nodes[1].id.clone(), kind: .Extends })?
+        writer.insert_edge(bloodcodegraph.model.Edge { source: parent.nodes[1].id.clone(), target: app.nodes[1].id.clone(), kind: .Extends })?
+        writer.insert_edge(bloodcodegraph.model.Edge { source: parent.nodes[1].id.clone(), target: api.nodes[1].id.clone(), kind: .Implements })?
+        let second = resolve_chains(first.pending, mut ctx)?
+        assert second.resolved.len() == 3 && second.pending.len() == 1
+        assert second.resolved[0].target_node_id == parent.nodes[2].id
+        assert second.resolved[1].target_node_id == api.nodes[2].id
+        assert second.resolved[2].target_node_id == api.nodes[2].id && second.resolved[2].resolved_by == .FunctionRef
+        assert second.pending[0].reference_name == "App.make().missing"
+    }
+}
+
+test "C++ local auto uses scoped initializer and unknown local cannot borrow another receiver" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let source = "void start() { auto p = Registry::instance();\np->run();\n{ auto p = unknown();\np->run(); }\np->run(); }"
+        std.sys.write_text("${tmp.path()}/main", source)?
+        let defs = bloodcodegraph.extract.extract_cxx("registry.cpp", "Worker Registry::instance() {}\nvoid Worker::run() {}\nvoid Logger::run() {}", .Cpp)
+        let ctx = chain_database(tmp.path(), bloodcodegraph.db.open_graph(tmp.path(), "")?, [defs.clone()])?
+        defer ctx.close()
+        let r = chain_ref("p->run", .Cpp)
+        r.line = 2
+        chain_target(match_chain(r, mut ctx)?, defs.nodes[2].id)
+        r.line = 4
+        assert match_chain(r, mut ctx)? is .None
+        r.line = 5
+        chain_target(match_chain(r, mut ctx)?, defs.nodes[2].id)
+    }
+}
+
+test "Java parameter receiver shadows field and typed arguments narrow overloads" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let source = "class App { Other svc; void go(Repo svc, String key) {\nsvc.save(key);\nthis.svc.save(key);\nsvc.save(unknown);\n} }"
+        std.sys.write_text("${tmp.path()}/App.java", source)?
+        let app = bloodcodegraph.extract.extract_jvm("App.java", source, .Java)
+        let repo = bloodcodegraph.extract.extract_jvm("Repo.java", "class Repo {\nvoid save(int id) {}\nvoid save(String key) {} }", .Java)
+        let other = bloodcodegraph.extract.extract_jvm("Other.java", "class Other { void save(boolean flag) {} }", .Java)
+        let ctx = chain_database(tmp.path(), bloodcodegraph.db.open_graph(tmp.path(), "")?, [app.clone(), repo.clone(), other])?
+        defer ctx.close()
+        let r = chain_ref("svc.save", .Java)
+        r.from_node_id = app.nodes[3].id.clone()
+        r.file_path = "App.java"
+        r.line = 2
+        chain_target(match_chain(r, mut ctx)?, repo.nodes[3].id)
+        r.line = 3
+        r.reference_name = "this.svc.save"
+        assert match_chain(r, mut ctx)? is .None
+        r.line = 4
+        r.reference_name = "svc.save"
+        assert match_chain(r, mut ctx)? is .None
+    }
+}
+
+test "C++ definitions without stored signatures still reject incompatible arity" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let source = "Item Factory::get(int id) {}\nvoid Item::run() {}\nvoid Item::run(int n) {}"
+        std.sys.write_text("${tmp.path()}/factory.cpp", source)?
+        let defs = bloodcodegraph.extract.extract_cxx("factory.cpp", source, .Cpp)
+        let ctx = chain_database(tmp.path(), bloodcodegraph.db.open_graph(tmp.path(), "")?, [defs.clone()])?
+        defer ctx.close()
+        assert match_chain(chain_ref("Factory::get().run", .Cpp), mut ctx)? is .None
+        chain_target(match_chain(chain_ref("Factory::get(1).run()", .Cpp), mut ctx)?, defs.nodes[2].id)
+        chain_target(match_chain(chain_ref("Factory::get(1).run(2)", .Cpp), mut ctx)?, defs.nodes[3].id)
+    }
+}
+
+test "Java explicit import disambiguates identical receiver names across packages" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let app = bloodcodegraph.extract.extract_jvm("App.java", "import api.Repo; class App { Repo svc; void go() {} }", .Java)
+        let repo = bloodcodegraph.extract.extract_jvm("api/Repo.java", "package api; class Repo { void run() {} }", .Java)
+        let other = bloodcodegraph.extract.extract_jvm("other/Repo.java", "package other; class Repo { void run() {} void wrong() {} }", .Java)
+        let ctx = chain_database(tmp.path(), bloodcodegraph.db.open_graph(tmp.path(), "")?, [app.clone(), repo.clone(), other])?
+        defer ctx.close()
+        let r = chain_ref("svc.run", .Java)
+        r.from_node_id = app.nodes[4].id.clone()
+        r.file_path = "App.java"
+        chain_target(match_chain(r, mut ctx)?, repo.nodes[3].id)
+        r.reference_name = "svc.wrong"
+        assert match_chain(r, mut ctx)? is .None
+    }
+}
