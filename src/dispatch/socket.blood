@@ -1,0 +1,354 @@
+namespace bloodcodegraph.dispatch
+
+priv fn socket_generic(event: str) -> bool {
+    match event {
+        "error" | "connect" | "connect_error" | "connect_failed" | "connection" | "disconnect" |
+        "disconnecting" | "reconnect" | "reconnect_attempt" | "reconnecting" | "reconnect_error" |
+        "reconnect_failed" | "close" | "open" | "end" | "data" | "ready" | "drain" | "finish" |
+        "pipe" | "unpipe" | "listening" | "timeout" | "ping" | "pong" | "upgrade" | "newListener" |
+        "removeListener" => true,
+        _ => false
+    }
+}
+
+priv fn socket_scope(mut ctx: bloodcodegraph.resolve.ResolutionContext, file: str) -> str needs { std.sys.Fs } {
+    let dir = std.path.parent(file) ?? ""
+    while !dir.is_empty() && dir != "." {
+        if ctx.file_exists("$dir/package.json") { return dir }
+        dir = std.path.parent(dir) ?? ""
+    }
+    ""
+}
+
+priv fn socket_children(t: bloodcodegraph.syntax.Tree, n: bloodcodegraph.syntax.Node)
+    -> Vec<bloodcodegraph.syntax.Node> needs { bloodcodegraph.syntax.TreeSitter } {
+    let out: Vec<bloodcodegraph.syntax.Node> = []
+    for i in 0..t.named_child_count(n) {
+        if t.named_child(n, i) is .Some(c) && t.kind(c) != "comment" { out.push(c) }
+    }
+    out
+}
+
+priv fn socket_field(t: bloodcodegraph.syntax.Tree, n: bloodcodegraph.syntax.Node, key: str)
+    -> str needs { bloodcodegraph.syntax.TreeSitter } {
+    if t.field(n, key) is .Some(child) { return t.text(child) }
+    ""
+}
+
+priv fn socket_inline(kind: str) -> bool { kind == "arrow_function" || kind == "function_expression" }
+
+priv struct SocketSyntax {
+    bindings: Map<str, u64> = Map.new()
+    declarations: Vec<bloodcodegraph.syntax.Node> = []
+    calls: Vec<bloodcodegraph.syntax.Node> = []
+}
+
+priv fn socket_bind(mut data: SocketSyntax, t: bloodcodegraph.syntax.Tree, n: bloodcodegraph.syntax.Node)
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    match t.kind(n) {
+        "identifier" | "type_identifier" | "shorthand_property_identifier_pattern" => {
+            let name = t.text(n)
+            let count = data.bindings.get(name) ?? 0
+            data.bindings.insert(name.clone(), count + 1)
+        },
+        "object_pattern" | "array_pattern" | "rest_pattern" | "pair_pattern" | "assignment_pattern" |
+        "object_assignment_pattern" => {
+            for c in socket_children(t, n) { socket_bind(mut data, t, c) }
+        },
+        _ => ()
+    }
+}
+
+// Count writes and shadowing across the whole file before trusting a factory, receiver or callback.
+priv fn socket_syntax(t: bloodcodegraph.syntax.Tree) -> SocketSyntax needs { bloodcodegraph.syntax.TreeSitter } {
+    let data = SocketSyntax {}
+    let stack: Vec<bloodcodegraph.syntax.Node> = [t.root()]
+    while !stack.is_empty() {
+        let n = stack.pop() ?? break
+        let kind = t.kind(n)
+        if kind == "call_expression" && !t.has_error(n) { data.calls.push(n) }
+        if kind == "variable_declarator" || kind == "function_declaration" {
+            let parent = t.parent(n) ?? continue
+            let owner = if kind == "variable_declarator" { t.parent(parent) ?? parent } else { parent }
+            if !t.has_error(n) && (t.kind(owner) == "program" || t.kind(owner) == "export_statement") {
+                data.declarations.push(n)
+            }
+        }
+        let field = match kind {
+            "variable_declarator" | "function_declaration" | "class_declaration" => "name",
+            "assignment_expression" | "augmented_assignment_expression" => "left",
+            "update_expression" => "argument",
+            "required_parameter" | "optional_parameter" => "pattern",
+            "catch_clause" | "arrow_function" => "parameter",
+            _ => ""
+        }
+        if !field.is_empty() && t.field(n, field) is .Some(target) { socket_bind(mut data, t, target) }
+        let i = t.named_child_count(n)
+        while i > 0 {
+            i -= 1
+            let .Some(c) = t.named_child(n, i) else { continue }
+            if kind == "formal_parameters" { socket_bind(mut data, t, c) }
+            stack.push(c)
+        }
+    }
+    move data
+}
+
+priv fn socket_handlers(t: bloodcodegraph.syntax.Tree, data: SocketSyntax, nodes: Vec<bloodcodegraph.model.Node>,
+    exported: bool) -> Map<str, str> needs { bloodcodegraph.syntax.TreeSitter } {
+    let handlers: Map<str, str> = Map.new()
+    for d in data.declarations {
+        let name = socket_field(t, d, "name")
+        if (data.bindings.get(name) ?? 0) != 1 { continue }
+        let owner = t.parent(d) ?? continue
+        if t.kind(d) == "variable_declarator" {
+            let value = t.field(d, "value") ?? continue
+            if !socket_inline(t.kind(value)) { continue }
+            owner = t.parent(owner) ?? continue
+        }
+        if exported && (t.kind(owner) != "export_statement" || t.text(owner).starts_with("export default")) { continue }
+        let line = t.range(d).start_row.to_u64() + 1
+        let id = ""
+        for node in nodes {
+            if node.kind == .Function && node.name == name && node.start_line == line {
+                if !id.is_empty() { id = ""; break }
+                id = node.id.clone()
+            }
+        }
+        if !id.is_empty() { handlers.insert(name.clone(), move id) }
+    }
+    move handlers
+}
+
+@derive(Copy)
+priv struct SocketReceiver { client: bool, start: u32, end: u32 }
+
+priv struct SocketCall {
+    receiver: str
+    method: str
+    offset: u64
+    callee: str
+    span: bloodcodegraph.syntax.NodeRange
+    event: str
+    callback: Option<bloodcodegraph.syntax.Node>
+}
+
+priv fn socket_call(t: bloodcodegraph.syntax.Tree, n: bloodcodegraph.syntax.Node)
+    -> Option<SocketCall> needs { bloodcodegraph.syntax.TreeSitter } {
+    let f = t.field(n, "function") ?? return .None
+    if t.kind(f) != "member_expression" { return .None }
+    let obj = t.field(f, "object") ?? return .None
+    if t.kind(obj) != "identifier" { return .None }
+    let prop = t.field(f, "property") ?? return .None
+    let args = socket_children(t, t.field(n, "arguments") ?? return .None)
+    let event = ""
+    if !args.is_empty() && t.kind(args[0]) == "string" {
+        let raw = t.text(args[0])
+        if raw.len() > 2 && !raw.contains("\\") { event = raw[1..raw.len()-1].clone() }
+    }
+    .Some(SocketCall { receiver: t.text(obj), method: t.text(prop), offset: t.range(prop).start_byte.to_u64(),
+        callee: t.text(f), span: t.range(n), event: move event, callback: args.get_cloned(1) })
+}
+
+priv fn socket_peer(t: bloodcodegraph.syntax.Tree, cb: bloodcodegraph.syntax.Node) -> str
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    if !socket_inline(t.kind(cb)) { return "" }
+    if t.field(cb, "parameter") is .Some(p) { return t.text(p) }
+    let params = t.field(cb, "parameters") ?? return ""
+    let first = t.named_child(params, 0) ?? return ""
+    if t.kind(first) == "required_parameter" { first = t.field(first, "pattern") ?? return "" }
+    if t.kind(first) == "identifier" { return t.text(first) }
+    ""
+}
+
+priv fn socket_receivers(t: bloodcodegraph.syntax.Tree, data: SocketSyntax, factories: Map<str, bool>,
+    calls: Vec<SocketCall>) -> Map<str, SocketReceiver> needs { bloodcodegraph.syntax.TreeSitter } {
+    let receivers: Map<str, SocketReceiver> = Map.new()
+    for d in data.declarations {
+        if t.kind(d) != "variable_declarator" { continue }
+        let name = socket_field(t, d, "name")
+        if (data.bindings.get(name) ?? 0) != 1 { continue }
+        let v = t.field(d, "value") ?? continue
+        let client = t.kind(v) == "call_expression"
+        if !client && t.kind(v) != "new_expression" { continue }
+        let factory = socket_field(t, v, if client { "function" } else { "constructor" })
+        let side = factories.get(factory) ?? continue
+        if side == client {
+            receivers.insert(name.clone(), SocketReceiver { client, start: 0, end: t.range(t.root()).end_byte })
+        }
+    }
+    let peers: Map<str, SocketReceiver> = Map.new()
+    for call in calls {
+        if call.method != "on" || call.event != "connection" { continue }
+        let server = receivers.get(call.receiver) ?? continue
+        if server.client { continue }
+        let cb = call.callback ?? continue
+        let name = socket_peer(t, cb)
+        if (data.bindings.get(name) ?? 0) != 1 { continue }
+        let span = t.range(cb)
+        peers.insert(name.clone(), SocketReceiver { client: false, start: span.start_byte, end: span.end_byte })
+    }
+    for name in peers.keys_view().to_vec() { receivers.insert(name.clone(), peers.get(name) ?? continue) }
+    move receivers
+}
+
+priv struct SocketSite {
+    id: str
+    line: u64
+    registration: Option<Registration>
+    event: str
+    callee: str
+    client: bool
+}
+
+priv struct SocketChannel {
+    sends: Vec<SocketSite> = []
+    listeners: Vec<SocketSite> = []
+}
+
+// Channel direction is always expressed from the sender's point of view.
+priv fn socket_collect(mut channels: Map<str, SocketChannel>, scope: str, move site: SocketSite, send: bool) {
+    let tier = if send == site.client { "client" } else { "server" }
+    let key = "${scope.len()}:$scope:$tier:${site.event}"
+    let group = channels.remove(key) ?? SocketChannel {}
+    if send {
+        if group.sends.len() <= EVENT_FANOUT_CAP { group.sends.push(move site) }
+    } else if group.listeners.len() <= EVENT_FANOUT_CAP { group.listeners.push(move site) }
+    channels.insert(key.clone(), move group)
+}
+
+priv fn socket_edges(channels: Map<str, SocketChannel>) -> Vec<bloodcodegraph.model.Edge> {
+    let out: Vec<bloodcodegraph.model.Edge> = []
+    let seen: Set<str> = Set.new()
+    for key in channels.keys_view().to_vec() {
+        let group = channels.get(key) ?? continue
+        if group.sends.len() > EVENT_FANOUT_CAP || group.listeners.len() > EVENT_FANOUT_CAP { continue }
+        for send in group.sends {
+            for h in group.listeners {
+                if send.id == h.id || !seen.insert("${send.id}>${h.id}") { continue }
+                let meta: Map<str, std.json.Value> = Map.new()
+                meta.insert("channel", .Str("socket"))
+                meta.insert("event", .Str(send.event.clone()))
+                meta.insert("callee", .Str(send.callee.clone()))
+                meta.insert("tier", .Str(if send.client { "client→server" } else { "server→client" }))
+                if edge(send.id, h.id, .Calls, .Some(send.line), "event-bus", h.registration, meta) is .Some(e) {
+                    out.push(move e)
+                }
+            }
+        }
+    }
+    move out
+}
+
+priv struct SocketImports {
+    factories: Map<str, bool> = Map.new()
+    listeners: Map<str, bloodcodegraph.resolve.ImportMapping> = Map.new()
+}
+
+priv fn socket_imports(module: bloodcodegraph.resolve.ScriptModule, data: SocketSyntax) -> SocketImports {
+    let bindings = SocketImports {}
+    let seen: Set<str> = Set.new()
+    let duplicate: Set<str> = Set.new()
+    for entry in module.imports {
+        if !seen.insert(entry.local_name.clone()) { duplicate.insert(entry.local_name.clone()) }
+    }
+    for entry in module.imports {
+        let name = entry.local_name.clone()
+        if entry.is_namespace || module.type_only.contains(name) || duplicate.contains(name) ||
+            data.bindings.contains(name) { continue }
+        if entry.source == "socket.io-client" &&
+            (entry.is_default || entry.exported_name == "io" || entry.exported_name == "connect") {
+            bindings.factories.insert(name.clone(), true)
+        } else if entry.source == "socket.io" && entry.exported_name == "Server" {
+            bindings.factories.insert(name.clone(), false)
+        } else if !entry.is_default { bindings.listeners.insert(name.clone(), entry.clone()) }
+    }
+    move bindings
+}
+
+priv fn socket_script(path: str) -> bool {
+    path.ends_with(".ts") || path.ends_with(".tsx") || path.ends_with(".js") ||
+        path.ends_with(".jsx") || path.ends_with(".mjs") || path.ends_with(".cjs")
+}
+
+priv fn socket_exports(mut ctx: bloodcodegraph.resolve.ResolutionContext, path: str)
+    -> Map<str, str> needs { std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { bloodcodegraph.db.SqlError } {
+    let source = ctx.read_file(path) ?? return Map.new()
+    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return Map.new() }
+    defer parser.close()
+    let lang = bloodcodegraph.extract.detect_language(path, .None)
+    let tree = parser.parse(lang.key(), source, 0) catch { _ => return Map.new() }
+    defer tree.close()
+    socket_handlers(tree, socket_syntax(tree), ctx.get_nodes_in_file(path)?, true)
+}
+
+/// Replace the previous snapshot's consumed method-name byte offsets, including rejected socket calls.
+pub fn socket_dispatch_edges(mut ctx: bloodcodegraph.resolve.ResolutionContext, mut sites: Map<str, Set<u64>>)
+    -> Vec<bloodcodegraph.model.Edge> needs { std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { bloodcodegraph.db.SqlError } {
+    sites = Map.new()
+    let index = bloodcodegraph.resolve.ScriptIndex.new(bloodcodegraph.resolve.load_module_maps(mut ctx)?)
+    let channels: Map<str, SocketChannel> = Map.new()
+    let exports: Map<str, Map<str, str>> = Map.new()
+    let lines = SourceLines.new()
+    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return [] }
+    defer parser.close()
+    for file in ctx.javascript_candidate_files()? {
+        if !socket_script(file) { continue }
+        let source = ctx.read_file(file) ?? continue
+        if !source.contains("socket.io") { continue }
+        let lang = bloodcodegraph.extract.detect_language(file, .None)
+        let tree = parser.parse(lang.key(), source, 0) catch { _ => continue }
+        defer tree.close()
+        let data = socket_syntax(tree)
+        let bindings = socket_imports(index.read(mut ctx, file), data)
+        if bindings.factories.is_empty() { continue }
+        let calls: Vec<SocketCall> = []
+        for n in data.calls {
+            if socket_call(tree, n) is .Some(call) { calls.push(move call) }
+        }
+        let receivers = socket_receivers(tree, data, bindings.factories, calls)
+        if receivers.is_empty() || !lines.load(mut ctx, file) { continue }
+        let scope = socket_scope(mut ctx, file)
+        let nodes = ctx.get_nodes_in_file(file)?
+        let handlers = socket_handlers(tree, data, nodes, false)
+        let consumed: Set<u64> = Set.new()
+        for call in calls {
+            let receiver = receivers.get(call.receiver) ?? continue
+            consumed.insert(call.offset)
+            if call.span.start_byte < receiver.start || call.span.end_byte > receiver.end ||
+                call.event.is_empty() || socket_generic(call.event) { continue }
+            let send = call.method == "emit"
+            if !send && call.method != "on" && call.method != "once" { continue }
+            let line = call.span.start_row.to_u64() + 1
+            let id = ""
+            if send {
+                let node = enclosing_fn(nodes, line) ?? continue
+                id = node.id.clone()
+            } else {
+                let cb = call.callback ?? continue
+                if socket_inline(tree.kind(cb)) {
+                    let node = enclosing_fn(nodes, line) ?? continue
+                    id = node.id.clone()
+                } else if tree.kind(cb) == "identifier" {
+                    let name = tree.text(cb)
+                    if (try handlers.get(name)) is .Ok(local) { id = local.clone() }
+                    else {
+                        let entry = bindings.listeners.get(name) ?? continue
+                        let path = index.path(file, entry.source) ?? continue
+                        if !socket_script(path) || socket_scope(mut ctx, path) != scope { continue }
+                        if !exports.contains(path) { exports.insert(path.clone(), socket_exports(mut ctx, path)?) }
+                        let targets = exports.get(path) ?? continue
+                        id = targets.get(entry.exported_name) ?? continue
+                    }
+                }
+            }
+            if id.is_empty() { continue }
+            socket_collect(mut channels, scope, SocketSite { id: move id, line, event: call.event.clone(),
+                callee: call.callee.clone(), client: receiver.client, registration: lines.registration_at(call.span) }, send)
+        }
+        if !consumed.is_empty() { sites.insert(file.clone(), move consumed) }
+    }
+    socket_edges(channels)
+}

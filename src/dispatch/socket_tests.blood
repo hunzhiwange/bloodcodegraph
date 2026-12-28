@@ -1,0 +1,195 @@
+namespace bloodcodegraph.dispatch
+
+priv fn socket_fixture(db: bloodcodegraph.db.Connection, root: str, path: str, source: str)
+    needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { std.sys.IoError, bloodcodegraph.db.SqlError } {
+    std.sys.write_text("$root/$path", source)?
+    let lang = bloodcodegraph.extract.detect_language(path, .None)
+    let result = match lang {
+        .JavaScript => bloodcodegraph.extract.extract_js(path, source, lang),
+        _ => bloodcodegraph.extract.extract_ts(path, source, lang)
+    }
+    assert result.errors.is_empty()
+    db.replace_file_nodes(bloodcodegraph.model.FileRecord { path: path.clone(), content_hash: source.clone(),
+        language: lang, size: source.len(), modified_at: 1, indexed_at: 1, node_count: result.nodes.len() }, .None, result.nodes)?
+}
+
+priv const SOCKET_CLIENT: str = r#"import { io as dial } from 'socket.io-client';
+const socket = dial();
+export function attach() { socket.once('reply', () => {}); }
+export function send() { socket.emit('request', {}); }"#
+
+priv const SOCKET_SERVER: str = r#"import { Server as Chat } from 'socket.io';
+import { receive as handle } from './handler';
+const server = new Chat();
+server.on('connection', peer => {
+    /*中*/ peer.on('request', handle);
+});
+export function reply() { server.emit('reply'); }"#
+
+test "Socket.IO aliases, scoped peer and direct imported listener preserve both directions and registration bytes" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let db = bloodcodegraph.db.open_graph(tmp.path(), "")?
+        defer db.close()
+        socket_fixture(db, tmp.path(), "client.js", SOCKET_CLIENT)?
+        socket_fixture(db, tmp.path(), "server.ts", SOCKET_SERVER)?
+        socket_fixture(db, tmp.path(), "handler.ts", "export function receive() {}")?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(tmp.path(),
+            bloodcodegraph.db.open_sqlite("${tmp.path()}/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let sites: Map<str, Set<u64>> = Map.new()
+        let calls = socket_dispatch_edges(mut ctx, mut sites)?
+        assert calls.len() == 2
+        let send = ctx.get_nodes_by_name("send")?[0].id.clone()
+        let i: u64 = if calls[0].source == send { 0 } else { 1 }
+        assert calls[i].source == send && calls[i].target == ctx.get_nodes_by_name("receive")?[0].id
+        assert calls[i].line == .Some(4) && calls[i].kind == .Calls && calls[i].provenance == .Some(.Heuristic)
+        assert calls[i].metadata_key() == .Some(r#"{"callee":"socket.emit","channel":"socket","event":"request","registeredAt":"server.ts:5","synthesizedBy":"event-bus","tier":"client→server"}"#)
+        assert calls[1-i].source == ctx.get_nodes_by_name("reply")?[0].id && calls[1-i].target == ctx.get_nodes_by_name("attach")?[0].id
+        assert calls[1-i].line == .Some(7)
+        assert calls[1-i].metadata_key() == .Some(r#"{"callee":"server.emit","channel":"socket","event":"reply","registeredAt":"client.js:3","synthesizedBy":"event-bus","tier":"server→client"}"#)
+        assert sites.get("server.ts")?.contains(SOCKET_SERVER.find("on('request'") ?? 0)
+        socket_fixture(db, tmp.path(), "server.ts", SOCKET_SERVER.replace("peer.on('request', handle);", ""))?
+        ctx.clear_caches()
+        let remaining = socket_dispatch_edges(mut ctx, mut sites)?
+        assert remaining.len() == 1 && remaining[0].source == calls[1-i].source
+        assert sites.get("server.ts")?.len() == 2
+        db.delete_file("client.js")?
+        ctx.clear_caches()
+        assert socket_dispatch_edges(mut ctx, mut sites)?.is_empty() && !sites.contains("client.js")
+    }
+}
+
+test "Socket.IO rejects unrelated objects, same side, generic or dynamic events and ambiguous bindings" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let db = bloodcodegraph.db.open_graph(tmp.path(), "")?
+        defer db.close()
+        let client = "import io from 'socket.io-client';\nconst socket = io();\nfunction send(){ socket.emit('request'); socket.emit('ping'); }"
+        socket_fixture(db, tmp.path(), "client.ts", client)?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(tmp.path(),
+            bloodcodegraph.db.open_sqlite("${tmp.path()}/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let sites: Map<str, Set<u64>> = Map.new()
+        let server = "import { Server } from 'socket.io';\nconst s = new Server();\nfunction recv(){}\ns.on('request', recv);"
+        socket_fixture(db, tmp.path(), "server.js", server)?
+        let calls = socket_dispatch_edges(mut ctx, mut sites)?
+        assert calls.len() == 1 && calls[0].target == ctx.get_nodes_by_name("recv")?[0].id
+        for code in [server.replace("socket.io", "./fake"), server.replace("s.on", "other.on"),
+            server.replace("'request'", "name"), server.replace("'request'", "'ping'"),
+            server.replace("'request'", "'renamed'"), server.replace("s.on", "// s.on"),
+            server.replace("s.on", "s = other; s.on"), server.replace("recv()", "recv(recv)"),
+            server.replace("s.on", "s.on('connection', peer => {}); peer.on"),
+            "import { connect } from 'socket.io-client';\nconst s = connect();\nfunction recv(){}\ns.on('request', recv);"] {
+            socket_fixture(db, tmp.path(), "server.js", code)?
+            ctx.clear_caches()
+            assert socket_dispatch_edges(mut ctx, mut sites)?.is_empty()
+        }
+        assert sites.get("server.js")?.len() == 1
+    }
+}
+
+test "Socket.IO resolves only an unshadowed direct export within the same package" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let db = bloodcodegraph.db.open_graph(tmp.path(), "")?
+        defer db.close()
+        std.sys.Fs.make_dir_all("${tmp.path()}/handler")?
+        socket_fixture(db, tmp.path(), "client.ts", SOCKET_CLIENT.replace("socket.once", "other.once"))?
+        socket_fixture(db, tmp.path(), "server.ts", SOCKET_SERVER)?
+        socket_fixture(db, tmp.path(), "handler/index.ts", "export const receive = () => {};")?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(tmp.path(),
+            bloodcodegraph.db.open_sqlite("${tmp.path()}/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let sites: Map<str, Set<u64>> = Map.new()
+        let calls = socket_dispatch_edges(mut ctx, mut sites)?
+        assert calls.len() == 1 && calls[0].target == ctx.get_nodes_by_name("receive")?[0].id
+        for code in [SOCKET_SERVER.replace("peer =>", "(peer, handle) =>"),
+            SOCKET_SERVER.replace("./handler", "./missing"), SOCKET_SERVER.replace("new Chat()", "Chat()")] {
+            socket_fixture(db, tmp.path(), "server.ts", code)?
+            ctx.clear_caches()
+            assert socket_dispatch_edges(mut ctx, mut sites)?.is_empty()
+        }
+        socket_fixture(db, tmp.path(), "server.ts", SOCKET_SERVER)?
+        socket_fixture(db, tmp.path(), "handler/index.ts", "function receive() {}")?
+        ctx.clear_caches()
+        assert socket_dispatch_edges(mut ctx, mut sites)?.is_empty()
+        socket_fixture(db, tmp.path(), "handler/index.ts", "export function receive() {}")?
+        ctx.clear_caches()
+        assert socket_dispatch_edges(mut ctx, mut sites)?.len() == 1
+        std.sys.write_text("${tmp.path()}/handler/package.json", "{}")?
+        ctx.clear_caches()
+        assert socket_dispatch_edges(mut ctx, mut sites)?.is_empty()
+    }
+}
+
+test "Socket.IO caps occurrences before deduplicating endpoint pairs and keeps ordinary bus offsets free" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let db = bloodcodegraph.db.open_graph(tmp.path(), "")?
+        defer db.close()
+        let client = "import {connect} from 'socket.io-client';\nconst c = connect();\nfunction send(){\n"
+        let server = "import {Server} from 'socket.io';\nconst s = new Server();\nfunction recv(){}\nbus.on('request', recv);\n"
+        for i in 0..EVENT_FANOUT_CAP {
+            client.push("c.emit('request');\n")
+            server.push("s.on('request', recv);\n")
+        }
+        socket_fixture(db, tmp.path(), "client.js", "$client}")?
+        socket_fixture(db, tmp.path(), "server.js", server)?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(tmp.path(),
+            bloodcodegraph.db.open_sqlite("${tmp.path()}/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let sites: Map<str, Set<u64>> = Map.new()
+        let calls = socket_dispatch_edges(mut ctx, mut sites)?
+        assert calls.len() == 1 && calls[0].line == .Some(4)
+        assert sites.get("server.js")?.len() == EVENT_FANOUT_CAP
+        assert !sites.get("server.js")?.contains(server.find("on('request'") ?? 0)
+        socket_fixture(db, tmp.path(), "client.js", "${client}c.emit('request');}")?
+        ctx.clear_caches()
+        assert socket_dispatch_edges(mut ctx, mut sites)?.is_empty()
+        socket_fixture(db, tmp.path(), "client.js", "$client}")?
+        socket_fixture(db, tmp.path(), "server.js", "${server}s.on('request', recv);")?
+        ctx.clear_caches()
+        assert socket_dispatch_edges(mut ctx, mut sites)?.is_empty()
+    }
+}
+
+test "Socket.IO server reaches an imported client listener only in its own application" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let db = bloodcodegraph.db.open_graph(tmp.path(), "")?
+        defer db.close()
+        std.sys.Fs.make_dir_all("${tmp.path()}/app")?
+        let client = r#"import {io} from 'socket.io-client';
+import {receive as handle} from './handler';
+const transport = io();
+transport.once('reply', handle);"#
+        socket_fixture(db, tmp.path(), "app/client.ts", client)?
+        socket_fixture(db, tmp.path(), "app/handler.ts", "export function receive() {}")?
+        socket_fixture(db, tmp.path(), "server.js", SOCKET_SERVER)?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(tmp.path(),
+            bloodcodegraph.db.open_sqlite("${tmp.path()}/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let sites: Map<str, Set<u64>> = Map.new()
+        let calls = socket_dispatch_edges(mut ctx, mut sites)?
+        assert calls.len() == 1 && calls[0].source == ctx.get_nodes_by_name("reply")?[0].id
+        assert calls[0].target == ctx.get_nodes_by_name("receive")?[0].id
+        assert calls[0].metadata_key() == .Some(r#"{"callee":"server.emit","channel":"socket","event":"reply","registeredAt":"app/client.ts:4","synthesizedBy":"event-bus","tier":"server→client"}"#)
+        for shadow in ["function f(io) {}", "function f(transport) {}", "transport = other;"] {
+            socket_fixture(db, tmp.path(), "app/client.ts", "$client\n$shadow")?
+            ctx.clear_caches()
+            assert socket_dispatch_edges(mut ctx, mut sites)?.is_empty()
+        }
+        socket_fixture(db, tmp.path(), "app/client.ts", client)?
+        std.sys.write_text("${tmp.path()}/app/package.json", "{}")?
+        ctx.clear_caches()
+        assert socket_dispatch_edges(mut ctx, mut sites)?.is_empty()
+        assert sites.get("app/client.ts")?.contains(client.find("once") ?? 0)
+    }
+}
