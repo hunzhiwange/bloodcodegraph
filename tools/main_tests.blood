@@ -1,0 +1,36 @@
+namespace bcgprep.tests
+
+test "recognizes the checkout before dependencies are prepared" {
+    provide { std.sys.Host } {
+        assert bcgprep.check_root(".") == ""
+    }
+}
+
+test "rejects an empty directory" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bcgprep-root")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert bcgprep.check_root(std.r#test.TempDir.path(dir)) == "invalid workspace.blood"
+    }
+}
+
+test "a dependency path must be a real directory" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bcgprep-pkg")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        for member in ["src", "tools"] {
+            std.sys.Fs.make_dir_all(std.path.join(root, member))?
+        }
+        for file in ["workspace.blood", "src/package.blood", "tools/package.blood"] {
+            std.sys.Fs.write(std.path.join(root, file), std.sys.Fs.read(file)?)?
+        }
+        let pkg = std.path.join(root, "pkg")
+        assert bcgprep.check_root(root) == ""
+        std.sys.write_text(pkg, "collision")?
+        assert bcgprep.check_root(root) == "expected a directory at pkg"
+        std.sys.Fs.remove(pkg)?
+        std.sys.Fs.make_dir_all(pkg)?
+        assert bcgprep.check_root(root) == ""
+    }
+}

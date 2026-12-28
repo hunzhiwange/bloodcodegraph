@@ -1,0 +1,15 @@
+namespace bloodcodegraph.tests
+
+test "version aliases print only the product version" {
+    for arg in ["version", "-V", "-v", "-version", "--version"] {
+        let reply = bloodcodegraph.dispatch([arg.clone()])
+        assert reply.code == 0
+        assert reply.message == "${bloodcodegraph.VERSION}\n"
+    }
+}
+
+test "a trailing verbose flag does not override an unknown command" {
+    let reply = bloodcodegraph.dispatch(["bogus", "-v"])
+    assert reply.code == 1
+    assert reply.message == "error: unknown command 'bogus'"
+}

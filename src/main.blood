@@ -1,0 +1,31 @@
+namespace bloodcodegraph
+
+pub const VERSION: str = "0.1.0"
+
+pub struct Reply {
+    pub code: u8
+    pub message: str
+}
+
+pub fn dispatch(args: Vec<str>) -> Reply {
+    if args.is_empty() || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
+        return Reply { code: 0, message: "Usage: bloodcodegraph <command>\n\nCommands:\n  version    Print the product version\n" }
+    }
+    let command = args[0]
+    if command == "version" || command == "-V" || command == "-v" || command == "-version" || command == "--version" {
+        return Reply { code: 0, message: "$VERSION\n" }
+    }
+    Reply { code: 1, message: "error: unknown command '$command'" }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let reply = dispatch(std.os.args())
+        if reply.code != 0 {
+            std.sys.Stdio.eprintln(reply.message)
+            return reply.code
+        }
+        std.sys.Stdio.write_out(reply.message) catch { std.sys.IoError { .. } => return 1 }
+        0
+    }
+}

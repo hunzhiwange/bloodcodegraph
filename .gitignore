@@ -1,0 +1,15 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/bloodcodegraph
+/bcgprep
+/target/
+/pkg/
+/.toolchain/
+.bloodcodegraph/
+.rustcodegraph/

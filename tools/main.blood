@@ -1,0 +1,49 @@
+namespace bcgprep
+
+priv fn manifest(root: str, file: str) -> str needs { std.sys.Fs } {
+    let path = std.path.join(root, file)
+    let info = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return "" }
+    if info.kind != .File { return "" }
+    std.sys.Fs.read_text(path) ?? ""
+}
+
+pub fn check_root(root: str) -> str needs { std.sys.Fs } {
+    let workspace = manifest(root, "workspace.blood")
+    if !workspace.contains("\"src\"") || !workspace.contains("\"tools\"") {
+        return "invalid workspace.blood"
+    }
+    if !manifest(root, "src/package.blood").contains("name: \"bloodcodegraph\"") {
+        return "invalid src/package.blood"
+    }
+    if !manifest(root, "tools/package.blood").contains("name: \"bcgprep\"") {
+        return "invalid tools/package.blood"
+    }
+    let pkg = std.path.join(root, "pkg")
+    let info = std.sys.Fs.stat(pkg) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return "" }
+            return "cannot inspect pkg"
+        }
+    }
+    if info.kind != .Dir { return "expected a directory at pkg" }
+    ""
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let error = check_root(".")
+        if !error.is_empty() {
+            std.sys.Stdio.eprintln("bcgprep: $error")
+            return 1
+        }
+        let args = std.os.args()
+        if !args.is_empty() && (args.len() != 1 || args[0] != "check") {
+            std.sys.Stdio.eprintln("bcgprep: expected 'check'")
+            return 1
+        }
+        std.sys.Stdio.write_out("bloodcodegraph workspace OK\nUsage: bcgprep check    Validate workspace and dependency directory\n") catch {
+            std.sys.IoError { .. } => return 1
+        }
+        0
+    }
+}
