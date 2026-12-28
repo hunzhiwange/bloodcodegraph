@@ -1,0 +1,111 @@
+namespace bloodcodegraph.extract
+
+pub fn extract_python(path: str, source: str) -> bloodcodegraph.model.ExtractionResult
+    needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    extract_with_hook(path, source, .Python, LanguageExtractor {}) { ctx, tree, node, kind =>
+        let owner = ctx.result.nodes[ctx.owner()].kind
+        let local = owner == .Method || owner == .Function
+        match kind {
+            // Python decorators wrap the definition. Evaluate factory calls
+            // before entering the decorated class or function.
+            "decorator" => .Children,
+            "class_definition" => python_definition(mut ctx, tree, node, .Class),
+            "function_definition" => python_definition(mut ctx, tree, node,
+                if owner == .Class { .Method } else { .Function }),
+            "assignment" if !local => {
+                python_assignment(mut ctx, tree, node)
+                .Skip
+            },
+            "import_statement" | "import_from_statement" => {
+                if !local { python_import(mut ctx, tree, node, kind) }
+                .Skip
+            },
+            _ => .Delegate
+        }
+    }
+}
+
+priv fn python_definition(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node, symbol: bloodcodegraph.model.NodeKind)
+    -> Visit needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(key) = tree.field(node, "name") else { return .Only("body") }
+    if tree.is_missing(key) { return .Only("body") }
+    let extra = NodeExtra {}
+    if tree.field(node, "parameters") is .Some(params) {
+        let signature = tree.text(params)
+        if tree.field(node, "return_type") is .Some(ret) {
+            signature.push(" -> ")
+            signature.push(tree.text(ret))
+        }
+        extra.signature = .Some(signature)
+    }
+    // Rust exposes only a stub for the previous named sibling. Its text
+    // marks static methods, but it has no children for a Decorates target.
+    if tree.prev_named_sibling(node) is .Some(prev) {
+        extra.asynchronous = tree.kind(prev) == "async"
+        extra.is_static = tree.kind(prev) == "decorator" && tree.text(prev).contains("staticmethod")
+    }
+    if ctx.create_node(tree, node, symbol, tree.text(key), extra) is .Some(index) {
+        ctx.push_scope(index)
+        if symbol != .Class { python_type_refs(mut ctx, tree, node) }
+    }
+    .Only("body")
+}
+
+// Match extract_type_refs_from_subtree: include identifiers in the body
+// and nested definitions, in source order, before decorator references.
+priv fn python_type_refs(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node) needs { bloodcodegraph.syntax.TreeSitter } {
+    let stack: Vec<bloodcodegraph.syntax.Node> = [node]
+    while !stack.is_empty() {
+        let current = stack.pop() catch { std.NotFound {} => break }
+        if tree.kind(current) == "identifier" {
+            ctx.pending(tree, current, tree.text(current), .TypeOf)
+        }
+        let i = tree.named_child_count(current)
+        while i > 0 {
+            i -= 1
+            if tree.named_child(current, i) is .Some(child) { stack.push(child) }
+        }
+    }
+}
+
+priv fn python_assignment(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node) needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(left) = tree.field(node, "left") else { return }
+    if tree.kind(left) != "identifier" || !tree.text(node).contains("=") { return }
+    let name = tree.text(left)
+    let symbol: bloodcodegraph.model.NodeKind = .Variable
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c == '_' || (c >= 'A' && c <= 'Z') { symbol = .Constant; break }
+    }
+    let _ = ctx.create_node(tree, node, symbol, name, NodeExtra {})
+}
+
+priv fn python_import(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node, kind: str) needs { bloodcodegraph.syntax.TreeSitter } {
+    if kind == "import_statement" {
+        let .Some(first) = tree.field(node, "name") else { return }
+        let module = tree.field(first, "name") ?? first
+        collect_import(mut ctx, tree, node, tree.text(module), false)
+        return
+    }
+    // The language hook emits original names at the statement before the
+    // shared collector emits the module and each local binding at its site.
+    let raw = tree.text(node).trim()
+    let at = raw.find(" import ") ?? raw.len()
+    if at < raw.len() {
+        for part in raw[at + 8..raw.len()].clone().split(",") {
+            let item = part.trim()
+            while item.starts_with("(") || item.starts_with(")") { item = item[1..item.len()].clone() }
+            while item.ends_with(")") || item.ends_with("(") { item = item[0..item.len() - 1].clone() }
+            let name = item.split(" as ")[0].trim()
+            if !name.is_empty() && name != "*" { ctx.pending(tree, node, name, .Imports) }
+        }
+    }
+    let module = ""
+    if raw.starts_with("from ") { module = raw[5..raw.len()].clone().split(" import")[0].trim() }
+    if module.is_empty() && tree.field(node, "module_name") is .Some(part) { module = tree.text(part) }
+    collect_import(mut ctx, tree, node, module, false)
+}

@@ -1,0 +1,87 @@
+namespace bloodcodegraph.extract
+
+priv fn python_sample(source: str, owners: Vec<u64>) -> bloodcodegraph.model.ExtractionResult
+    needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    let r = extract_python("src/demo.py", source)
+    let again = extract_python("src/demo.py", source)
+    r.duration_ms = 0
+    again.duration_ms = 0
+    assert std.json.encode(r) == std.json.encode(again)
+    assert r.errors.is_empty() && r.nodes.len() == owners.len() + 1
+    assert r.nodes[0].kind == .File && r.nodes[0].language == .Python
+    assert r.edges.len() == owners.len()
+    for i in 0..owners.len() {
+        assert r.edges[i].kind == .Contains && r.edges[i].source == r.nodes[owners[i]].id
+        assert r.edges[i].target == r.nodes[i + 1].id
+    }
+    r
+}
+
+test "Python decorated methods and nested functions restore the enclosing scope" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let source = "class Service:\n    @staticmethod\n    async def load(x: int) -> str:\n        def inner():\n            return fetch()\n        return inner()\n    @classmethod\n    def make(cls): pass\ndef done(): pass\n"
+        let r = python_sample(source, [0, 1, 2, 1, 0])
+        assert r.nodes[1].kind == .Class && r.nodes[1].end_line == 8
+        let m = r.nodes[2]
+        assert m.kind == .Method && m.qualified_name == "demo.py::Service::load"
+        assert m.start_line == 3 && m.start_column == 4 && m.end_line == 6 && m.end_column == 22
+        assert m.signature == .Some("(x: int) -> str") && m.is_static == .Some(true)
+        // The reference extractor tests the previous sibling, not the async token inside def.
+        assert m.is_async == .Some(false)
+        assert r.nodes[3].kind == .Function && r.nodes[3].qualified_name == "demo.py::Service::load::inner"
+        assert r.nodes[4].kind == .Method && r.nodes[4].is_static == .Some(false)
+        assert r.nodes[5].kind == .Function && r.nodes[5].qualified_name == "demo.py::done"
+        assert r.unresolved_references.len() == 14
+        expect_ref(r, 2, .TypeOf, "str", 3, 30)
+        assert r.unresolved_references[5].from_node_id == m.id
+        assert r.unresolved_references[5].reference_name == "fetch"
+        assert r.unresolved_references[8].from_node_id == r.nodes[3].id
+        assert r.unresolved_references[8].reference_name == "fetch"
+        expect_ref(r, 3, .Calls, "fetch", 5, 19)
+        expect_ref(r, 2, .Calls, "inner", 6, 15)
+        for ref in r.unresolved_references { assert ref.reference_kind != .Decorates }
+    }
+}
+
+test "Python original names precede the relative module and local bindings" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let source = "import a.b as ab, ignored\nfrom ..pkg import (X as Y, Z)\nfrom . import *\n"
+        let r = python_sample(source, [0, 0, 0])
+        for i in 1..4 { assert r.nodes[i].kind == .Import }
+        assert r.nodes[1].name == "a.b" && r.nodes[1].signature == .Some("import a.b as ab, ignored")
+        assert r.nodes[2].qualified_name == "demo.py::..pkg" && r.nodes[3].name == "."
+        assert r.unresolved_references.len() == 7
+        let names = ["a.b", "X", "Z", "..pkg", "Y", "Z", "."]
+        let lines: Vec<u64> = [1, 2, 2, 2, 2, 2, 3]
+        let columns: Vec<u64> = [0, 0, 0, 0, 24, 27, 0]
+        for i in 0..names.len() {
+            assert r.unresolved_references[i].reference_name == names[i]
+            expect_ref(r, 0, .Imports, names[i], lines[i], columns[i])
+        }
+    }
+}
+
+test "Python assignments exclude attributes, unpacking, bare annotations and locals" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let source = "max_size = 1\nvalue = 2\na, b = pair\nobj.x = 3\nkey: str\nasync def run():\n    temp = await read()\n    return temp\n"
+        let r = python_sample(source, [0, 0, 0])
+        assert r.nodes[1].kind == .Constant && r.nodes[1].name == "max_size"
+        assert r.nodes[2].kind == .Variable && r.nodes[2].name == "value"
+        assert r.nodes[3].kind == .Function && r.nodes[3].signature == .Some("()")
+        assert r.unresolved_references.len() == 5
+        expect_ref(r, 3, .Calls, "read", 7, 17)
+    }
+}
+
+test "Python decorator factories execute in the enclosing scope and defaults are skipped" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = python_sample("@route('/items')\ndef view(x=ignored()): pass\n", [0])
+        assert r.nodes[1].start_line == 2 && r.nodes[1].signature == .Some("(x=ignored())")
+        assert r.unresolved_references.len() == 4
+        expect_ref(r, 0, .Calls, "route", 1, 1)
+        expect_ref(r, 1, .TypeOf, "ignored", 2, 11)
+        for item in r.unresolved_references {
+            if item.reference_kind == .Calls { assert item.reference_name != "ignored" }
+        }
+    }
+}
