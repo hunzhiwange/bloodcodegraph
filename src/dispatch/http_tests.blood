@@ -1,0 +1,119 @@
+namespace bloodcodegraph.dispatch
+
+priv fn http_file(db: bloodcodegraph.db.Connection, root: str, path: str, source: str)
+    needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, bloodcodegraph.framework.FrameworkHooks }
+    fails { std.sys.IoError, bloodcodegraph.db.SqlError } {
+    std.sys.write_text("$root/$path", source)?
+    let lang = bloodcodegraph.extract.detect_language(path, .None)
+    let result = if lang == .JavaScript { bloodcodegraph.extract.extract_js(path, source, lang) }
+        else { bloodcodegraph.extract.extract_ts(path, source, lang) }
+    assert result.errors.is_empty()
+    let routes = bloodcodegraph.framework.FrameworkHooks.extract("express", path, source, lang, result.nodes)
+    for route in routes.nodes { result.nodes.push(route.clone()) }
+    db.replace_file_nodes(bloodcodegraph.model.FileRecord { path: path.clone(), content_hash: source.clone(),
+        language: lang, size: source.len(), modified_at: 1, indexed_at: 1, node_count: result.nodes.len() }, .None, result.nodes)?
+}
+
+test "HTTP nested mounts normalize once and withdraw ambiguous and unresolved prefixes" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, bloodcodegraph.framework.ServerHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let app = "import routes from './routes'; app.use('/api/v1/', routes);"
+        http_file(db, root, "app.ts", app)?
+        http_file(db, root, "routes.ts", "const orders = require('./orders'); router.use('/orders/', orders.router);")?
+        http_file(db, root, "orders.ts", "function list() {}\nrouter.get('/', list);")?
+        http_file(db, root, "client.ts", "function mounted() { return fetch('/api/v1/orders'); }")?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let updates = normalize_routes(mut ctx)?
+        assert updates.len() == 2
+        let calls = http_dispatch_edges(mut ctx, updates)?
+        assert calls.len() == 1 && calls[0].source == ctx.get_nodes_by_name("mounted")?[0].id
+        assert calls[0].target == "route:orders.ts:2:GET:/"
+        assert calls[0].metadata_key() == .Some(r#"{"channel":"http","href":"/api/v1/orders","method":"GET","registeredAt":"orders.ts:2","synthesizedBy":"http-client"}"#)
+        for node in updates { db.update_node(node)? }
+        ctx.clear_caches()
+        assert normalize_routes(mut ctx)?.is_empty()
+        http_file(db, root, "app.ts", "$app app.use('/other', routes);")?
+        ctx.clear_caches()
+        let reset = normalize_routes(mut ctx)?
+        assert reset.len() == 2 && http_dispatch_edges(mut ctx, reset)?.is_empty()
+        for node in reset { db.update_node(node)? }
+        http_file(db, root, "app.ts", "import routes from './routes'; app.use(prefix, routes);")?
+        ctx.clear_caches()
+        let partial = normalize_routes(mut ctx)?
+        assert partial.len() == 1 && partial[0].name == "GET /orders"
+        db.update_node(partial[0])?
+        http_file(db, root, "routes.ts", "const orders = unknown(); router.use('/fake', orders); // router.use('/fake', require('./orders'))")?
+        ctx.clear_caches()
+        let original = normalize_routes(mut ctx)?
+        assert original.len() == 1 && original[0].name == "GET /"
+        assert http_dispatch_edges(mut ctx, original)?.is_empty()
+    }
+}
+
+test "HTTP matches exact unique package routes and literal methods then retracts removed registrations" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, bloodcodegraph.framework.ServerHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        std.sys.Fs.make_dir_all("$root/other")?
+        std.sys.write_text("$root/other/package.json", "{}")?
+        http_file(db, root, "other/server.ts", "function f() {} app.get('/orders', f); app.get('/foreign', f);")?
+        http_file(db, root, "server.ts", "function finish() {}\napp.get('/orders', finish);\napp.post('/orders', finish);\napp.get('/dup', finish);\napp.get('/dup', finish);")?
+        http_file(db, root, "shadow.js", "function shadow(fetch) { fetch('/orders'); }")?
+        http_file(db, root, "client.ts", r#"import api from 'axios';
+function start() { return fetch('/orders'); }
+function post() { return api.post('/orders'); }
+function explicit() { return fetch('/orders', { 'method': 'post' }); }
+function reject(path, opts) {
+    fetch(path); fetch('/foreign'); fetch('/dup'); api.put('/orders');
+    fetch('/orders', opts); fetch('/orders', {method: path});
+    fetch('/orders', {...opts}); fetch('/orders', {[path]: 'GET'});
+    fetch('/orders?x'); fetch('/missing'); other.get('/orders');
+}"#)?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let updates = normalize_routes(mut ctx)?
+        let calls = http_dispatch_edges(mut ctx, updates)?
+        assert calls.len() == 3
+        let names = ["start", "post", "explicit"]
+        for i in 0..3 {
+            assert calls[i].source == ctx.get_nodes_by_name(names[i])?[0].id
+            assert calls[i].kind == .Calls && calls[i].line == .Some(i + 2) && calls[i].provenance == .Some(.Heuristic)
+            let target = if i == 0 { "route:server.ts:2:GET:/orders" } else { "route:server.ts:3:POST:/orders" }
+            assert calls[i].target == target
+        }
+        http_file(db, root, "server.ts", "function finish() {}")?
+        ctx.clear_caches()
+        assert http_dispatch_edges(mut ctx, [])?.is_empty()
+    }
+}
+
+test "HTTP deduplicates equivalent direct mounts and rejects invalid require bindings" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, bloodcodegraph.framework.ServerHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        http_file(db, root, "routes.js", "function edit() {}\nrouter.patch('/item', edit);")?
+        http_file(db, root, "app.js", "app.use('/api/', require('./routes')); app.use('/api', require('./routes'));")?
+        http_file(db, root, "client.js", "import * as http from 'axios';\nfunction save() { http.patch('/api/item'); }")?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let updates = normalize_routes(mut ctx)?
+        assert updates.len() == 1 && updates[0].name == "PATCH /api/item"
+        let calls = http_dispatch_edges(mut ctx, updates)?
+        assert calls.len() == 1 && calls[0].source == ctx.get_nodes_by_name("save")?[0].id
+        assert calls[0].target == "route:routes.js:2:PATCH:/item"
+        http_file(db, root, "app.js", "const routes = require('./routes', extra); app.use('/api', routes);")?
+        ctx.clear_caches()
+        assert normalize_routes(mut ctx)?.is_empty()
+    }
+}

@@ -1,0 +1,309 @@
+namespace bloodcodegraph.dispatch
+
+priv fn http_script(file: str) -> bool {
+    file.ends_with(".ts") || file.ends_with(".tsx") || file.ends_with(".js") ||
+        file.ends_with(".mjs") || file.ends_with(".cjs")
+}
+
+priv fn http_children(t: bloodcodegraph.syntax.Tree, n: bloodcodegraph.syntax.Node)
+    -> Vec<bloodcodegraph.syntax.Node> needs { bloodcodegraph.syntax.TreeSitter } {
+    let out: Vec<bloodcodegraph.syntax.Node> = []
+    for i in 0..t.named_child_count(n) {
+        if t.named_child(n, i) is .Some(c) && t.kind(c) != "comment" { out.push(c) }
+    }
+    move out
+}
+
+priv fn http_field(t: bloodcodegraph.syntax.Tree, n: bloodcodegraph.syntax.Node, key: str)
+    -> str needs { bloodcodegraph.syntax.TreeSitter } {
+    if t.field(n, key) is .Some(c) { return t.text(c) }
+    ""
+}
+
+priv fn http_literal(t: bloodcodegraph.syntax.Tree, n: bloodcodegraph.syntax.Node)
+    -> Option<str> needs { bloodcodegraph.syntax.TreeSitter } {
+    if t.kind(n) != "string" || t.has_error(n) { return .None }
+    let raw = t.text(n)
+    if raw.len() < 2 || raw.contains("\\") { return .None }
+    .Some(raw[1..raw.len()-1].clone())
+}
+
+priv struct HttpCall {
+    callee: bloodcodegraph.syntax.Node
+    args: Vec<bloodcodegraph.syntax.Node>
+    path: str
+    line: u64
+}
+
+priv struct HttpSyntax {
+    calls: Vec<HttpCall> = []
+    shadow: bool = false
+    commonjs: Map<str, str> = Map.new()
+}
+
+priv fn http_scan(t: bloodcodegraph.syntax.Tree) -> HttpSyntax needs { bloodcodegraph.syntax.TreeSitter } {
+    let data = HttpSyntax {}
+    let stack: Vec<bloodcodegraph.syntax.Node> = [t.root()]
+    while !stack.is_empty() {
+        let n = stack.pop() ?? break
+        let children = http_children(t, n)
+        let i = children.len()
+        while i > 0 {
+            i -= 1
+            stack.push(children[i])
+        }
+        match t.kind(n) {
+            "variable_declarator" | "function_declaration" => {
+                let name = t.field(n, "name") ?? continue
+                if t.text(name) == "fetch" { data.shadow = true }
+                if t.kind(name) != "identifier" { continue }
+                let value = t.field(n, "value") ?? continue
+                if t.kind(value) == "call_expression" && http_field(t, value, "function") == "require" {
+                    // ScriptIndex also accepts multi-argument require. Mounts need a single literal.
+                    data.commonjs.insert(t.text(name), http_required(t, value) ?? "")
+                }
+            },
+            "formal_parameters" => {
+                for c in children {
+                    if t.text(c) == "fetch" || http_field(t, c, "pattern") == "fetch" { data.shadow = true }
+                }
+            },
+            "call_expression" => {
+                if t.has_error(n) { continue }
+                let callee = t.field(n, "function") ?? continue
+                let args = http_children(t, t.field(n, "arguments") ?? continue)
+                if args.is_empty() { continue }
+                let path = http_literal(t, args[0]) ?? continue
+                if path.starts_with("/") {
+                    data.calls.push(HttpCall { callee, args: move args, path: move path, line: t.range(n).start_row.to_u64() + 1 })
+                }
+            },
+            _ => ()
+        }
+    }
+    move data
+}
+
+priv fn http_required(t: bloodcodegraph.syntax.Tree, n: bloodcodegraph.syntax.Node)
+    -> Option<str> needs { bloodcodegraph.syntax.TreeSitter } {
+    if t.has_error(n) || http_field(t, n, "function") != "require" { return .None }
+    let args = t.field(n, "arguments") ?? return .None
+    if t.named_child_count(args) != 1 { return .None }
+    http_literal(t, t.named_child(args, 0) ?? return .None)
+}
+
+priv fn http_mount_target(t: bloodcodegraph.syntax.Tree, n: bloodcodegraph.syntax.Node, bindings: Map<str, str>)
+    -> Option<str> needs { bloodcodegraph.syntax.TreeSitter } {
+    if t.kind(n) == "call_expression" { return http_required(t, n) }
+    let name = n
+    if t.kind(n) == "member_expression" {
+        let prop = http_field(t, n, "property")
+        if prop != "default" && prop != "router" && prop != "routes" { return .None }
+        name = t.field(n, "object") ?? return .None
+    }
+    if t.kind(name) != "identifier" { return .None }
+    .Some(bindings.get(t.text(name)) ?? return .None)
+}
+
+priv fn http_join(base: str, path: str) -> str {
+    let full = ""
+    for part in "$base/$path".split("/") {
+        if !part.is_empty() {
+            full.push("/")
+            full.push(part)
+        }
+    }
+    if full.is_empty() { return "/" }
+    move full
+}
+
+priv struct HttpMount { file: str, prefix: str }
+
+// Only roots supply initial prefixes. Two distinct paths prove ambiguity for descendants too.
+priv fn http_prefixes(mounts: Map<str, Vec<HttpMount>>, incoming: Set<str>) -> Map<str, str> {
+    let paths: Map<str, str> = Map.new()
+    let pending: Vec<HttpMount> = []
+    for file in mounts.keys() {
+        if !incoming.contains(file) { pending.push(HttpMount { file: file.clone(), prefix: "" }) }
+    }
+    while !pending.is_empty() {
+        let parent = pending.pop() ?? break
+        let children = mounts.get(parent.file) ?? continue
+        for child in children {
+            let prefix = http_join(parent.prefix, child.prefix)
+            if (try paths.get(child.file)) is .Ok(old) {
+                if old == prefix || old.is_empty() { continue }
+                paths.insert(child.file.clone(), "")
+            } else { paths.insert(child.file.clone(), prefix.clone()) }
+            pending.push(HttpMount { file: child.file.clone(), prefix: move prefix })
+        }
+    }
+    move paths
+}
+
+/// Return only changed display names. The qualified name retains the unmounted registration.
+pub fn normalize_routes(mut ctx: bloodcodegraph.resolve.ResolutionContext)
+    -> Vec<bloodcodegraph.model.Node> needs { std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { bloodcodegraph.db.SqlError } {
+    let routes = ctx.get_nodes_by_kind(.Route)?
+    if routes.is_empty() { return [] }
+    let files: Set<str> = Set.new()
+    for r in routes { files.insert(r.file_path.clone()) }
+    let index = bloodcodegraph.resolve.ScriptIndex.new(bloodcodegraph.resolve.load_module_maps(mut ctx)?)
+    let registered: Set<str> = Set.new()
+    let mounts: Map<str, Vec<HttpMount>> = Map.new()
+    let incoming: Set<str> = Set.new()
+    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return [] }
+    defer parser.close()
+    for file in ctx.get_all_files()? {
+        if !http_script(file) { continue }
+        let source = ctx.read_file(file) ?? continue
+        if !files.contains(file) && !source.contains(".use") { continue }
+        let lang = bloodcodegraph.extract.detect_language(file, .None)
+        let t = parser.parse(lang.key(), source, 0) catch { _ => continue }
+        defer t.close()
+        let data = http_scan(t)
+        let bindings = data.commonjs.clone()
+        if source.contains("import") {
+            let module = index.read(mut ctx, file)
+            for imp in module.imports {
+                if !bindings.contains(imp.local_name) && !module.type_only.contains(imp.local_name) {
+                    bindings.insert(imp.local_name.clone(), imp.source.clone())
+                }
+            }
+        }
+        let children: Vec<HttpMount> = []
+        for call in data.calls {
+            if call.args.len() < 2 || t.kind(call.callee) != "member_expression" { continue }
+            let method = http_field(t, call.callee, "property")
+            match method {
+                "get" | "post" | "put" | "patch" | "delete" | "all" | "use" => (),
+                _ => continue
+            }
+            let receiver = http_field(t, call.callee, "object")
+            if receiver == "app" || receiver == "router" {
+                registered.insert("${call.line}:${file}::${std.text.upper(method)}:${call.path}")
+            }
+            if method != "use" { continue }
+            let spec = http_mount_target(t, call.args[call.args.len()-1], bindings) ?? continue
+            if spec.is_empty() { continue }
+            let target = index.path(file, spec) ?? continue
+            if target == file { continue }
+            incoming.insert(target.clone())
+            children.push(HttpMount { file: move target, prefix: call.path.clone() })
+        }
+        if !children.is_empty() { mounts.insert(file.clone(), move children) }
+    }
+    let paths = http_prefixes(mounts, incoming)
+    let updates: Vec<bloodcodegraph.model.Node> = []
+    for r in routes {
+        if !r.qualified_name.starts_with("${r.file_path}::") || !registered.contains("${r.start_line}:${r.qualified_name}") { continue }
+        let original = r.qualified_name[r.file_path.len()+2..]
+        let sep = original.find(":") ?? continue
+        let path = original[sep+1..].clone()
+        let prefix = paths.get(r.file_path) ?? ""
+        if !prefix.is_empty() { path = http_join(prefix, path) }
+        let name = "${original[0..sep]} $path"
+        if name == r.name { continue }
+        let node = r.clone()
+        node.name = move name
+        updates.push(move node)
+    }
+    move updates
+}
+
+priv fn http_scope(mut ctx: bloodcodegraph.resolve.ResolutionContext, file: str) -> str needs { std.sys.Fs } {
+    let dir = std.path.parent(file) ?? ""
+    while !dir.is_empty() && dir != "." {
+        if ctx.file_exists("$dir/package.json") { return dir }
+        dir = std.path.parent(dir) ?? ""
+    }
+    ""
+}
+
+priv fn http_method(t: bloodcodegraph.syntax.Tree, call: HttpCall, shadow: bool, axios: Set<str>)
+    -> Option<str> needs { bloodcodegraph.syntax.TreeSitter } {
+    let f = call.callee
+    if t.kind(f) == "member_expression" && axios.contains(http_field(t, f, "object")) {
+        return .Some(std.text.upper(http_field(t, f, "property")))
+    }
+    if shadow || t.kind(f) != "identifier" || t.text(f) != "fetch" { return .None }
+    let method = "GET"
+    if call.args.len() > 1 {
+        let opts = call.args[1]
+        if t.kind(opts) != "object" { return .None }
+        for pair in http_children(t, opts) {
+            if t.kind(pair) != "pair" { return .None }
+            let key = t.field(pair, "key") ?? return .None
+            if t.kind(key) == "computed_property_name" { return .None }
+            if t.text(key) == "method" || http_literal(t, key) == .Some("method") {
+                let value = t.field(pair, "value") ?? return .None
+                method = std.text.upper(http_literal(t, value) ?? return .None)
+            }
+        }
+    }
+    .Some(move method)
+}
+
+/// Overlay normalization before persistence. Route-to-handler resolution belongs to ServerHooks.
+pub fn http_dispatch_edges(mut ctx: bloodcodegraph.resolve.ResolutionContext, normalized: Vec<bloodcodegraph.model.Node>)
+    -> Vec<bloodcodegraph.model.Edge> needs { std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { bloodcodegraph.db.SqlError } {
+    let routes = ctx.get_nodes_by_kind(.Route)?
+    if routes.is_empty() { return [] }
+    let names: Map<str, str> = Map.new()
+    for r in normalized { names.insert(r.id.clone(), r.name.clone()) }
+    let targets: Map<str, u64> = Map.new()
+    for i in 0..routes.len() {
+        let r = routes[i]
+        let name = names.get(r.id) ?? r.name.clone()
+        let key = "${http_scope(mut ctx, r.file_path)}:$name"
+        let target = if targets.contains(key) { routes.len() } else { i }
+        targets.insert(move key, target)
+    }
+    let edges: Vec<bloodcodegraph.model.Edge> = []
+    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return [] }
+    defer parser.close()
+    let lines = SourceLines.new()
+    for file in ctx.get_all_files()? {
+        if !http_script(file) && !file.ends_with(".jsx") { continue }
+        let source = ctx.read_file(file) ?? continue
+        if !source.contains("fetch") && !source.contains("axios") { continue }
+        let lang = bloodcodegraph.extract.detect_language(file, .None)
+        let module = bloodcodegraph.resolve.analyze_script(source, lang)
+        let axios: Set<str> = Set.new()
+        let shadow = false
+        for imp in module.imports {
+            if imp.local_name == "fetch" { shadow = true }
+            if imp.source == "axios" && (imp.is_default || imp.is_namespace) && !module.type_only.contains(imp.local_name) {
+                axios.insert(imp.local_name.clone())
+            }
+        }
+        let t = parser.parse(lang.key(), source, 0) catch { _ => continue }
+        defer t.close()
+        let data = http_scan(t)
+        let scope = http_scope(mut ctx, file)
+        let nodes = ctx.get_nodes_in_file(file)?
+        for call in data.calls {
+            let path = call.path
+            if path.starts_with("//") || path.contains("?") || path.contains("#") { continue }
+            let method = http_method(t, call, shadow || data.shadow, axios) ?? continue
+            match method {
+                "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS" => (),
+                _ => continue
+            }
+            let i = targets.get("$scope:$method $path") ?? continue
+            if i == routes.len() { continue }
+            let route = routes[i]
+            let owner = enclosing_fn(nodes, call.line) ?? continue
+            if !lines.load(mut ctx, route.file_path) { continue }
+            let meta: Map<str, std.json.Value> = Map.new()
+            meta.insert("channel", .Str("http"))
+            meta.insert("method", .Str(method.clone()))
+            meta.insert("href", .Str(path.clone()))
+            if edge(owner.id, route.id, .Calls, .Some(call.line), "http-client",
+                lines.registration(route.start_line), meta) is .Some(e) { edges.push(move e) }
+        }
+    }
+    move edges
+}
