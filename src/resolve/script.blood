@@ -1,0 +1,392 @@
+namespace bloodcodegraph.resolve
+
+@derive(Copy, Eq)
+pub enum ScriptReason { Resolved, Unbound, Shadowed, TypeOnly, MissingFile, MissingExport, Cycle, DepthLimit }
+
+/// Only Unbound permits name-based fallback. dependency is always the first hop.
+pub struct ScriptResolution {
+    pub binding: Option<ImportMapping> = .None
+    pub dependency: Option<str> = .None
+    pub target: Option<bloodcodegraph.model.Node> = .None
+    pub reason: ScriptReason = .Unbound
+}
+
+priv struct ScriptSite {
+    priv name: str
+    priv span: bloodcodegraph.syntax.NodeRange
+}
+
+pub struct ScriptModule {
+    pub imports: Vec<ImportMapping> = []
+    pub exports: Vec<ReExport> = []
+    pub sources: Vec<str> = []
+    priv require_names: Vec<str> = []
+    pub type_only: Vec<str> = []
+    priv sites: Vec<ScriptSite> = []
+}
+
+/// One cache per snapshot. Rebuild together with load_module_maps after changes.
+pub struct ScriptIndex {
+    priv maps: ModuleMaps
+    priv modules: LruCache<ScriptModule>
+}
+
+pub fn ScriptIndex.new(move maps: ModuleMaps) -> ScriptIndex {
+    ScriptIndex { maps: move maps, modules: LruCache.new(64) }
+}
+
+priv fn js_parts(t: bloodcodegraph.syntax.Tree, n: bloodcodegraph.syntax.Node) -> Vec<bloodcodegraph.syntax.Node>
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    let out: Vec<bloodcodegraph.syntax.Node> = []
+    for i in 0..t.named_child_count(n) {
+        if t.named_child(n, i) is .Some(c) { out.push(c) }
+    }
+    out
+}
+
+priv fn js_token(t: bloodcodegraph.syntax.Tree, n: bloodcodegraph.syntax.Node, kind: str) -> bool
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    for i in 0..t.child_count(n) {
+        if t.child(n, i) is .Some(c) && t.kind(c) == kind { return true }
+    }
+    false
+}
+
+priv fn js_field(t: bloodcodegraph.syntax.Tree, n: bloodcodegraph.syntax.Node, key: str) -> str
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    if t.field(n, key) is .Some(c) {
+        let s = t.text(c)
+        if t.kind(c) == "string" && s.len() >= 2 { return s[1..s.len()-1].clone() }
+        return s
+    }
+    ""
+}
+
+priv fn bind_script(mut m: ScriptModule, local: str, name: str, source: str, typed: bool) {
+    if local.is_empty() || name.is_empty() { return }
+    if typed { m.type_only.push(local.clone()) }
+    m.imports.push(ImportMapping { local_name: local.clone(), exported_name: name.clone(),
+        source: source.clone(), is_default: name == "default", is_namespace: name == "*" })
+}
+
+priv fn js_require_binding(t: bloodcodegraph.syntax.Tree, decl: bloodcodegraph.syntax.Node, mut m: ScriptModule) -> bool
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    if t.field(decl, "value") is .Some(v) && t.kind(v) == "call_expression" &&
+        js_field(t, v, "function") == "require" && t.field(v, "arguments") is .Some(args) &&
+        t.named_child(args, 0) is .Some(arg) && t.kind(arg) == "string" && t.field(decl, "name") is .Some(n) {
+        let raw = t.text(arg)
+        if raw.len() < 3 { return false }
+        let source = raw[1..raw.len()-1].clone()
+        m.sources.push(source.clone())
+        if t.kind(n) == "identifier" {
+            m.require_names.push(t.text(n))
+            bind_script(mut m, t.text(n), "default", source, false)
+        }
+        if t.kind(n) == "object_pattern" {
+            for p in js_parts(t, n) {
+                if t.kind(p) == "pair_pattern" {
+                    bind_script(mut m, js_field(t, p, "value"), js_field(t, p, "key"), source, false)
+                } else if t.kind(p) == "shorthand_property_identifier_pattern" {
+                    bind_script(mut m, t.text(p), t.text(p), source, false)
+                }
+            }
+        }
+        return true
+    }
+    false
+}
+
+priv fn js_forward(mut m: ScriptModule, exported: str, original: str, source: str) {
+    if !original.is_empty() {
+        m.exports.push(.Named { exported_name: exported.clone(), original_name: original.clone(), source: source.clone() })
+    }
+}
+
+priv fn script_statement(t: bloodcodegraph.syntax.Tree, stmt: bloodcodegraph.syntax.Node, mut m: ScriptModule)
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    let source = js_field(t, stmt, "source")
+    if !source.is_empty() { m.sources.push(source.clone()) }
+    let typed = js_token(t, stmt, "type")
+    if t.kind(stmt) == "import_statement" {
+        for clause in js_parts(t, stmt) {
+            if t.kind(clause) != "import_clause" { continue }
+            for item in js_parts(t, clause) {
+                match t.kind(item) {
+                    "identifier" => bind_script(mut m, t.text(item), "default", source, typed),
+                    "namespace_import" => {
+                        for c in js_parts(t, item) {
+                            if t.kind(c) == "identifier" { bind_script(mut m, t.text(c), "*", source, typed) }
+                        }
+                    },
+                    "named_imports" => {
+                        for spec in js_parts(t, item) {
+                            let name = js_field(t, spec, "name")
+                            let alias = js_field(t, spec, "alias")
+                            bind_script(mut m, if alias.is_empty() { name.clone() } else { alias.clone() },
+                                name, source, typed || js_token(t, spec, "type"))
+                        }
+                    },
+                    _ => ()
+                }
+            }
+        }
+        return
+    }
+    if typed { return }
+    if js_token(t, stmt, "*") { m.exports.push(.Wildcard { source: source.clone() }) }
+    if t.field(stmt, "declaration") is .Some(d) {
+        if t.kind(d) == "interface_declaration" || t.kind(d) == "type_alias_declaration" { return }
+        let name = js_field(t, d, "name")
+        if js_token(t, stmt, "default") { js_forward(mut m, "default", name, "") }
+        else {
+            js_forward(mut m, name, name, "")
+            for c in js_parts(t, d) {
+                if t.kind(c) == "variable_declarator" {
+                    let local = js_field(t, c, "name")
+                    js_forward(mut m, local, local, "")
+                }
+            }
+        }
+    } else if js_token(t, stmt, "default") && t.field(stmt, "value") is .Some(v) && t.kind(v) == "identifier" {
+        js_forward(mut m, "default", t.text(v), "")
+    }
+    for clause in js_parts(t, stmt) {
+        if t.kind(clause) != "export_clause" { continue }
+        for spec in js_parts(t, clause) {
+            if js_token(t, spec, "type") { continue }
+            let name = js_field(t, spec, "name")
+            let alias = js_field(t, spec, "alias")
+            js_forward(mut m, if alias.is_empty() { name.clone() } else { alias.clone() }, name, source)
+        }
+    }
+}
+priv fn script_pattern(t: bloodcodegraph.syntax.Tree, n: bloodcodegraph.syntax.Node, scope: bloodcodegraph.syntax.Node, mut m: ScriptModule)
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    match t.kind(n) {
+        "identifier" | "shorthand_property_identifier_pattern" | "type_identifier" => {
+            m.sites.push(ScriptSite { name: t.text(n), span: t.range(scope) })
+        },
+        "pair_pattern" | "assignment_pattern" | "required_parameter" | "optional_parameter" | "object_assignment_pattern" => {
+            for key in ["pattern", "left", "value"] {
+                if t.field(n, key) is .Some(c) { script_pattern(t, c, scope, mut m); break }
+            }
+        },
+        "object_pattern" | "array_pattern" | "rest_pattern" | "formal_parameters" => {
+            for c in js_parts(t, n) { script_pattern(t, c, scope, mut m) }
+        },
+        _ => ()
+    }
+}
+
+priv fn script_walk(t: bloodcodegraph.syntax.Tree, n: bloodcodegraph.syntax.Node,
+    block: bloodcodegraph.syntax.Node, function_scope: bloodcodegraph.syntax.Node, mut m: ScriptModule) needs { bloodcodegraph.syntax.TreeSitter } {
+    let k = t.kind(n)
+    if k == "import_statement" || k == "export_statement" {
+        if t.kind(block) == "program" { script_statement(t, n, mut m) }
+        if k == "import_statement" { return }
+    }
+    if k == "variable_declarator" && t.field(n, "name") is .Some(name) {
+        if t.kind(block) == "program" && js_require_binding(t, n, mut m) { return }
+        let hoisted = if t.parent(n) is .Some(p) { t.kind(p) == "variable_declaration" } else { false }
+        let scope = if hoisted { function_scope } else { block }
+        let known = if t.field(n, "value") is .Some(v) {
+            t.kind(v) == "arrow_function" || t.kind(v) == "function_expression" || t.kind(v) == "new_expression"
+        } else { false }
+        if !known || t.kind(scope) != "program" { script_pattern(t, name, scope, mut m) }
+    }
+    if (k == "function_declaration" || k == "class_declaration") && t.kind(block) != "program" &&
+        t.field(n, "name") is .Some(name) { script_pattern(t, name, block, mut m) }
+    let func = k == "function_declaration" || k == "function_expression" || k == "arrow_function" ||
+        k == "method_definition" || k == "generator_function" || k == "generator_function_declaration"
+    let scoped = func || k == "statement_block" || k == "catch_clause" || k == "for_statement" || k == "for_in_statement"
+    if k == "for_in_statement" && t.field(n, "left") is .Some(left) { script_pattern(t, left, n, mut m) }
+    if func || k == "catch_clause" {
+        for key in ["parameters", "parameter"] {
+            if t.field(n, key) is .Some(p) { script_pattern(t, p, n, mut m) }
+        }
+    }
+    for c in js_parts(t, n) {
+        script_walk(t, c, if scoped { n } else { block }, if func { n } else { function_scope }, mut m)
+    }
+}
+
+pub fn analyze_script(source: str, lang: bloodcodegraph.model.Language) -> ScriptModule needs { bloodcodegraph.syntax.TreeSitter } {
+    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return ScriptModule {} }
+    defer parser.close()
+    let tree = parser.parse(lang.key(), source, 0) catch { _ => return ScriptModule {} }
+    defer tree.close()
+    let m = ScriptModule {}
+    script_walk(tree, tree.root(), tree.root(), tree.root(), mut m)
+    move m
+}
+
+pub fn ScriptIndex.read(mut index: ScriptIndex, mut ctx: ResolutionContext, path: str) -> ScriptModule
+    needs { std.sys.Fs, bloodcodegraph.syntax.TreeSitter } {
+    if index.modules.get(path) is .Some(m) { return m.clone() }
+    let m = analyze_script(ctx.read_file(path) ?? "", bloodcodegraph.extract.detect_language(path, .None))
+    index.modules.set(path, m.clone())
+    move m
+}
+
+pub fn ScriptIndex.path(index: ScriptIndex, file: str, spec: str) -> Option<str> needs { std.sys.Fs } {
+    let lang = bloodcodegraph.extract.detect_language(file,.None)
+    if !(spec == "." || spec == ".." || spec.starts_with("./") || spec.starts_with("../")) {
+        for path in index.maps.resolve_js(spec, lang) { return .Some(path.clone()) }
+        return .None
+    }
+    let dir = std.path.parent(file) ?? ""
+    let base = std.path.normalize(if dir.is_empty() { spec.clone() } else { "$dir/$spec" })
+    if base == ".." || base.starts_with("../") { return .None }
+    let paths: Vec<str> = []
+    if lang == .TypeScript || lang == .Tsx {
+        if base.ends_with(".js") {
+            let stem = base[0..base.len()-3]
+            paths.push("$stem.ts")
+            paths.push("$stem.tsx")
+        } else if base.ends_with(".jsx") || base.ends_with(".mjs") || base.ends_with(".cjs") {
+            let ext = if base.ends_with(".jsx") { ".tsx" } else if base.ends_with(".mjs") { ".mts" } else { ".cts" }
+            paths.push("${base[0..base.len()-4]}$ext")
+        }
+    }
+    for ext in js_extensions(lang) {
+        if base == "." || base.is_empty() {
+            if ext.starts_with("/") { paths.push(ext[1..ext.len()].clone()) }
+        } else { paths.push("$base$ext") }
+    }
+    paths.push(base.clone())
+    for path in paths {
+        if index.maps.files.contains(path) { return .Some(path.clone()) }
+    }
+    .None
+}
+
+priv fn ScriptIndex.follow(mut index: ScriptIndex, mut ctx: ResolutionContext, file: str, name: str,
+    mut stack: Vec<str>) -> ScriptResolution needs { std.sys.Fs, bloodcodegraph.syntax.TreeSitter, bloodcodegraph.db.Sqlite }
+    fails { bloodcodegraph.db.SqlError } {
+    let key = "$file::$name"
+    if stack.contains(key) { return ScriptResolution { reason: .Cycle } }
+    if stack.len() > 8 { return ScriptResolution { reason: .DepthLimit } }
+    stack.push(key.clone())
+    let hit = index.lookup(mut ctx, file, name, mut stack)?
+    let _ = try stack.pop()
+    move hit
+}
+
+priv fn ScriptIndex.lookup(mut index: ScriptIndex, mut ctx: ResolutionContext, file: str, name: str,
+    mut stack: Vec<str>) -> ScriptResolution needs { std.sys.Fs, bloodcodegraph.syntax.TreeSitter, bloodcodegraph.db.Sqlite }
+    fails { bloodcodegraph.db.SqlError } {
+    let m = index.read(mut ctx, file)
+    let miss = ScriptResolution { reason: .MissingExport }
+    for entry in m.exports {
+        if entry is .Named { exported_name, original_name, source } && exported_name == name {
+            let spec = source.clone()
+            let next = original_name.clone()
+            if spec.is_empty() {
+                for b in m.imports {
+                    if b.local_name == original_name {
+                        if m.type_only.contains(original_name) { return ScriptResolution { reason: .TypeOnly } }
+                        spec = b.source.clone()
+                        next = b.exported_name.clone()
+                        break
+                    }
+                }
+            }
+            if spec.is_empty() {
+                for node in ctx.get_nodes_in_file(file)? {
+                    if node.qualified_name == "$file::$next" && node.kind != .Import && node.kind != .Export &&
+                        node.kind != .Method && node.kind != .Interface && node.kind != .TypeAlias {
+                        return ScriptResolution { target: .Some(node.clone()), reason: .Resolved }
+                    }
+                }
+                return miss
+            }
+            if index.path(file, spec) is .Some(path) { return index.follow(mut ctx, path, next, mut stack)? }
+            return ScriptResolution { reason: .MissingFile }
+        }
+    }
+    if name == "default" {
+        if file.ends_with(".vue") || file.ends_with(".svelte") || file.ends_with(".astro") {
+            for node in ctx.get_nodes_in_file(file)? {
+                if node.is_exported == .Some(true) && (node.kind == .Component || node.kind == .Function || node.kind == .Class) {
+                    return ScriptResolution { target: .Some(node.clone()), reason: .Resolved }
+                }
+            }
+        }
+        return miss
+    }
+    for entry in m.exports {
+        if entry is .Wildcard { source } {
+            if index.path(file, source) is .Some(path) {
+                let hit = index.follow(mut ctx, path, name, mut stack)?
+                if hit.target is .Some(_) { return hit }
+                if hit.reason == .Cycle || miss.reason == .MissingExport { miss.reason = hit.reason }
+            } else if miss.reason == .MissingExport { miss.reason = .MissingFile }
+        }
+    }
+    move miss
+}
+
+priv fn script_shadowed(m: ScriptModule, name: str, r: UnresolvedRef) -> bool {
+    for site in m.sites {
+        if site.name != name { continue }
+        let s = site.span
+        let first = s.start_row.to_u64() + 1
+        let last = s.end_row.to_u64() + 1
+        if (r.line > first || (r.line == first && r.column >= s.start_column.to_u64())) &&
+            (r.line < last || (r.line == last && r.column < s.end_column.to_u64())) { return true }
+    }
+    false
+}
+
+pub fn ScriptIndex.resolve(mut index: ScriptIndex, mut ctx: ResolutionContext, r: UnresolvedRef)
+    -> ScriptResolution needs { std.sys.Fs, bloodcodegraph.syntax.TreeSitter, bloodcodegraph.db.Sqlite }
+    fails { bloodcodegraph.db.SqlError } {
+    let m = index.read(mut ctx, r.file_path)
+    if r.reference_kind == .Imports && m.sources.contains(r.reference_name) {
+        let path = index.path(r.file_path, r.reference_name)
+        if path is .Some(file) {
+            for node in ctx.get_nodes_in_file(file)? {
+                if node.kind == .File {
+                    return ScriptResolution { dependency: path.clone(), target: .Some(node.clone()), reason: .Resolved }
+                }
+            }
+        }
+        return ScriptResolution { dependency: path.clone(), reason: .MissingFile }
+    }
+    let names = r.reference_name.split(".")
+    if names.is_empty() { return ScriptResolution {} }
+    let local = names[0]
+    if (r.reference_kind == .Calls || r.reference_kind == .FunctionRef) && script_shadowed(m, local, r) {
+        return ScriptResolution { reason: .Shadowed }
+    }
+    for b in m.imports {
+        if b.local_name != local { continue }
+        let binding = b.clone()
+        binding.resolved_path = index.path(r.file_path, b.source)
+        let result = ScriptResolution { dependency: binding.resolved_path.clone(), binding: .Some(binding.clone()), reason: .MissingFile }
+        if m.type_only.contains(local) { result.reason = .TypeOnly }
+        else if binding.resolved_path is .Some(path) {
+            let member = if names.len() > 1 { names[1].clone() } else { "" }
+            let namespace_member = b.is_namespace || (!member.is_empty() && m.require_names.contains(local))
+            let wanted = if namespace_member { member.clone() } else { b.exported_name.clone() }
+            if wanted.is_empty() { result.reason = .MissingExport; return result }
+            let stack: Vec<str> = []
+            let hit = index.follow(mut ctx, path, wanted, mut stack)?
+            result.reason = hit.reason
+            result.target = hit.target.clone()
+            if !namespace_member && !member.is_empty() && hit.target is .Some(container) {
+                result.target = .None
+                result.reason = .MissingExport
+                for node in ctx.get_nodes_by_qualified_name("${container.qualified_name}::$member")? {
+                    if node.file_path == container.file_path {
+                        result.target = .Some(node.clone())
+                        result.reason = .Resolved
+                        if node.kind == .Method || node.kind == .Function { break }
+                    }
+                }
+            }
+        }
+        return result
+    }
+    ScriptResolution {}
+}

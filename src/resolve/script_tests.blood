@@ -1,0 +1,153 @@
+namespace bloodcodegraph.resolve
+
+priv fn script_fixture(db: bloodcodegraph.db.Connection, root: str, path: str, source: str)
+    needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { std.sys.IoError, bloodcodegraph.db.SqlError } {
+    std.sys.write_text("$root/$path", source)?
+    let lang = bloodcodegraph.extract.detect_language(path, .None)
+    let result = if lang == .JavaScript { bloodcodegraph.extract.extract_js(path, source, lang) }
+        else { bloodcodegraph.extract.extract_ts(path, source, lang) }
+    assert result.errors.is_empty()
+    db.upsert_file(bloodcodegraph.model.FileRecord { path: path.clone(), content_hash: source.clone(),
+        language: lang, size: source.len(), modified_at: 1, indexed_at: 1, node_count: result.nodes.len() })?
+    for node in result.nodes { db.insert_node(node)? }
+}
+
+priv fn script_call(name: str, line: u64) -> UnresolvedRef {
+    UnresolvedRef { file_path: "use.ts", from_node_id: "caller", language: .TypeScript,
+        reference_name: name.clone(), reference_kind: .Calls, line, column: 0 }
+}
+
+test "wildcard and renamed default follow local import and alias past same-name noise" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        std.sys.write_text("$root/tsconfig.json", r#"{"compilerOptions":{"paths":{"@entry":["index"]}}}"#)?
+        script_fixture(db, root, "use.ts", "import { publicRun as run } from '@entry';\nrun();")?
+        script_fixture(db, root, "index.ts", "export * from './bridge';")?
+        script_fixture(db, root, "bridge.ts", "export {default as publicRun} from './mid.js';")?
+        script_fixture(db, root, "mid.ts", "import {foo as local} from './real'; export default local;")?
+        script_fixture(db, root, "real.ts", "function actual(){} export {actual as foo};")?
+        script_fixture(db, root, "noise.ts", "export function run(){} export function actual(){}")?
+        let ctx = ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let index = ScriptIndex.new(load_module_maps(mut ctx)?)
+        let hit = index.resolve(mut ctx, script_call("run", 2))?
+        assert hit.dependency == .Some("index.ts") && hit.reason == .Resolved
+        assert hit.target is .Some(found) && found.qualified_name == "real.ts::actual"
+        assert hit.binding is .Some(binding) && binding.exported_name == "publicRun"
+    }
+}
+
+test "cycles and missing exports keep the direct file edge until the leaf appears" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        script_fixture(db, root, "use.ts", "import d, * as ns from '.';\nns.run(); d();")?
+        script_fixture(db, root, "index.ts", "export * from './loop'; export * from './leaf';")?
+        script_fixture(db, root, "loop.ts", "export * from './index';")?
+        script_fixture(db, root, "noise.ts", "export function run(){}")?
+        let ctx = ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let index = ScriptIndex.new(load_module_maps(mut ctx)?)
+        let broken = index.resolve(mut ctx, script_call("ns.run", 2))?
+        assert broken.target is .None && broken.reason == .Cycle
+        assert broken.dependency == .Some("index.ts")
+        script_fixture(db, root, "leaf.ts", "export function run(){} export default function Other(){}")?
+        index = ScriptIndex.new(load_module_maps(mut ctx)?)
+        assert index.resolve(mut ctx, script_call("ns.run", 2))?.target is .Some(found) && found.qualified_name == "leaf.ts::run"
+        let missing = index.resolve(mut ctx, script_call("d", 2))?
+        assert missing.reason == .MissingExport && missing.target is .None && missing.dependency == .Some("index.ts")
+    }
+}
+
+test "require aliases respect parameter and block shadows and ignore commented declarations" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        script_fixture(db, root, "use.ts", r#"// import {ghost} from './lib';
+const {go: run} = require('./lib.js');
+function f({x: run}) {
+run();
+}
+{ const run = unknown;
+run(); }
+run();
+import type { Shape } from './lib.js';
+import {type go as typed} from './lib.js';
+Shape(); typed();
+const lib = require("./lib.js");
+lib.go();"#)?
+        script_fixture(db, root, "lib.js", "export function go(){} /* export {go as ghost} */")?
+        let ctx = ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let index = ScriptIndex.new(load_module_maps(mut ctx)?)
+        for line in [4u64, 7] {
+            let blocked = index.resolve(mut ctx, script_call("run", line))?
+            assert blocked.reason == .Shadowed && blocked.target is .None
+        }
+        let member = index.resolve(mut ctx, script_call("lib.go", 13))?
+        assert member.target is .Some(method) && method.qualified_name == "lib.js::go"
+        let ok = index.resolve(mut ctx, script_call("run", 8))?
+        assert ok.target is .Some(target) && target.qualified_name == "lib.js::go"
+        for name in ["Shape","typed"] {
+            let typed = index.resolve(mut ctx, script_call(name, 11))?
+            assert typed.reason == .TypeOnly && typed.target is .None
+        }
+        assert index.resolve(mut ctx, script_call("ghost", 1))?.reason == .Unbound
+    }
+}
+
+test "broken explicit binding still resolves the imports reference to the file node" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        script_fixture(db, root, "use.ts", "import {run} from './lib';\nrun();")?
+        script_fixture(db, root, "lib.ts", "function run(){} // export {run}\nexport type {run};")?
+        script_fixture(db, root, "noise.ts", "export function run(){}")?
+        let ctx = ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let index = ScriptIndex.new(load_module_maps(mut ctx)?)
+        let broken = index.resolve(mut ctx, script_call("run", 2))?
+        assert broken.reason == .MissingExport && broken.target is .None
+        let dep = script_call("./lib", 1)
+        dep.reference_kind = .Imports
+        let edge = index.resolve(mut ctx, dep)?
+        assert edge.target is .Some(file) && file.kind == .File && file.file_path == "lib.ts"
+    }
+}
+
+test "missing named hop recovers the static method on a renamed default class" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("$root/mod")?
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        script_fixture(db, root, "use.ts", "import {Api as Client} from './mod';\nClient.run();")?
+        script_fixture(db, root, "mod/index.ts", "export {default as Api} from '../impl';")?
+        let ctx = ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let index = ScriptIndex.new(load_module_maps(mut ctx)?)
+        let call = script_call("Client.run", 2)
+        let broken = index.resolve(mut ctx, call)?
+        assert broken.reason == .MissingFile && broken.dependency == .Some("mod/index.ts") && broken.target is .None
+        script_fixture(db, root, "impl.ts", "export default class Internal { static run(){} }")?
+        index = ScriptIndex.new(load_module_maps(mut ctx)?)
+        let restored = index.resolve(mut ctx, call)?
+        assert restored.target is .Some(node) && node.kind == .Method && node.qualified_name == "impl.ts::Internal::run"
+    }
+}
