@@ -1,0 +1,147 @@
+namespace bloodcodegraph.dispatch
+
+priv fn react_link(mut out: Vec<bloodcodegraph.model.Edge>, parent: bloodcodegraph.model.Node,
+    target: str, stage: str, via: str, at: Option<Registration>) {
+    let meta = Map.new<str,std.json.Value>()
+    meta.insert("via", .Str(via.clone()))
+    if edge(parent.id,target,.Calls,.Some(parent.start_line),stage,at,meta) is .Some(e) {
+        out.push(e.clone())
+    }
+}
+
+// Use columns as well as lines so adjacent methods cannot inherit one another's sites.
+priv fn react_owner(nodes: Vec<bloodcodegraph.model.Node>, span: bloodcodegraph.syntax.NodeRange)
+    -> Option<bloodcodegraph.model.Node> {
+    let line = span.start_row.to_u64()+1
+    let col = span.start_column.to_u64()
+    let best: Option<bloodcodegraph.model.Node> = .None
+    for n in nodes {
+        if !is_callable(n.kind) || n.start_line > line || n.end_line < line { continue }
+        if n.start_line == line && n.start_column > col || n.end_line == line && n.end_column <= col { continue }
+        if best is .Some(prev) && (prev.start_line > n.start_line ||
+            prev.start_line == n.start_line && prev.start_column >= n.start_column) { continue }
+        best = .Some(n.clone())
+    }
+    move best
+}
+
+priv fn react_sites(t: bloodcodegraph.syntax.Tree, jsx: bool) -> Vec<bloodcodegraph.syntax.Node>
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    let stack: Vec<bloodcodegraph.syntax.Node> = [t.root()]
+    let sites: Vec<bloodcodegraph.syntax.Node> = []
+    while !stack.is_empty() {
+        let n = stack.pop() catch { std.NotFound {} => break }
+        let kind = t.kind(n)
+        if jsx && (kind == "jsx_opening_element" || kind == "jsx_self_closing_element") {
+            if t.field(n,"name") is .Some(tag) && t.kind(tag) == "identifier" {
+                let name = t.text(tag)
+                if !name.is_empty() && name.byte(0) >= 'A' && name.byte(0) <= 'Z' { sites.push(tag) }
+            }
+        } else if !jsx && kind == "call_expression" && t.field(n,"function") is .Some(f) &&
+            t.text(f) == "this.setState" { sites.push(n) }
+        let i = t.named_child_count(n)
+        while i > 0 {
+            i -= 1
+            if t.named_child(n,i) is .Some(child) { stack.push(child) }
+        }
+    }
+    move sites
+}
+
+pub fn react_render_edges(db: bloodcodegraph.db.Connection, mut ctx: bloodcodegraph.resolve.ResolutionContext)
+    -> Vec<bloodcodegraph.model.Edge> needs { std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { bloodcodegraph.db.SqlError } {
+    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return [] }
+    defer parser.close()
+    let out: Vec<bloodcodegraph.model.Edge> = []
+    let lines = SourceLines.new()
+    let seen = Set.new<str>()
+    for cls in db.classes_with_named_method("render")? {
+        if !lines.load(mut ctx,cls.file_path) || !lines.source.contains("this.setState") { continue }
+        let methods = children_of_kind(db,cls.id,.Method)?
+        let found: Option<bloodcodegraph.model.Node> = .None
+        for m in methods { if m.name == "render" { found = .Some(m.clone()); break } }
+        let render = found ?? continue
+        let t = parser.parse(cls.language.key(),lines.source,0) catch { _ => continue }
+        defer t.close()
+        let added: u64 = 0
+        for call in react_sites(t,false) {
+            if added >= MAX_CALLBACKS_PER_CHANNEL { break }
+            let method = react_owner(methods,t.range(call)) ?? continue
+            if method.id == render.id || seen.contains(method.id) { continue }
+            seen.insert(method.id.clone())
+            react_link(mut out,method,render.id,"react-render","setState",lines.registration(render.start_line))
+            added += 1
+        }
+    }
+    move out
+}
+
+priv fn react_target(mut index: bloodcodegraph.resolve.ScriptIndex, mut ctx: bloodcodegraph.resolve.ResolutionContext,
+    ref: bloodcodegraph.resolve.UnresolvedRef) -> Option<str>
+    needs { std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } fails { bloodcodegraph.db.SqlError } {
+    let result = index.resolve(mut ctx,ref)?
+    if result.target is .Some(n) {
+        if n.kind == .Component || n.kind == .Function || n.kind == .Class { return .Some(n.id.clone()) }
+        return .None
+    }
+    // A shadow or a broken import must never fall through to a project-wide namesake.
+    if result.reason != .Unbound { return .None }
+    let fallback: Option<str> = .None
+    for n in ctx.get_nodes_by_name(ref.reference_name)? {
+        if n.kind != .Component && n.kind != .Function && n.kind != .Class { continue }
+        if n.file_path == ref.file_path { return .Some(n.id.clone()) }
+        if fallback is .None { fallback = .Some(n.id.clone()) }
+    }
+    move fallback
+}
+
+priv struct ReactChild { target: str, at: Option<Registration> }
+
+pub fn react_jsx_child_edges(mut ctx: bloodcodegraph.resolve.ResolutionContext) -> Vec<bloodcodegraph.model.Edge>
+    needs { std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } fails { bloodcodegraph.db.SqlError } {
+    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return [] }
+    defer parser.close()
+    let index = bloodcodegraph.resolve.ScriptIndex.new(bloodcodegraph.resolve.load_module_maps(mut ctx)?)
+    let out: Vec<bloodcodegraph.model.Edge> = []
+    let lines = SourceLines.new()
+    for file in ctx.javascript_candidate_files()? {
+        if !lines.load(mut ctx,file) || !(lines.source.contains("</") || lines.source.contains("/>")) { continue }
+        let nodes = ctx.get_nodes_in_file(file)?
+        let lang = bloodcodegraph.extract.detect_language(file,.None)
+        let t = parser.parse(lang.key(),lines.source,0) catch { _ => continue }
+        defer t.close()
+        let sites = Map.new<str,ReactChild>()
+        let names = Map.new<str,Vec<str>>()
+        for tag in react_sites(t,true) {
+            let span = t.range(tag)
+            let parent = react_owner(nodes,span) ?? continue
+            let name = t.text(tag)
+            let key = "${parent.id}>$name"
+            if sites.contains(key) { continue }
+            let ref = bloodcodegraph.resolve.UnresolvedRef { file_path: file.clone(), language: lang,
+                from_node_id: parent.id.clone(), reference_name: name.clone(), reference_kind: .Calls,
+                line: span.start_row.to_u64()+1, column: span.start_column.to_u64() }
+            let target = react_target(mut index,mut ctx,ref)? ?? continue
+            if parent.id == target { continue }
+            sites.insert(key.clone(),ReactChild { target: target.clone(), at: lines.registration_at(span) })
+            let tags = names.remove(parent.id) ?? []
+            tags.push(name.clone())
+            names.insert(parent.id.clone(),move tags)
+        }
+        for parent in nodes {
+            let tags = names.remove(parent.id) ?? continue
+            tags.sort()
+            let seen = Set.new<str>()
+            for name in tags {
+                if seen.len() >= MAX_JSX_CHILDREN { break }
+                let key = "${parent.id}>$name"
+                let child = sites.remove(key) ?? continue
+                if seen.contains(child.target) { continue }
+                seen.insert(child.target.clone())
+                react_link(mut out,parent,child.target,"jsx-render",name,child.at)
+            }
+        }
+    }
+    move out
+}

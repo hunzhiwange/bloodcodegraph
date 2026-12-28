@@ -1,0 +1,129 @@
+namespace bloodcodegraph.dispatch
+
+priv fn react_file(db: bloodcodegraph.db.Connection, root: str, path: str, source: str)
+    needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { std.sys.IoError, bloodcodegraph.db.SqlError } {
+    std.sys.write_text("$root/$path", source)?
+    let lang = bloodcodegraph.extract.detect_language(path, .None)
+    let result = bloodcodegraph.extract.extract_native(path, source, lang)
+    assert result.errors.is_empty()
+    db.replace_file_nodes(bloodcodegraph.model.FileRecord { path: path.clone(), content_hash: source.clone(),
+        language: lang, size: source.len(), modified_at: 1, indexed_at: 1, node_count: result.nodes.len() }, .None, result.nodes)?
+    db.insert_edges(result.edges)?
+}
+
+priv fn react_id(mut ctx: bloodcodegraph.resolve.ResolutionContext, file: str, name: str, line: u64) -> str
+    needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    for n in ctx.get_nodes_in_file(file)? {
+        if n.name == name && n.start_line == line { return n.id.clone() }
+    }
+    ""
+}
+
+priv fn expect_react(edges: Vec<bloodcodegraph.model.Edge>, source: str, target: str, line: u64, meta: str) {
+    assert !source.is_empty() && !target.is_empty()
+    for e in edges {
+        if e.source != source || e.target != target { continue }
+        assert e.kind == .Calls && e.provenance == .Some(.Heuristic)
+        assert e.line == .Some(line) && e.metadata_key() == .Some(meta.clone())
+        return
+    }
+    assert false
+}
+
+test "React joins the same class setter to render and registers the first JSX tag" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let source = r#"function StaticCanvas() { return null; }
+class App {
+ triggerRender = (
+   force?: boolean
+ ) => { this.setState({}); };
+ render() {
+   return <div>
+     <StaticCanvas />
+     <StaticCanvas />
+   </div>;
+ }
+ fake() { return "this.setState("; }
+}
+class Other { update() { this.setState({}); } }"#
+        react_file(db,root,"App.tsx",source)?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root,
+            bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let setters = react_render_edges(db,mut ctx)?
+        let children = react_jsx_child_edges(mut ctx)?
+        let render = react_id(mut ctx,"App.tsx","render",6)?
+        assert setters.len() == 1
+        expect_react(setters,react_id(mut ctx,"App.tsx","triggerRender",3)?,render,3,
+            r#"{"registeredAt":"App.tsx:6","synthesizedBy":"react-render","via":"setState"}"#)
+        assert children.len() == 1
+        expect_react(children,render,react_id(mut ctx,"App.tsx","StaticCanvas",1)?,6,
+            r#"{"registeredAt":"App.tsx:8","synthesizedBy":"jsx-render","via":"StaticCanvas"}"#)
+        react_file(db,root,"App.tsx",source.replace("this.setState(","this.save(").replace("function StaticCanvas","function Renamed"))?
+        ctx.clear_caches()
+        assert react_render_edges(db,mut ctx)?.is_empty()
+        assert react_jsx_child_edges(mut ctx)?.is_empty()
+    }
+}
+
+test "JSX respects imports, block and parameter shadowing and removal of a named export" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        react_file(db,root,"canvas.jsx","export function Canvas(){ return null; }")?
+        react_file(db,root,"noise.jsx","function Child(){ return null; }")?
+        react_file(db,root,"Page.jsx",r#"import {Canvas as Child} from './canvas';
+function Hidden(Child){ return <Child/>; }
+function Local(){ const Child = unknown; return <Child/>; }
+function Page(){
+ if (flag) { const Child = unknown; return <Child/>; }
+ return <Route element={<Child/>}/>;
+}
+function Fake(){ return '<Child/>'; }"#)?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root,
+            bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let children = react_jsx_child_edges(mut ctx)?
+        assert children.len() == 1
+        expect_react(children,react_id(mut ctx,"Page.jsx","Page",4)?,react_id(mut ctx,"canvas.jsx","Canvas",1)?,4,
+            r#"{"registeredAt":"Page.jsx:6","synthesizedBy":"jsx-render","via":"Child"}"#)
+        react_file(db,root,"canvas.jsx","export function Renamed(){ return null; }")?
+        ctx.clear_caches()
+        assert react_jsx_child_edges(mut ctx)?.is_empty()
+    }
+}
+
+test "React separates adjacent methods and omits duplicate calls, DOM tags and self edges" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        react_file(db,root,"View.jsx",r#"function div() { return null; }
+function Card() { return <div><Card/></div>; }
+class View {
+ noop() {} update() { this.setState({}); this.setState({}); } render() { return <Card/>; }
+}"#)?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root,
+            bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let render = react_id(mut ctx,"View.jsx","render",4)?
+        let setters = react_render_edges(db,mut ctx)?
+        let children = react_jsx_child_edges(mut ctx)?
+        assert setters.len() == 1 && children.len() == 1
+        expect_react(setters,react_id(mut ctx,"View.jsx","update",4)?,render,4,
+            r#"{"registeredAt":"View.jsx:4","synthesizedBy":"react-render","via":"setState"}"#)
+        expect_react(children,render,react_id(mut ctx,"View.jsx","Card",2)?,4,
+            r#"{"registeredAt":"View.jsx:4","synthesizedBy":"jsx-render","via":"Card"}"#)
+    }
+}
