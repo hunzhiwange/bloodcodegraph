@@ -1,0 +1,249 @@
+namespace bloodcodegraph.tools
+
+priv fn indexed_view_file(g: bloodcodegraph.api.CodeGraph, hint: str)
+    -> Option<bloodcodegraph.model.FileRecord> needs { bloodcodegraph.db.Sqlite } {
+    if hint.is_empty() { return .None }
+    if g.get_file(hint) is .Some(file) { return .Some(file.clone()) }
+    let best: Option<bloodcodegraph.model.FileRecord> = .None
+    let rank: u64 = 3
+    for file in g.get_files() {
+        let path = directory_filter(file.path)
+        let score: u64 = if path == hint { 0 } else if path.ends_with("/$hint") { 1 }
+            else if hint.ends_with("/$path") { 2 } else { continue }
+        if score > rank { continue }
+        if score == rank && best is .Some(old) {
+            if file.path.len() > old.path.len() { continue }
+            if file.path.len() == old.path.len() && std.text.cmp(file.path, old.path) != .Less { continue }
+        }
+        rank = score
+        best = .Some(file.clone())
+    }
+    move best
+}
+
+priv fn view_symbols(g: bloodcodegraph.api.CodeGraph, path: str) -> str needs { bloodcodegraph.db.Sqlite } {
+    let rows = g.get_nodes_in_file(path)
+    let base = std.path.file_name(path) ?? path.clone()
+    let labels: Vec<str> = []
+    let positions = Map.new<str,u64>()
+    let groups: Vec<Vec<str>> = []
+    for n in rows {
+        if n.kind == .File || n.kind == .Import || n.kind == .Export || n.kind == .Parameter { continue }
+        let name = if n.qualified_name.is_empty() { n.name.clone() } else { n.qualified_name.clone() }
+        for prefix in ["$path::","$base::"] {
+            if name.starts_with(prefix) {
+                name = name[prefix.len()..name.len()].clone()
+                break
+            }
+        }
+        let label = "- ${n.kind.key()} `$name`"
+        let i = positions.get(label) ?? groups.len()
+        if i == groups.len() {
+            positions.insert(label.clone(),i)
+            labels.push(label.clone())
+            groups.push([])
+        }
+        let line = "${n.start_line}"
+        let count = groups[i].len()
+        if count == 0 || groups[i][count-1] != line { groups[i].push(line) }
+    }
+    let lines: Vec<str> = ["## $path","","### Symbols"]
+    if groups.is_empty() { lines.push("No symbols indexed for this file.") }
+    for i in 0..groups.len() {
+        let noun = if groups[i].len() == 1 { "line" } else { "lines" }
+        lines.push("${labels[i]} at $noun ${std.text.join(groups[i],", ")}")
+    }
+    std.text.join(lines,"\n")
+}
+
+priv fn config_summary(path: str, safe: str) -> str {
+    let lines: Vec<str> = ["## $path","Config/data file values withheld."]
+    let seen = Set.new<str>()
+    for line in safe.lines() {
+        let key = line.trim().replace("[REDACTED]","").replace(":","").replace("=","").trim().clone()
+        if key.is_empty() || key.starts_with("-") || !seen.insert(key.clone()) { continue }
+        if lines.len() == 2 { lines.push("\n### Keys") }
+        lines.push("- `$key`")
+    }
+    std.text.join(lines,"\n")
+}
+
+priv fn dependents_header(g: bloodcodegraph.api.CodeGraph, path: str)
+    -> str needs { std.sys.Fs, bloodcodegraph.db.Sqlite } {
+    let paths = g.get_file_dependents(path)
+    if paths.is_empty() {
+        let stem = path[0..(std.text.rfind(path,".") ?? path.len())].clone()
+        let base = std.path.file_name(stem) ?? stem.clone()
+        for f in g.get_files() {
+            if f.path == path || f.language == .Yaml || f.language == .Properties { continue }
+            let .Ready(text) = bloodcodegraph.project.read_snippet(g.get_project_root(),f.path,1,std.u64.MAX) else { continue }
+            let relative = std.path.relative(std.path.parent(f.path) ?? ".",stem).replace("\\","/")
+            if !relative.starts_with(".") { relative = "./$relative" }
+            for name in [relative,stem.clone(),base.clone()] {
+                if text.contains("'$name'") || text.contains("\"$name\"") {
+                    paths.push(f.path.clone())
+                    break
+                }
+            }
+        }
+        paths.sort_by({ a,b => std.text.cmp(a,b) })
+    }
+    if paths.is_empty() { return "used by 0 files" }
+    let noun = if paths.len() == 1 { "file" } else { "files" }
+    let suffix = if paths.len() > 5 { ", and ${paths.len()-5} more" } else { "" }
+    let shown = paths.slice(0,std.num.min(paths.len(),5))
+    "used by ${paths.len()} $noun: ${std.text.join(shown,", ")}$suffix"
+}
+
+priv fn numbered(mut out: Vec<str>, source: Vec<str>, first: u64, last: u64) {
+    for i in first-1..last { out.push("${i+1}\t${source[i]}") }
+}
+
+priv fn view_file(g: bloodcodegraph.api.CodeGraph, hint: str, args: std.json.Value)
+    -> bloodcodegraph.mcp.ToolResult needs { std.sys.Fs, bloodcodegraph.db.Sqlite } {
+    let .Some(file) = indexed_view_file(g,hint) else {
+        return bloodcodegraph.mcp.text_result("No indexed file matches `$hint`.")
+    }
+    let path = file.path
+    let root = g.get_project_root()
+    let checked = bloodcodegraph.project.within_root(root,path)
+    if checked is .Outside { return bloodcodegraph.mcp.error_result("Path outside project root: $path") }
+    if ((args.get("symbolsOnly") ?? std.json.Value.Null).as_bool() ?? false) {
+        return bloodcodegraph.mcp.text_result(view_symbols(g,path))
+    }
+    let .Ready(text) = bloodcodegraph.project.read_snippet(root,path,1,std.u64.MAX) else {
+        return bloodcodegraph.mcp.text_result("Indexed file `$path` could not be read from disk.")
+    }
+    if file.language == .Yaml || file.language == .Properties {
+        let ext = if file.language == .Yaml { "yaml" } else { "properties" }
+        return bloodcodegraph.mcp.text_result(config_summary(path,bloodcodegraph.project.redact_snippet("config.$ext",text)))
+    }
+    let source = text.lines()
+    let total = source.len()
+    let out: Vec<str> = ["## $path",dependents_header(g,path)]
+    let first = bounded_arg(args,"offset",1,std.u64.MAX)
+    let limit = bounded_arg(args,"limit",200,std.u64.MAX)
+    if total == 0 { out.push("\nFile is empty.") }
+    else if first > total { out.push("\nOffset $first is past the end of `$path` ($total lines).") }
+    else {
+        let last = first-1 + std.num.min(limit,total-(first-1))
+        if first != 1 || last < total || (args.get("limit") ?? std.json.Value.Null).as_u64().is_some() {
+            out.push("Showing lines $first-$last of $total.")
+        }
+        out.push("")
+        numbered(mut out,source,first,last)
+    }
+    bloodcodegraph.mcp.text_result(std.text.join(out,"\n"))
+}
+
+priv fn block_end(source: Vec<str>, first: u64) -> u64 {
+    if !source[first-1].contains("{") && (first == source.len() || !source[first].trim().starts_with("{")) {
+        return first
+    }
+    let balance: i64 = 0
+    let opened = false
+    for i in first-1..std.num.min(first+80,source.len()) {
+        for j in 0..source[i].len() {
+            if source[i].byte(j) == 123 {
+                opened = true
+                balance += 1
+            }
+            if source[i].byte(j) == 125 { balance -= 1 }
+        }
+        if opened && balance <= 0 { return i+1 }
+    }
+    first
+}
+
+priv fn symbol_source(mut out: Vec<str>, source: Vec<str>, n: bloodcodegraph.model.Node) {
+    let first = std.num.max(1,n.start_line)
+    if first > source.len() {
+        out.push("  Source output is not available from this Blood MCP path yet.")
+        return
+    }
+    let last = std.num.min(source.len(),std.num.max(first,n.end_line))
+    if first == last && (n.kind == .Function || n.kind == .Method || n.kind == .Class || n.kind == .Struct) {
+        last = block_end(source,first)
+    }
+    out.push("### Source")
+    numbered(mut out,source,first,last)
+}
+
+priv fn symbol_trail(mut out: Vec<str>, g: bloodcodegraph.api.CodeGraph, n: bloodcodegraph.model.Node)
+    needs { bloodcodegraph.db.Sqlite } {
+    let started = false
+    for kind in ["Callees","Callers"] {
+        let group = relation_group(g,kind,n,1,12)
+        if group.total == 0 { continue }
+        if !started {
+            started = true
+            out.push("\n### Trail - bloodcodegraph_node any of these to follow it (no Read needed)")
+        }
+        let entries: Vec<str> = []
+        for row in group.rows {
+            let .Some(edge) = row.edge else { continue }
+            let label = if edge.provenance == .Some(.Heuristic) { " (heuristic)" } else { "" }
+            entries.push("${row.node.name} (${location(row.node)}) via ${edge.kind.key()}$label")
+        }
+        let more = if group.total > 12 { ", +${group.total-12} more" } else { "" }
+        let heading = if kind == "Callees" { "**Calls ->**" } else { "**Called by <-**" }
+        out.push("$heading ${std.text.join(entries,", ")}$more")
+    }
+}
+
+pub fn node(g: bloodcodegraph.api.CodeGraph, args: std.json.Value)
+    -> bloodcodegraph.mcp.ToolResult needs { std.sys.Fs, bloodcodegraph.db.Sqlite } {
+    let raw = args.get("file") ?? std.json.Value.Null
+    if bloodcodegraph.mcp.validate_optional_path(raw,"file") is .Some(err) { return err.clone() }
+    let root = g.get_project_root()
+    let hint = bloodcodegraph.project.normalize_path((raw.as_str() ?? "").trim())
+    if hint.starts_with("$root/") { hint = hint[root.len()+1..hint.len()].clone() }
+    if hint.starts_with("/") || std.path.has_win_prefix(hint) || hint.split("/").contains("..") || hint.contains("\x00") {
+        return bloodcodegraph.mcp.error_result("Path outside project root: $hint")
+    }
+    hint = directory_filter(hint)
+    let value = args.get("symbol") ?? std.json.Value.Null
+    if !value.is_null() && value.as_str() != .Some("") {
+        if bloodcodegraph.mcp.validate_required_string(value,"symbol") is .Some(err) { return err.clone() }
+    }
+    let symbol = (value.as_str() ?? "").trim().clone()
+    if symbol.is_empty() {
+        if hint.is_empty() {
+            return bloodcodegraph.mcp.text_result("Provide `symbol` for a symbol lookup or `file` for a file view.")
+        }
+        return view_file(g,hint,args)
+    }
+    let line = (args.get("line") ?? std.json.Value.Null).as_u64()
+    let nodes = g.find_symbol_matches_at(symbol,.Some(hint),line)
+    if nodes.is_empty() { return bloodcodegraph.mcp.text_result("No symbol found for `$symbol`") }
+    nodes.sort_by({ a,b => compare_nodes(a,b) })
+    let include = (args.get("includeCode") ?? std.json.Value.Null).as_bool() ?? false
+    let same = true
+    for n in nodes { if n.name != symbol { same = false } }
+    let out: Vec<str> = []
+    if nodes.len() > 1 && same { out.push("Found ${nodes.len()} definitions named \"$symbol\":") }
+    else { out.push("Found ${nodes.len()} definition(s) for `$symbol`:") }
+    // Definitions are sorted by file. Keep just one snapshot per request at a time.
+    let current: Option<str> = .None
+    let source: Vec<str> = []
+    for n in nodes {
+        let name = if n.qualified_name.is_empty() { n.name.clone() } else { n.qualified_name.clone() }
+        out.push("## ${n.name} (${n.kind.key()})")
+        out.push("**Location:** ${location(n)}")
+        out.push("- ${n.kind.key()} `$name` at ${location(n)}")
+        if n.language == .Yaml || n.language == .Properties {
+            out.push("  Config key `$name` is indexed; config values are withheld.")
+        } else if include {
+            if current != .Some(n.file_path.clone()) {
+                current = .Some(n.file_path.clone())
+                source = match bloodcodegraph.project.read_snippet(root,n.file_path,1,std.u64.MAX) {
+                    .Ready(text) => text.lines(),
+                    _ => [],
+                }
+            }
+            symbol_source(mut out,source,n)
+        }
+        symbol_trail(mut out,g,n)
+    }
+    bloodcodegraph.mcp.text_result(bloodcodegraph.mcp.truncate_output(std.text.join(out,"\n")))
+}
