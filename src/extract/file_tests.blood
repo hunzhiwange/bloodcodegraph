@@ -80,6 +80,26 @@ test "worker keeps request IDs and progress across errors, reset and shutdown" {
     }
 }
 
+test "R indexing takes function names from assignments even in large scripts" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let simple = extract_facade("sample.r", "f <- function() 1", 7)
+        assert simple.errors.is_empty() && simple.nodes.len() == 2
+        assert simple.nodes[1].kind == .Function && simple.nodes[1].name == "f"
+        let source = "helloWorld <- function(x) { f(x) }\n"
+        let large = source.clone()
+        large.push(std.text.repeat("\n", 5001))
+        for code in [source, large] {
+            let r = extract_facade("test.R", code, 7)
+            assert r.errors.is_empty() && r.nodes.len() == 2
+            assert r.nodes[1].kind == .Function && r.nodes[1].name == "helloWorld"
+            assert r.nodes[1].signature == .Some("(x)")
+            assert r.unresolved_references.len() == 1
+            assert r.unresolved_references[0].from_node_id == r.nodes[1].id
+            assert r.unresolved_references[0].reference_name == "f"
+        }
+    }
+}
+
 test "facade supplements Java once and gives file-only sources one root" {
     provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
         let r = extract_facade("A.java", "class A {\n void run() { work(); }\n}", 7)

@@ -51,8 +51,9 @@ pub fn extract_file(root: str, path: str) -> bloodcodegraph.model.ExtractionResu
 
 priv fn facade_native(lang: bloodcodegraph.model.Language, source: str) -> bool {
     match lang {
-        .TypeScript | .Tsx | .JavaScript | .Jsx => true,
-        .Pascal | .R | .Unknown | .Yaml | .Twig | .Properties => false,
+        // R function names come from assignment targets, which the fallback cannot recover.
+        .TypeScript | .Tsx | .JavaScript | .Jsx | .R => true,
+        .Pascal | .Unknown | .Yaml | .Twig | .Properties => false,
         _ => source.len() <= 128 * 1024 && bloodcodegraph.model.LineIndex.new(source).file_line_count() <= 5000,
     }
 }
