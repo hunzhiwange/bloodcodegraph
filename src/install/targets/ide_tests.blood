@@ -1,0 +1,144 @@
+namespace bloodcodegraph.install
+
+test "Windsurf local operations explain the unavailable scope and touch neither root" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = "${tmp.path()}/home"
+        let cwd = "${tmp.path()}/project"
+        let t = ide_target(.Windsurf, .Local, home, cwd)?
+        assert !TargetId.Windsurf.supports_location(.Local)
+        assert t.describe_paths()?.is_empty()
+        let d = t.detect()?
+        assert !d.installed && !d.already_configured && d.config_path.is_none()
+        assert t.print_config()? == "# Windsurf requires --location=global\n"
+        for result in [t.install(InstallOptions {})?, t.uninstall()?] {
+            assert result.files.is_empty()
+            assert result.notes == .Some(["Windsurf requires --location=global"])
+        }
+        assert !std.sys.Fs.exists(home)? && !std.sys.Fs.exists(cwd)?
+    }
+}
+
+test "IDE targets create the advertised server only at the selected path" {
+    provide { std.sys.Host } {
+        for id in [TargetId.Bob, TargetId.Droid, TargetId.Windsurf] {
+            for loc in [Location.Global, Location.Local] {
+                if id == .Windsurf && loc == .Local { continue }
+                assert id.supports_location(loc)
+                let tmp = std.r#test.TempDir.new()?
+                defer std.r#test.TempDir.close_quiet(move tmp)
+                let home = "${tmp.path()}/home"
+                let cwd = "${tmp.path()}/project"
+                let base = if loc == .Global { home.clone() } else { cwd.clone() }
+                let file = match id {
+                    .Bob => if loc == .Global { "$home/.bob/settings/mcp.json" } else { "$cwd/.bob/mcp.json" },
+                    .Droid => "$base/.factory/mcp.json",
+                    _ => "$home/.codeium/windsurf/mcp_config.json",
+                }
+                let t = ide_target(id, loc, home, cwd)?
+                assert t.describe_paths()? == [file.clone()]
+                let d = t.detect()?
+                assert !d.installed && !d.already_configured && d.config_path == .Some(file.clone())
+                let header = "# Add to $file\n\n"
+                let preview = t.print_config()?
+                assert preview.starts_with(header)
+                let expected = if id == .Droid {
+                    r#"{"mcpServers":{"bloodcodegraph":{"type":"stdio","command":"bloodcodegraph","args":["serve","--mcp"]}}}"#
+                } else {
+                    r#"{"mcpServers":{"bloodcodegraph":{"command":"bloodcodegraph","args":["serve","--mcp"]}}}"#
+                }
+                assert std.json.Value.parse(preview[header.len()..])? == std.json.Value.parse(expected)?
+                assert t.uninstall()?.files[0].action == .NotFound
+                assert !std.sys.Fs.exists(base)?
+                let created = t.install(InstallOptions { auto_allow: false })?
+                assert created.files.len() == 1 && created.files[0].path == file && created.files[0].action == .Created
+                let before = std.sys.Fs.read_text(file)?
+                assert parse_jsonc(before)? == std.json.Value.parse(expected)?
+                let found = t.detect()?
+                assert found.installed && found.already_configured
+                assert t.install(InstallOptions {})?.files[0].action == .Unchanged
+                assert std.sys.Fs.read_text(file)? == before
+                assert t.uninstall()?.files[0].action == .Removed
+                assert parse_jsonc(std.sys.Fs.read_text(file)?)?.len() == 0
+                assert !std.sys.Fs.exists(if loc == .Global { cwd.clone() } else { home.clone() })?
+                assert !std.sys.Fs.exists("$home/.bob/settings/mcp_settings.json")?
+            }
+        }
+    }
+}
+
+test "IDE targets repair missing fields while preserving custom commands, comments and CRLF" {
+    provide { std.sys.Host } {
+        for id in [TargetId.Bob, TargetId.Droid, TargetId.Windsurf] {
+            let tmp = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let t = ide_target(id, .Global, tmp.path(), "${tmp.path()}/project")?
+            let file = t.describe_paths()?[0].clone()
+            let raw = "{\r\n // keep\r\n \"enabled\":false,\r\n \"mcpServers\":{\"other\":{\"command\":\"keep\"},\"bloodcodegraph\":{\"command\":\"custom\",\"disabled\":true}}\r\n}\r\n"
+            atomic_write_config(file, raw)?
+            assert t.install(InstallOptions {})?.files[0].action == .Updated
+            let repaired = std.sys.Fs.read_text(file)?
+            let entry = parse_jsonc(repaired)?.get("mcpServers")?.get(SERVER_KEY)?
+            assert entry.get("command")?.as_str() == .Some("custom")
+            assert entry.get("disabled")?.as_bool() == .Some(true)
+            assert entry.get("args")?.encode() == r#"["serve","--mcp"]"#
+            if id == .Droid { assert entry.get("type")?.as_str() == .Some("stdio") }
+            else { assert (try entry.get("type")).is_err() }
+            assert t.install(InstallOptions {})?.files[0].action == .Unchanged
+            assert std.sys.Fs.read_text(file)? == repaired
+            assert t.uninstall()?.files[0].action == .Removed
+            let after = std.sys.Fs.read_text(file)?
+            assert after.contains("// keep") && !after.replace("\r\n", "").contains("\n")
+            assert parse_jsonc(after)? == std.json.Value.parse(r#"{"enabled":false,"mcpServers":{"other":{"command":"keep"}}}"#)?
+            assert !t.detect()?.already_configured
+            assert t.uninstall()?.files[0].action == .NotFound
+            assert std.sys.Fs.read_text(file)? == after
+        }
+    }
+}
+
+test "Bob detects its base directory and prefers current settings over legacy on every operation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+        let t = ide_target(.Bob, .Global, home, "$home/project")?
+        std.sys.Fs.make_dir_all("$home/.bob")?
+        assert t.detect()?.installed
+        let current = "$home/.bob/settings/mcp.json"
+        let legacy = "$home/.bob/settings/mcp_settings.json"
+        atomic_write_config(legacy, "")?
+        assert t.describe_paths()? == [legacy.clone()]
+        assert t.install(InstallOptions {})?.files[0].path == legacy
+        assert t.detect()?.already_configured && !std.sys.Fs.exists(current)?
+        let before = std.sys.Fs.read_text(legacy)?
+        atomic_write_config(current, "{}")?
+        assert t.describe_paths()? == [current.clone()]
+        assert !t.detect()?.already_configured
+        assert t.install(InstallOptions {})?.files[0].path == current
+        assert t.uninstall()?.files[0].path == current
+        assert std.sys.Fs.read_text(legacy)? == before
+        assert !std.sys.Fs.exists("$home/project")?
+    }
+}
+
+test "IDE detection follows strict JSON key presence independently of JSONC editing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = ide_target(.Windsurf, .Global, tmp.path(), "${tmp.path()}/project")?
+        std.sys.Fs.make_dir_all("${tmp.path()}/.codeium")?
+        assert !t.detect()?.installed
+        let file = t.describe_paths()?[0].clone()
+        atomic_write_config(file, r#"{"mcpServers":{"bloodcodegraph":null}}"#)?
+        assert t.detect()?.already_configured
+        atomic_write_config(file, r#"{/* keep */"mcpServers":{"bloodcodegraph":{}}}"#)?
+        assert !t.detect()?.already_configured
+        assert t.uninstall()?.files[0].action == .Removed
+        atomic_write_config(file, "{")?
+        assert !t.detect()?.already_configured
+        assert (try t.install(InstallOptions {})).is_err()
+        assert std.sys.Fs.read_text(file)? == "{"
+    }
+}
