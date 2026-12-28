@@ -1,0 +1,129 @@
+namespace bloodcodegraph.mcp
+
+/// Signal zero probes a single process. Permission denial does not prove exit.
+pub fn process_alive(pid: u64) -> bool needs { std.sys.Process } {
+    if pid == 0 || pid > std.sys.PID_MAX { return false }
+    try { std.sys.Process.kill(pid, 0)?; true } catch {
+        std.os.Errno { code } => code != std.os.ESRCH
+    }
+}
+
+pub struct Supervision {
+    pub original_ppid: u64
+    pub host_ppid: Option<u64> = .None
+}
+
+pub fn Supervision.lost_reason(s: Supervision, current: u64, windows: bool, alive: |u64| -> bool) -> Option<str> {
+    let original = s.original_ppid
+    if current != original { return .Some("ppid $original -> $current") }
+    if windows && original > 1 && !alive(original) { return .Some("parent pid $original exited") }
+    if s.host_ppid is .Some(host) {
+        if !alive(host) { return .Some("host pid $host exited") }
+    }
+    .None
+}
+
+@derive(std.Eq, std.Show)
+pub enum StopReason { End, Close, Error, Idle, Supervision(str) }
+
+priv struct LifetimeState {
+    priv active: u64 = 0
+    priv idle_since: u64
+    priv reason: Option<StopReason> = .None
+    priv claimed: bool = false
+}
+
+/// One owner per session. Workers borrow it until joined. Both notifications
+/// are sticky, so a waiter arriving after EOF or the last write cannot miss it.
+pub struct SessionLifetime {
+    priv state: std.sync.Mutex<LifetimeState>
+    priv stopped: std.sync.WaitFlag
+    priv drained: std.sync.WaitFlag
+}
+
+pub fn SessionLifetime.new() -> SessionLifetime needs { std.sys.Clock } {
+    SessionLifetime {
+        state: std.sync.Mutex.new(LifetimeState { idle_since: std.sys.Clock.now() }),
+        stopped: std.sync.WaitFlag.new(), drained: std.sync.WaitFlag.new()
+    }
+}
+
+pub fn SessionLifetime.reason(life: SessionLifetime) -> Option<StopReason> {
+    life.state.with(|mut s: LifetimeState| -> Option<StopReason> { s.reason.clone() })
+}
+
+pub fn SessionLifetime.accept(life: SessionLifetime) -> bool {
+    life.state.with(|mut s: LifetimeState| -> bool {
+        if s.reason is .Some(_) { return false }
+        s.active += 1
+        true
+    })
+}
+
+/// Pair each successful accept with one completion after writing the reply,
+/// including on a failed write.
+pub fn SessionLifetime.complete(life: SessionLifetime) -> bool needs { std.sys.Clock } {
+    life.state.with(|mut s: LifetimeState| -> bool {
+        if s.active == 0 { return false }
+        s.active -= 1
+        if s.active == 0 {
+            s.idle_since = std.sys.Clock.now()
+            if s.reason is .Some(_) { life.drained.notify_all() }
+        }
+        true
+    })
+}
+
+priv fn SessionLifetime.begin_stop(life: SessionLifetime, mut s: LifetimeState, reason: StopReason) -> bool {
+    if s.reason is .Some(_) { return false }
+    s.reason = .Some(reason.clone())
+    life.stopped.notify_all()
+    if s.active == 0 { life.drained.notify_all() }
+    true
+}
+
+/// Only the winner should unregister the input stream.
+pub fn SessionLifetime.stop(life: SessionLifetime, reason: StopReason) -> bool {
+    life.state.with(|mut s: LifetimeState| -> bool { life.begin_stop(mut s, reason) })
+}
+
+/// Zero disables idle expiry. Test the deadline under the admission lock.
+pub fn SessionLifetime.expire_idle(life: SessionLifetime, timeout_ms: u64) -> bool needs { std.sys.Clock } {
+    life.state.with(|mut s: LifetimeState| -> bool {
+        if timeout_ms == 0 || s.active != 0 { return false }
+        if (std.sys.Clock.now() - s.idle_since) / 1_000_000 < timeout_ms { return false }
+        life.begin_stop(mut s, .Idle)
+    })
+}
+
+pub fn SessionLifetime.check_parent(life: SessionLifetime, parent: Supervision, current: u64) -> bool needs { std.sys.Process } {
+    let reason = parent.lost_reason(current, std.os.target_os() == 2, |pid: u64| process_alive(pid))
+    if reason is .Some(message) { return life.stop(.Supervision(message)) }
+    false
+}
+
+/// False means timeout or task cancellation.
+pub fn SessionLifetime.wait_stopped(life: SessionLifetime, timeout_ns: Option<u64>) -> bool {
+    life.stopped.wait_cancel(timeout_ns)
+}
+
+pub fn SessionLifetime.wait_drained(life: SessionLifetime, timeout_ns: Option<u64>) -> bool {
+    life.drained.wait_cancel(timeout_ns)
+}
+
+/// Run outside the lock so closing the stream can safely re-enter stop.
+pub fn SessionLifetime.cleanup_once(life: SessionLifetime, cleanup: || -> ()) {
+    if !life.drained.is_set() { return }
+    let won = life.state.with(|mut s: LifetimeState| -> bool {
+        if s.claimed { return false }
+        s.claimed = true
+        true
+    })
+    if won { cleanup() }
+}
+
+pub fn SessionLifetime.close(move life: SessionLifetime) {
+    let _ = std.sync.Mutex.into_inner(move life.state)
+    std.sync.WaitFlag.close(move life.stopped)
+    std.sync.WaitFlag.close(move life.drained)
+}

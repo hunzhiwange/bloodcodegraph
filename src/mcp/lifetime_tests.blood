@@ -1,0 +1,140 @@
+namespace bloodcodegraph.mcp
+
+test "supervision prefers reparenting and only checks unchanged parent on Windows" {
+    let parent = Supervision { original_ppid: 42, host_ppid: .Some(73) }
+    assert parent.lost_reason(1, true, |pid: u64| false) == .Some("ppid 42 -> 1")
+    assert parent.lost_reason(42, false, |pid: u64| pid == 73) == .None
+    assert parent.lost_reason(42, true, |pid: u64| pid == 73) == .Some("parent pid 42 exited")
+    for windows in [false, true] {
+        assert parent.lost_reason(42, windows, |pid: u64| pid == 42) == .Some("host pid 73 exited")
+    }
+    for id in [0u64, 1u64] {
+        assert Supervision { original_ppid: id }.lost_reason(id, true, |pid: u64| false) == .None
+    }
+}
+
+test "idle timeout starts again only after the last response" {
+    provide { std.sys.Clock.Test } {
+        let life = SessionLifetime.new()
+        defer SessionLifetime.close(move life)
+        assert life.accept()
+        assert life.accept()
+        std.sys.Clock.Test.advance(std.time.millis(100))
+        assert !life.expire_idle(10)
+        assert life.complete()
+        assert !life.expire_idle(10)
+        assert life.complete()
+        assert !life.complete()
+        std.sys.Clock.Test.advance(std.time.millis(9))
+        assert !life.expire_idle(10)
+        assert !life.wait_stopped(.Some(0))
+        std.sys.Clock.Test.advance(std.time.millis(1))
+        assert !life.expire_idle(0)
+        assert life.expire_idle(10)
+        assert life.wait_stopped(.None)
+        assert life.wait_drained(.None)
+        assert !life.accept()
+        assert !life.stop(.End)
+        assert life.reason() == .Some(.Idle)
+    }
+}
+
+test "terminal events cancel input immediately and clean up once after draining" {
+    provide { std.sys.Clock.Test } {
+        for event in [StopReason.Error, StopReason.Close, StopReason.End] {
+            let life = SessionLifetime.new()
+            defer SessionLifetime.close(move life)
+            let calls: u64 = 0
+            assert life.accept()
+            assert life.stop(event)
+            assert !life.stop(.Close)
+            assert !life.stop(.Supervision("host pid 73 exited"))
+            assert life.wait_stopped(.Some(0))
+            assert !life.wait_drained(.Some(0))
+            assert !life.accept()
+            life.cleanup_once() { calls += 1 }
+            assert calls == 0
+            assert life.complete()
+            assert life.wait_drained(.Some(0))
+            life.cleanup_once() { calls += 1 }
+            life.cleanup_once() { calls += 1 }
+            assert calls == 1
+            assert life.reason() == .Some(event.clone())
+        }
+    }
+}
+
+test "owned pipe returns the entire last MCP frame before EOF and host exit" {
+    provide { std.sys.Host } {
+        let life = SessionLifetime.new()
+        defer SessionLifetime.close(move life)
+        let request = jsonrpc.parse_message(r#"{"jsonrpc":"2.0","id":17,"method":"tools/list"}"#)?
+        let frame = wire_result(.ContentLength, request, r#"{"last":"完成"}"#)?
+        assert !process_alive(0)
+        assert !process_alive(std.sys.PID_MAX + 1)
+        let child = std.sys.spawn_io(std.sys.command("/bin/cat"), std.sys.SpawnOptions.piped())?
+        let pid = child.pid().to_u64()
+        let owner = std.os.current_pid().to_u64()
+        let parent = Supervision { original_ppid: owner, host_ppid: .Some(pid) }
+        assert process_alive(pid)
+        assert !life.check_parent(parent, owner)
+        assert life.accept()
+        assert life.stop(.End)
+        child.write_all(frame) catch { e => { child.abort(); fail e } }
+        assert life.complete()
+        life.cleanup_once() { child.close_stdin() }
+        let status = child.wait_within(2_000_000_000) catch { e => { child.abort(); fail e } }
+        if status is .None { child.abort(); assert false; return }
+        let out = child.close()?
+        assert out.status == std.sys.Exit.Code { code: 0u8 }
+        assert out.stdout == frame
+        assert out.stderr == ""
+        assert !process_alive(pid)
+        let next = SessionLifetime.new()
+        defer SessionLifetime.close(move next)
+        assert next.check_parent(parent, owner)
+        assert next.reason() == .Some(.Supervision("host pid $pid exited"))
+        assert !life.check_parent(parent, owner)
+        assert life.reason() == .Some(.End)
+    }
+}
+
+test "cancelling waits leaves the session open" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let life = SessionLifetime.new()
+        defer SessionLifetime.close(move life)
+        scope {
+            std.tasks.scope_token().cancel()
+            assert !life.wait_stopped(.None)
+            assert !life.wait_drained(.None)
+        }
+        assert life.accept()
+        assert life.complete()
+        assert life.stop(.Close)
+    }
+}
+
+test "racing idle and EOF choose one reason and one cleanup owner" {
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let life = SessionLifetime.new()
+        defer SessionLifetime.close(move life)
+        std.sys.Clock.Test.advance(std.time.millis(1))
+        let (idle, eof) = scope {
+            let worker = fork { life.stop(.End) }
+            let expired = life.expire_idle(1)
+            (expired, std.tasks.Task.join_ok(move worker))
+        }
+        assert idle != eof
+        assert life.reason() == (if idle { .Some(.Idle) } else { .Some(.End) })
+        let calls = std.sync.Mutex.new(0u64)
+        scope {
+            let worker = fork { life.cleanup_once() { calls.with(|mut n: u64| { n += 1 }) } }
+            life.cleanup_once() {
+                assert !life.stop(.Close)
+                calls.with(|mut n: u64| { n += 1 })
+            }
+            std.tasks.Task.join_ok(move worker)
+        }
+        assert std.sync.Mutex.into_inner(move calls) == 1
+    }
+}
