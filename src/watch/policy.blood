@@ -1,0 +1,56 @@
+namespace bloodcodegraph.watch
+
+priv fn probe_wsl(linux: bool) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if !linux { return false }
+    if std.sys.Env.var("WSL_DISTRO_NAME").is_some() || std.sys.Env.var("WSL_INTEROP").is_some() {
+        return true
+    }
+    let version = std.sys.Fs.read_text("/proc/version") catch {
+        std.sys.IoError { .. } => return false
+        std.Malformed { .. } => return false
+    }
+    let lower = std.text.ascii_lower_str(version)
+    lower.contains("microsoft") || lower.contains("wsl")
+}
+
+priv fn wsl_reason(root: str, is_wsl: bool) -> Option<str> {
+    if !is_wsl { return .None }
+    let path = bloodcodegraph.project.normalize_path(root)
+    if path.starts_with("/mnt/") && path.len() >= 6 && std.text.is_ascii_alpha(path.byte(5)) &&
+        (path.len() == 6 || path.byte(6) == 47) {
+        return .Some("project is on a WSL2 /mnt/ drive, where recursive fs.watch is too slow to be reliable")
+    }
+    .None
+}
+
+pub fn watch_disabled_reason(root: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    disabled_reason_for_os(root, std.os.target_os() == 0)
+}
+
+priv fn disabled_reason_for_os(root: str, linux: bool) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if (std.sys.Env.var("BLOODCODEGRAPH_NO_WATCH") ?? "") == "1" {
+        return .Some("BLOODCODEGRAPH_NO_WATCH=1 is set")
+    }
+    if (std.sys.Env.var("BLOODCODEGRAPH_FORCE_WATCH") ?? "") == "1" { return .None }
+    wsl_reason(root, probe_wsl(linux))
+}
+
+@derive(Copy)
+pub struct WatchTiming {
+    pub debounce_ms: u64
+    pub max_debounce_ms: u64
+    pub min_sync_interval_ms: u64
+}
+
+pub fn parse_debounce_env(raw: str) -> Option<u64> {
+    let n = std.num.parse_f64(raw.trim()) catch { std.Malformed { .. } => return .None }
+    if n >= 100.0 && n <= 60000.0 && n.to_u64().to_f64() == n { return .Some(n.to_u64()) }
+    .None
+}
+
+pub fn watch_timing() -> WatchTiming needs { std.sys.Env } {
+    let delay = parse_debounce_env(std.sys.Env.var("BLOODCODEGRAPH_WATCH_DEBOUNCE_MS") ?? "") ?? 2000
+    let limit = parse_debounce_env(std.sys.Env.var("BLOODCODEGRAPH_WATCH_MAX_DEBOUNCE_MS") ?? "") ?? delay * 5
+    let interval = parse_debounce_env(std.sys.Env.var("BLOODCODEGRAPH_WATCH_MIN_SYNC_INTERVAL_MS") ?? "") ?? delay
+    WatchTiming { debounce_ms: delay, max_debounce_ms: std.num.clamp(limit, delay, 60000), min_sync_interval_ms: interval }
+}

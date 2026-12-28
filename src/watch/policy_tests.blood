@@ -1,0 +1,152 @@
+namespace bloodcodegraph.watch
+
+test "explicit disable wins over force in the process environment" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("BLOODCODEGRAPH_FORCE_WATCH", "1")
+        std.sys.Env.Test.set("BLOODCODEGRAPH_NO_WATCH", "1")
+        assert (watch_disabled_reason("/home/project") ?? "") == "BLOODCODEGRAPH_NO_WATCH=1 is set"
+        std.sys.Env.Test.set("BLOODCODEGRAPH_NO_WATCH", "true")
+        std.sys.Env.Test.set("WSL_DISTRO_NAME", "Ubuntu")
+        assert disabled_reason_for_os("/mnt/d/project", true).is_none()
+        std.sys.Env.Test.set("BLOODCODEGRAPH_FORCE_WATCH", "yes")
+        assert disabled_reason_for_os("/mnt/d/project", true).is_some()
+    }
+}
+
+test "only WSL Windows drives trigger automatic disable" {
+    assert wsl_reason("/mnt/D", true).is_some()
+    assert wsl_reason("\\mnt\\d\\repo", true).is_some()
+    for root in ["/mnt/wsl/repo", "/home/me", "/mnt/2", "/mnt/"] {
+        assert wsl_reason(root, true).is_none()
+    }
+    assert wsl_reason("/mnt/d/project", false).is_none()
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proc")?
+        std.sys.write_text("/proc/version", "Linux Microsoft-standard")?
+        assert probe_wsl(true)
+        assert !probe_wsl(false)
+        assert watch_disabled_reason("/mnt/d").is_some() == (std.os.target_os() == 0)
+        std.sys.Env.Test.set("WSL_INTEROP", "")
+        std.sys.Fs.remove("/proc/version")?
+        assert probe_wsl(true)
+    }
+}
+
+test "duration requires a finite integer within inclusive bounds" {
+    for raw in ["", "  ", "0", "99", "-500", "60001", "abc", "500.5", "NaN", "Infinity"] {
+        assert parse_debounce_env(raw).is_none()
+    }
+    assert (parse_debounce_env("100") ?? 0) == 100
+    assert (parse_debounce_env(" 1e3 ") ?? 0) == 1000
+    assert (parse_debounce_env("60000.0") ?? 0) == 60000
+}
+
+test "environment resolves each interval independently and caps max wait" {
+    provide { std.sys.Env.Test } {
+        let defaults = watch_timing()
+        assert defaults.debounce_ms == 2000 && defaults.max_debounce_ms == 10000
+        assert defaults.min_sync_interval_ms == 2000
+        std.sys.Env.Test.set("BLOODCODEGRAPH_WATCH_DEBOUNCE_MS", "15000")
+        assert watch_timing().max_debounce_ms == 60000
+        std.sys.Env.Test.set("BLOODCODEGRAPH_WATCH_MAX_DEBOUNCE_MS", "100")
+        std.sys.Env.Test.set("BLOODCODEGRAPH_WATCH_MIN_SYNC_INTERVAL_MS", "750")
+        let custom = watch_timing()
+        assert custom.max_debounce_ms == 15000 && custom.min_sync_interval_ms == 750
+    }
+}
+
+priv fn fixture_queue() -> EventQueue {
+    let q = EventQueue.new(WatchTiming { debounce_ms: 100, max_debounce_ms: 250, min_sync_interval_ms: 150 }, ".local")
+    q.rules.add("", "hidden/\n.gitignore\n.gitmodules\n*.tmp\n")
+    q.submodules.push("lib")
+    q
+}
+
+test "jitter merges by path and flushes at max wait then after cooldown" {
+    let q = fixture_queue()
+    q.record("a.rs", .Create, 0)
+    q.record("a.rs", .Update, 80)
+    assert q.take_due(100).is_none()
+    q.record("a.rs", .Delete, 160)
+    q.record("b.rs", .Update, 240)
+    assert q.take_due(249).is_none()
+    let result = q.take_due(250)
+    assert result.is_some()
+    let .Some(batch) = result else { return }
+    assert batch.paths.len() == 2 && !batch.full_scan
+    let a = batch.paths.get("a.rs")?
+    assert a.kind == .Delete && a.first_seen_ms == 0 && a.last_seen_ms == 160
+    q.record("b.rs", .Update, 260)
+    q.finished(300)
+    assert q.take_due(449).is_none()
+    assert q.take_due(450).is_some()
+    assert q.take_due(1000).is_none()
+}
+
+test "rename filters endpoints independently and retains unknown deletes" {
+    let q = fixture_queue()
+    q.rename("old.rs", "new.rs", 5)
+    q.rename("x.tmp", "src\\x.rs", 25)
+    q.record("gone", .Delete, 35)
+    assert q.pending.paths.len() == 4
+    assert q.pending.paths.get("old.rs")?.kind == .Delete
+    assert q.pending.paths.get("new.rs")?.kind == .Create
+    assert q.pending.paths.contains("src/x.rs") && q.pending.paths.contains("gone")
+    assert q.take_due(134).is_none()
+    assert q.take_due(135).is_some()
+}
+
+test "visibility changes bypass stale ignores but respect submodule boundaries" {
+    let q = fixture_queue()
+    for path in ["lib/.gitignore", "lib/a.rs", ".git/a.rs", ".local/a.rs", ".bloodcodegraph/a.rs",
+        "hidden/a.rs", "target/a.rs", "../a.rs", "/a.rs", "a/../outside.rs", "notes.txt"] {
+        q.record(path, .Update, 0)
+    }
+    assert !q.pending.paths.contains("hidden/a.rs")
+    assert q.take_due(500).is_none()
+    q.record("library/a.rs", .Update, 510)
+    assert q.pending.paths.contains("library/a.rs")
+    q.record("hidden/.gitignore", .Delete, 520)
+    assert q.pending.full_scan && q.pending.refresh_ignore && !q.pending.refresh_submodules
+    q.record(".gitmodules", .Update, 530)
+    assert q.pending.refresh_submodules && q.pending.refresh_ignore
+}
+
+test "module configuration invalidates resolution without reloading visibility" {
+    for path in ["tsconfig.json", "jsconfig.json", "pnpm-workspace.yaml", "package.json", "pkg/package.json"] {
+        let q = fixture_queue()
+        q.record(path, .Delete, 5)
+        assert q.pending.full_scan && !q.pending.refresh_ignore && !q.pending.refresh_submodules
+    }
+}
+
+test "lost events and missing paths force recovery even without source paths" {
+    let q = fixture_queue()
+    q.overflow(10)
+    assert q.pending.full_scan && q.pending.refresh_ignore && q.pending.refresh_submodules
+    assert q.take_due(110).is_some()
+    q.record("", .Update, 200)
+    assert q.pending.full_scan
+    assert q.take_due(300).is_some()
+}
+
+test "rescan after rule deletion discovers files hidden from point notifications" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("$root/src")?
+        std.sys.write_text("$root/src/.gitignore", "*.rs\n.gitignore\n")?
+        std.sys.write_text("$root/src/new.rs", "fn new() {}")?
+        let q = EventQueue.new(watch_timing(), bloodcodegraph.project.code_graph_dir_name())
+        bloodcodegraph.project.add_ignore_rules(mut q.rules, "$root/src", "src")?
+        assert bloodcodegraph.project.try_scan_directory(root)?.files.is_empty()
+        q.record("src/new.rs", .Create, 0)
+        assert q.pending.paths.is_empty()
+        std.sys.Fs.remove("$root/src/.gitignore")?
+        q.record("src/.gitignore", .Delete, 1)
+        assert q.pending.refresh_ignore && q.pending.full_scan
+        assert q.take_due(60001).is_some()
+        assert std.text.join(bloodcodegraph.project.try_scan_directory(root)?.files, "|") == "src/new.rs"
+    }
+}

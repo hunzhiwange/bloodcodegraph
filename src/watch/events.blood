@@ -1,0 +1,112 @@
+namespace bloodcodegraph.watch
+
+@derive(Copy)
+pub struct PendingPath {
+    pub kind: watch.Kind
+    pub first_seen_ms: u64
+    pub last_seen_ms: u64
+}
+
+/// Full scans supersede point work. Refresh the indicated filters before scanning.
+pub struct EventBatch {
+    pub paths: Map<str, PendingPath>
+    pub full_scan: bool
+    pub refresh_ignore: bool
+    pub refresh_submodules: bool
+}
+
+priv fn empty_batch() -> EventBatch {
+    EventBatch { paths: Map.new(), full_scan: false, refresh_ignore: false, refresh_submodules: false }
+}
+
+pub struct EventQueue {
+    pub rules: walk.Ignore
+    pub submodules: Vec<str>
+    pub pending: EventBatch
+    priv data: str
+    priv timing: WatchTiming
+    priv started: Option<u64>
+    priv due: u64
+    priv earliest: u64
+}
+
+pub fn EventQueue.new(timing: WatchTiming, data: str) -> EventQueue {
+    EventQueue { rules: walk.Ignore.empty(), submodules: [], pending: empty_batch(), data: data.clone(),
+        timing, started: .None, due: 0, earliest: 0 }
+}
+
+// All timestamps use the same monotonic millisecond clock supplied by the runtime.
+priv fn EventQueue.schedule(mut q: EventQueue, now: u64) {
+    let start = q.started ?? now
+    q.started = .Some(start)
+    q.due = std.num.min(now.saturating_add(q.timing.debounce_ms), start.saturating_add(q.timing.max_debounce_ms))
+}
+
+pub fn EventQueue.finished(mut q: EventQueue, now: u64) {
+    q.earliest = now.saturating_add(q.timing.min_sync_interval_ms)
+}
+
+/// Detach one batch so events arriving during sync belong to the next epoch.
+pub fn EventQueue.take_due(mut q: EventQueue, now: u64) -> Option<EventBatch> {
+    if q.started.is_none() || now < q.due || now < q.earliest { return .None }
+    q.started = .None
+    .Some(std.mem.replace(mut q.pending, empty_batch()))
+}
+
+pub fn EventQueue.overflow(mut q: EventQueue, now: u64) {
+    q.pending.full_scan = true
+    q.pending.refresh_ignore = true
+    q.pending.refresh_submodules = true
+    q.schedule(now)
+}
+
+pub fn EventQueue.rename(mut q: EventQueue, old: str, new: str, now: u64) {
+    q.record(old, .Delete, now)
+    q.record(new, .Create, now)
+}
+
+priv fn module_config(path: str) -> bool {
+    path == "tsconfig.json" || path == "jsconfig.json" || path == "pnpm-workspace.yaml" ||
+        path == "package.json" || path.ends_with("/package.json")
+}
+
+/// Accept project-relative paths. Absolute backend paths must first be scoped to the root.
+pub fn EventQueue.record(mut q: EventQueue, relative: str, kind: watch.Kind, now: u64) {
+    if relative.is_empty() || relative == "." {
+        q.overflow(now)
+        return
+    }
+    let path = bloodcodegraph.project.normalize_path(relative)
+    if path.starts_with("/") || std.path.has_win_prefix(path) || path.starts_with("..") { return }
+    let parts = path.split("/")
+    if parts.contains("..") || parts.contains(".") || parts[0] == ".git" ||
+        bloodcodegraph.project.is_data_dir(parts[0], q.data) ||
+        bloodcodegraph.project.in_submodule(q.submodules, path) { return }
+
+    // The previous matcher may itself be invalidated by this notification.
+    let leaf = parts[parts.len()-1]
+    if leaf == ".gitignore" || leaf == ".gitmodules" {
+        q.pending.full_scan = true
+        if leaf == ".gitignore" { q.pending.refresh_ignore = true }
+        else { q.pending.refresh_submodules = true }
+        q.schedule(now)
+        return
+    }
+    // Unlike a tree walk, a notification has not passed through its parent filters.
+    let end: u64 = 0
+    for i in 0..(parts.len()-1) {
+        end += parts[i].len()
+        if bloodcodegraph.project.default_ignore_dir(parts[i]) || q.rules.ignored(path[0..end], .Dir) { return }
+        end += 1
+    }
+    if q.rules.ignored(path, .File) || (kind == .Delete &&
+        (q.rules.ignored(path, .Dir) || bloodcodegraph.project.default_ignore_dir(leaf))) { return }
+    if module_config(path) {
+        q.pending.full_scan = true
+    } else {
+        if kind != .Delete && !bloodcodegraph.extract.is_source_file(path) { return }
+        let first = if q.pending.paths.lookup(path) is .Some(prev) { prev.first_seen_ms } else { now }
+        q.pending.paths.insert(path.clone(), PendingPath { kind, first_seen_ms: first, last_seen_ms: now })
+    }
+    q.schedule(now)
+}
