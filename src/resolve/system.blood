@@ -1,0 +1,457 @@
+namespace bloodcodegraph.resolve
+
+priv fn system_mapping(local: str, exported: str, source: str) -> ImportMapping {
+    ImportMapping { local_name: local.clone(), exported_name: exported.clone(), source: source.clone(),
+        is_default: false, is_namespace: exported == "*" }
+}
+
+priv fn rust_join(prefix: str, tail: str) -> str {
+    if prefix.is_empty() { return tail.clone() }
+    if tail.is_empty() || tail == "self" { return prefix.clone() }
+    "${prefix}::$tail"
+}
+
+priv fn rust_use_items(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node, prefix: str,
+    mut out: Vec<ImportMapping>, depth: u64) needs { bloodcodegraph.syntax.TreeSitter } {
+    if depth > 128 { return }
+    let kind = tree.kind(node)
+    if kind == "scoped_use_list" {
+        let path = tree.field(node, "path") ?? return
+        let items = tree.field(node, "list") ?? return
+        rust_use_items(tree, items, rust_join(prefix, tree.text(path)), mut out, depth + 1)
+        return
+    }
+    if kind == "use_list" {
+        for i in 0..tree.named_child_count(node) {
+            let child = tree.named_child(node, i) ?? continue
+            rust_use_items(tree, child, prefix, mut out, depth + 1)
+        }
+        return
+    }
+    if kind == "line_comment" || kind == "block_comment" { return }
+    let path = rust_join(prefix, tree.text(tree.field(node, "path") ?? node)).replace(" ", "")
+    let cut = std.text.rfind(path, "::") ?? return
+    let source = path[0..cut].clone()
+    let leaf = path[cut + 2..path.len()].clone()
+    let local = leaf.clone()
+    if tree.field(node, "alias") is .Some(alias) { local = tree.text(alias) }
+    if leaf == "*" {
+        let parts = source.split("::")
+        local = parts[parts.len() - 1].clone()
+    }
+    out.push(system_mapping(local, leaf, source))
+}
+
+pub fn system_imports(source: str, lang: bloodcodegraph.model.Language) -> Vec<ImportMapping>
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    let key = match lang { .Rust => "rust", .Go => "go", .C => "c", .Cpp => "cpp", _ => return [] }
+    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return [] }
+    defer parser.close()
+    let tree = parser.parse(key, source, 0) catch { _ => return [] }
+    defer tree.close()
+    let out: Vec<ImportMapping> = []
+    let stack: Vec<bloodcodegraph.syntax.Node> = [tree.root()]
+    while !stack.is_empty() {
+        let node = stack.pop() ?? break
+        let kind = tree.kind(node)
+        if kind == "use_declaration" {
+            let arg = tree.field(node, "argument") ?? continue
+            rust_use_items(tree, arg, "", mut out, 0)
+        } else if kind == "import_spec" || kind == "preproc_include" {
+            let part = tree.field(node, "path") ?? continue
+            let raw = tree.text(part)
+            if raw.len() <= 2 || !(raw.starts_with("\"") || raw.starts_with("<") || raw.starts_with("`")) { continue }
+            let spec = raw[1..raw.len() - 1].clone()
+            let local = std.path.file_name(spec) ?? continue
+            if lang == .Go {
+                if tree.field(node, "name") is .Some(alias) { local = tree.text(alias) }
+            } else if (try std.text.rfind(local, ".")) is .Ok(i) { local = local[0..i].clone() }
+            out.push(system_mapping(local, "*", spec))
+        } else {
+            let i = tree.named_child_count(node)
+            while i > 0 {
+                i -= 1
+                if tree.named_child(node, i) is .Some(child) { stack.push(child) }
+            }
+        }
+    }
+    move out
+}
+
+priv fn system_join(dir: str, name: str) -> str {
+    if dir.is_empty() { return name.clone() }
+    "$dir/$name"
+}
+
+priv fn crate_entry(maps: ModuleMaps, dir: str) -> Option<str> {
+    for entry in ["lib.rs", "main.rs"] {
+        let file = system_join(dir, entry)
+        if maps.files.contains(file) { return .Some(file.clone()) }
+    }
+    .None
+}
+
+priv fn rust_under(maps: ModuleMaps, base: str, parts: Vec<str>, start: u64) -> Option<str> {
+    let dir = base.clone()
+    let file = ""
+    for i in start..parts.len() {
+        dir = system_join(dir, parts[i])
+        file = "$dir.rs"
+        if !maps.files.contains(file) { file = "$dir/mod.rs" }
+        if !maps.files.contains(file) { return .None }
+    }
+    if file.is_empty() { return .None }
+    .Some(file.clone())
+}
+
+pub fn ModuleMaps.rust_module(maps: ModuleMaps, from: str, spec: str) -> Option<str> {
+    if spec.is_empty() || spec.contains("/") || spec.contains("\\") || spec.contains(".") { return .None }
+    let parts = spec.split("::")
+    for segment in parts { if segment.is_empty() { return .None } }
+    let dir = std.path.parent(from) ?? ""
+    let root = dir.clone()
+    while !root.is_empty() && crate_entry(maps, root) is .None {
+        let parent = std.path.parent(root) ?? ""
+        if parent == root { return .None }
+        root = parent.clone()
+    }
+    let entry = crate_entry(maps, root)
+    let name = std.path.file_name(from) ?? return .None
+    if name != "lib.rs" && name != "main.rs" && name != "mod.rs" && name.ends_with(".rs") {
+        dir = system_join(dir, name[0..name.len() - 3].clone())
+    }
+    if parts[0] == "crate" {
+        if parts.len() == 1 || entry is .None { return entry.clone() }
+        return rust_under(maps, root, parts, 1)
+    }
+    if parts[0] == "self" || parts[0] == "super" {
+        let i: u64 = 0
+        if parts[0] == "self" { i = 1 }
+        while i < parts.len() && parts[i] == "super" {
+            if dir == root { return .None }
+            dir = std.path.parent(dir) ?? ""
+            i += 1
+        }
+        if i == parts.len() {
+            if dir == root { return entry.clone() }
+            if maps.files.contains("$dir.rs") { return .Some("$dir.rs") }
+            if maps.files.contains("$dir/mod.rs") { return .Some("$dir/mod.rs") }
+            return .None
+        }
+        return rust_under(maps, dir, parts, i)
+    }
+    if rust_under(maps, dir, parts, 0) is .Some(file) { return .Some(file.clone()) }
+    if entry is .Some(_) && rust_under(maps, root, parts, 0) is .Some(file) { return .Some(file.clone()) }
+    let member = maps.crates.get_view(parts[0]) ?? return .None
+    let base = "${member.dir}/src"
+    if !maps.files.contains("$base/lib.rs") { return .None }
+    if parts.len() == 1 { return .Some("$base/lib.rs") }
+    rust_under(maps, base, parts, 1)
+}
+
+// Standard headers from the 2.9.13 import path filter.
+priv fn standard_header(name: str) -> bool {
+    match name {
+        "assert.h" | "complex.h" | "ctype.h" | "errno.h" | "fenv.h" | "float.h" | "inttypes.h" |
+        "iso646.h" | "limits.h" | "locale.h" | "math.h" | "setjmp.h" | "signal.h" | "stdalign.h" |
+        "stdarg.h" | "stdatomic.h" | "stdbool.h" | "stddef.h" | "stdint.h" | "stdio.h" | "stdlib.h" |
+        "stdnoreturn.h" | "string.h" | "tgmath.h" | "threads.h" | "time.h" | "uchar.h" | "wchar.h" |
+        "wctype.h" | "cassert" | "ccomplex" | "cctype" | "cerrno" | "cfenv" | "cfloat" |
+        "cinttypes" | "ciso646" | "climits" | "clocale" | "cmath" | "csetjmp" | "csignal" |
+        "cstdalign" | "cstdarg" | "cstdbool" | "cstddef" | "cstdint" | "cstdio" | "cstdlib" |
+        "cstring" | "ctgmath" | "ctime" | "cuchar" | "cwchar" | "cwctype" | "algorithm" |
+        "any" | "array" | "atomic" | "barrier" | "bit" | "bitset" | "charconv" |
+        "chrono" | "codecvt" | "compare" | "complex" | "concepts" | "condition_variable" | "coroutine" |
+        "deque" | "exception" | "execution" | "expected" | "filesystem" | "format" | "forward_list" |
+        "fstream" | "functional" | "future" | "generator" | "initializer_list" | "iomanip" | "ios" |
+        "iosfwd" | "iostream" | "istream" | "iterator" | "latch" | "limits" | "list" |
+        "locale" | "map" | "mdspan" | "memory" | "memory_resource" | "mutex" | "new" |
+        "numbers" | "numeric" | "optional" | "ostream" | "print" | "queue" | "random" |
+        "ranges" | "ratio" | "regex" | "scoped_allocator" | "semaphore" | "set" | "shared_mutex" |
+        "source_location" | "span" | "spanstream" | "sstream" | "stack" | "stacktrace" | "stdexcept" |
+        "stdfloat" | "stop_token" | "streambuf" | "string" | "string_view" | "strstream" | "syncstream" |
+        "system_error" | "thread" | "tuple" | "type_traits" | "typeindex" | "typeinfo" | "unordered_map" |
+        "unordered_set" | "utility" | "valarray" | "variant" | "vector" | "version" => true,
+        _ => false
+    }
+}
+
+priv fn compile_words(command: str) -> Vec<str> {
+    let args: Vec<str> = []
+    let word = ""
+    let quote: u8 = 0
+    let start: u64 = 0
+    for i in 0..command.len() {
+        let b = command.byte(i)
+        if quote != 0 && b != quote { continue }
+        if b == '"' || b == 39 {
+            word.push(command[start..i])
+            quote = if quote == 0 { b } else { 0 }
+            start = i + 1
+        } else if b == ' ' || b == '\t' || b == '\n' {
+            word.push(command[start..i])
+            if !word.is_empty() { args.push(word.clone()) }
+            word = ""
+            start = i + 1
+        }
+    }
+    word.push(command[start..command.len()])
+    if !word.is_empty() { args.push(word.clone()) }
+    move args
+}
+
+priv fn compile_dirs(raw: str, root: str) -> Option<Vec<str>> {
+    let doc = std.json.Value.parse(raw) ?? return .None
+    let .List { items } = doc else { return .None }
+    let dirs: Vec<str> = []
+    for i in 0..items.len() {
+        let entry = items.get(i)
+        let base = (entry.get("directory") ?? std.json.Value.Null).as_str() ?? root.clone()
+        let args: Vec<str> = []
+        let array = entry.get("arguments") ?? std.json.Value.Null
+        if array is .List { items: words } {
+            for j in 0..words.len() {
+                if words.get(j).as_str() is .Some(arg) { args.push(arg.clone()) }
+            }
+        } else { args = compile_words((entry.get("command") ?? continue).as_str() ?? continue) }
+        let j: u64 = 0
+        while j < args.len() {
+            let arg = args[j].clone()
+            j += 1
+            let dir = ""
+            if arg == "-I" || arg == "-isystem" {
+                if j == args.len() { break }
+                dir = args[j].clone()
+                j += 1
+            } else if arg.starts_with("-I") { dir = arg[2..arg.len()].clone() }
+            else { continue }
+            let abs = std.path.normalize(if std.path.is_abs_in(std.path.host_flavor(), dir) {
+                dir.clone()
+            } else { std.path.join(base, dir) })
+            let rel = if std.path.is_abs_in(std.path.host_flavor(), abs) { std.path.relative(root, abs) } else { abs.clone() }
+            if rel == "." || rel.is_empty() || rel.starts_with("..") || dirs.contains(rel) { continue }
+            dirs.push(rel.clone())
+        }
+    }
+    .Some(move dirs)
+}
+
+pub fn ModuleMaps.include_dirs(maps: ModuleMaps, mut ctx: ResolutionContext) -> Vec<str> needs { std.sys.Fs } {
+    for dir in ["", "build", "cmake-build-debug", "cmake-build-release", "out"] {
+        if ctx.read_file(system_join(dir, "compile_commands.json")) is .Some(raw) {
+            if compile_dirs(raw, maps.root) is .Some(dirs) { return dirs.clone() }
+            break
+        }
+    }
+    let out: Vec<str> = []
+    for file in maps.files.items_view() {
+        let parts = file.split("/")
+        if parts.len() < 2 || out.contains(parts[0]) { continue }
+        let dir = std.text.ascii_lower_str(parts[0])
+        let leaf = std.text.ascii_lower_str(parts[1])
+        if dir == "include" || dir == "src" || dir == "lib" || dir == "api" || dir == "inc" ||
+            (parts.len() == 2 && (leaf.ends_with(".h") || leaf.ends_with(".hpp") || leaf.ends_with(".hh") ||
+                leaf.ends_with(".hxx") || leaf.ends_with(".cuh"))) { out.push(parts[0].clone()) }
+    }
+    out.sort()
+    move out
+}
+
+pub fn ModuleMaps.c_include(maps: ModuleMaps, from: str, spec: str, lang: bloodcodegraph.model.Language,
+    dirs: Vec<str>) -> Option<str> {
+    let name = bloodcodegraph.project.normalize_path(spec)
+    if name.is_empty() || name.starts_with("/") || name.contains(":") || standard_header(name) ||
+        (name.ends_with(".h") && standard_header(name[0..name.len() - 2])) { return .None }
+    let bases: Vec<str> = [std.path.parent(from) ?? ""]
+    if !name.starts_with(".") {
+        for dir in dirs { bases.push(dir.clone()) }
+    }
+    // An extensionless include may name a header in a later directory.
+    // Search all header candidates before considering source files.
+    let paths: Vec<str> = []
+    for base in bases {
+        let path = std.path.normalize(system_join(base, name))
+        if path.starts_with("../") || path == ".." { continue }
+        paths.push(path.clone())
+    }
+    let headers: Vec<str> = if lang == .C { ["", ".h"] } else { ["", ".h", ".hpp", ".hxx", ".hh"] }
+    let sources: Vec<str> = if lang == .C { [".c"] } else { [".cpp", ".cc", ".cxx"] }
+    for extensions in [headers, sources] {
+        for path in paths {
+            for ext in extensions {
+                if maps.files.contains("$path$ext") { return .Some("$path$ext") }
+            }
+        }
+    }
+    .None
+}
+
+pub fn ModuleMaps.c_implementations(maps: ModuleMaps, header: str) -> Vec<str> {
+    if !maps.files.contains(header) { return [] }
+    let dot = std.text.rfind(header, ".") ?? return []
+    let ext = header[dot..header.len()]
+    if ext != ".h" && ext != ".hpp" && ext != ".hxx" && ext != ".hh" { return [] }
+    let stem = header[0..dot].clone()
+    let stems: Vec<str> = [stem.clone()]
+    if stem.starts_with("include/") { stems.push("src/${stem[8..stem.len()]}") }
+    let out: Vec<str> = []
+    for base in stems {
+        for suffix in [".c", ".cpp", ".cc", ".cxx"] { add_indexed(maps, mut out, "$base$suffix") }
+    }
+    move out
+}
+
+// Preserve file dependencies even when the imported symbol does not exist.
+pub fn ModuleMaps.system_files(maps: ModuleMaps, from: str, imp: ImportMapping,
+    lang: bloodcodegraph.model.Language, dirs: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    match lang {
+        .Rust => {
+            if !imp.is_namespace {
+                if maps.rust_module(from, rust_join(imp.source, imp.exported_name)) is .Some(file) {
+                    return [file.clone()]
+                }
+            }
+            if maps.rust_module(from, imp.source) is .Some(file) { out.push(file.clone()) }
+        },
+        .Go => {
+            let dir = maps.resolve_go(imp.source) ?? return []
+            for file in maps.files.items_view() {
+                if file.ends_with(".go") && (std.path.parent(file) ?? "") == dir { out.push(file.clone()) }
+            }
+            out.sort()
+        },
+        .C | .Cpp => {
+            if maps.c_include(from, imp.source, lang, dirs) is .Some(file) { out.push(file.clone()) }
+        },
+        _ => ()
+    }
+    move out
+}
+
+priv fn system_hit(r: UnresolvedRef, id: str) -> Option<ResolvedRef> {
+    .Some(ResolvedRef { original: r.clone(), target_node_id: id.clone(), confidence: 0.9, resolved_by: .Import })
+}
+
+// Repeated #[cfg] declarations with #[path] alternatives are intentionally
+// unresolved when a branch is missing or more than one branch exports the name.
+priv fn rust_choices(maps: ModuleMaps, from: str, spec: str, mut ctx: ResolutionContext)
+    -> Option<Vec<str>> needs { std.sys.Fs, bloodcodegraph.syntax.TreeSitter } {
+    let file = from.clone()
+    let module_name = spec.clone()
+    if (try std.text.rfind(spec, "::")) is .Ok(i) {
+        let parent = spec[0..i].clone()
+        if parent != "self" { file = maps.rust_module(from, parent) ?? return .None }
+        module_name = spec[i + 2..spec.len()].clone()
+    }
+    if !maps.files.contains(file) { return .None }
+    let raw = ctx.read_file(file) ?? return .None
+    if !raw.contains("#[path") || !raw.contains("#[cfg(") { return .None }
+    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return .None }
+    defer parser.close()
+    let tree = parser.parse("rust", raw, 0) catch { _ => return .None }
+    defer tree.close()
+    let choices: Vec<str> = []
+    let count: u64 = 0
+    let cfg = false
+    let conditional = false
+    let path = ""
+    for i in 0..tree.named_child_count(tree.root()) {
+        let n = tree.named_child(tree.root(), i) ?? continue
+        if tree.kind(n) == "attribute_item" {
+            let attr = tree.text(n)
+            if attr.starts_with("#[cfg(") { cfg = true }
+            if attr.contains("cfg_attr") { conditional = true }
+            if attr.starts_with("#[path") {
+                let fields = attr.split("\"")
+                if fields.len() >= 3 { path = fields[1].clone() }
+            }
+            continue
+        }
+        if tree.kind(n) == "mod_item" && tree.field(n, "name") is .Some(key) && tree.text(key) == module_name {
+            if !cfg || conditional || path.is_empty() { return .None }
+            if path.starts_with("/") || path.contains("\\") { return .Some([]) }
+            let target = std.path.normalize(system_join(std.path.parent(file) ?? "", path))
+            if !maps.files.contains(target) { return .Some([]) }
+            add_indexed(maps, mut choices, target)
+            count += 1
+        }
+        cfg = false
+        conditional = false
+        path = ""
+    }
+    if count < 2 { return .None }
+    .Some(move choices)
+}
+
+priv fn rust_symbol(maps: ModuleMaps, r: UnresolvedRef, path: str, mut ctx: ResolutionContext)
+    -> Option<ResolvedRef> needs { bloodcodegraph.db.Sqlite, std.sys.Fs, bloodcodegraph.syntax.TreeSitter } fails { bloodcodegraph.db.SqlError } {
+    let cut = std.text.rfind(path, "::") ?? return .None
+    let spec = path[0..cut].clone()
+    let leaf = path[cut + 2..path.len()].clone()
+    if rust_choices(maps, r.file_path, spec, mut ctx) is .Some(choices) {
+        let hit: Option<ResolvedRef> = .None
+        for choice in choices {
+            for node in ctx.get_nodes_in_file(choice)? {
+                if node.name != leaf || node.kind == .File || node.language != .Rust { continue }
+                if hit is .Some(_) { return .None }
+                hit = system_hit(r, node.id)
+            }
+        }
+        return move hit
+    }
+    let file = maps.rust_module(r.file_path, spec) ?? return .None
+    for node in ctx.get_nodes_in_file(file)? {
+        if node.name != leaf || node.language != .Rust { continue }
+        match node.kind {
+            .Function | .Struct | .Enum | .Trait | .TypeAlias | .Constant | .Method | .Class | .Interface =>
+                return system_hit(r, node.id),
+            _ => ()
+        }
+    }
+    .None
+}
+
+pub fn ModuleMaps.system_symbol(maps: ModuleMaps, r: UnresolvedRef, imports: Vec<ImportMapping>,
+    dirs: Vec<str>, mut ctx: ResolutionContext) -> Option<ResolvedRef>
+    needs { bloodcodegraph.db.Sqlite, std.sys.Fs, bloodcodegraph.syntax.TreeSitter } fails { bloodcodegraph.db.SqlError } {
+    let name = r.reference_name
+    if r.language == .Rust {
+        for imp in imports {
+            if imp.is_namespace && imp.exported_name != "*" { continue }
+            let base = if imp.is_namespace { imp.source.clone() } else { rust_join(imp.source, imp.exported_name) }
+            if name == imp.local_name && !imp.is_namespace { return rust_symbol(maps, r, base, mut ctx)? }
+            if name.starts_with("${imp.local_name}::") {
+                return rust_symbol(maps, r, rust_join(base, name[imp.local_name.len() + 2..name.len()].clone()), mut ctx)?
+            }
+        }
+        return rust_symbol(maps, r, name, mut ctx)?
+    }
+    if r.language == .Go {
+        let dot = name.find(".") ?? return .None
+        if dot == 0 || dot + 1 == name.len() { return .None }
+        for imp in imports {
+            if imp.local_name != name[0..dot] || imp.local_name == "_" { continue }
+            let dir = maps.resolve_go(imp.source) ?? continue
+            for node in ctx.get_nodes_by_name(name[dot + 1..name.len()].clone())? {
+                if node.language != .Go || !(node.is_exported is .Some(true)) { continue }
+                let path = bloodcodegraph.project.normalize_path(node.file_path)
+                if maps.files.contains(path) && (std.path.parent(path) ?? "") == dir { return system_hit(r, node.id) }
+            }
+        }
+    }
+    if r.language == .C || r.language == .Cpp {
+        for imp in imports {
+            let file = maps.c_include(r.file_path, imp.source, r.language, dirs) ?? continue
+            let files: Vec<str> = [file.clone()]
+            for source in maps.c_implementations(file) { files.push(source.clone()) }
+            for path in files {
+                for node in ctx.get_nodes_in_file(path)? {
+                    if node.name == name && node.kind != .File && node.kind != .Import &&
+                        (node.language == .C || node.language == .Cpp) { return system_hit(r, node.id) }
+                }
+            }
+        }
+    }
+    .None
+}

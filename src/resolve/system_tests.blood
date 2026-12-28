@@ -1,0 +1,148 @@
+namespace bloodcodegraph.resolve
+
+priv fn system_call(file: str, name: str, lang: bloodcodegraph.model.Language) -> UnresolvedRef {
+    UnresolvedRef { from_node_id: "caller", reference_name: name.clone(), reference_kind: .Calls,
+        line: 3, column: 5, file_path: file.clone(), language: lang }
+}
+
+test "Rust use groups, module hierarchy and workspace roots stay inside the indexed crate" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        std.sys.write_text("$root/Cargo.toml", "[workspace]\nmembers = [\"lib\"]")?
+        for path in ["src/lib.rs", "src/linux.rs", "src/mac.rs", "src/http/mod.rs", "src/http/users.rs", "src/http/users/detail.rs", "src/users.rs", "src/missing/users.rs",
+            "lib/src/lib.rs", "lib/src/users.rs"] {
+            std.sys.Fs.make_dir_all("$root/${std.path.parent(path) ?? ""}")?
+            let source = if path == "src/lib.rs" {
+                "#[cfg(unix)]\n#[path = \"linux.rs\"] mod platform;\n#[cfg(windows)]\n#[path = \"mac.rs\"] mod platform;"
+            } else if path == "src/linux.rs" { "pub fn run() {} pub fn unique() {}" } else { "pub fn run() {}" }
+            std.sys.write_text("$root/$path", source)?
+            db.upsert_file(bloodcodegraph.model.FileRecord { path: path.clone(), content_hash: "x", language: .Rust,
+                size: 0, modified_at: 1, indexed_at: 1, node_count: 0 })?
+            for node in bloodcodegraph.extract.extract_rust(path, source).nodes { db.insert_node(node)? }
+        }
+        std.sys.write_text("$root/lib/Cargo.toml", "[package]\nname = \"my-lib\"")?
+        std.sys.write_text("$root/src/missing.rs", "")?
+        let ctx = ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let maps = load_module_maps(mut ctx)?
+        let file = "src/http/mod.rs"
+        let imports = system_imports("pub use my_lib::{users::{self as api, run as start}};", .Rust)
+        assert imports.len() == 2
+        let wild = system_imports("use crate::http::users::*;", .Rust)
+        assert wild.len() == 1 && wild[0].is_namespace && wild[0].source == "crate::http::users"
+        assert maps.system_files(file, wild[0], .Rust, []) == ["src/http/users.rs"]
+        assert maps.rust_module("src/http/users.rs", "self::detail") is .Some("src/http/users/detail.rs")
+        assert maps.rust_module("src/http/users/detail.rs", "super::super::users") is .Some("src/http/users.rs")
+        assert maps.rust_module(file, "self::users") is .Some("src/http/users.rs")
+        assert maps.rust_module(file, "super::users") is .Some("src/users.rs")
+        assert maps.rust_module(file, "crate::http::users") is .Some("src/http/users.rs")
+        assert maps.rust_module(file, "crate::missing::users") is .None
+        assert maps.rust_module(file, "super::super::lib::src::users") is .None
+        assert maps.system_files(file, imports[1], .Rust, []) == ["lib/src/users.rs"]
+        assert maps.system_symbol(system_call(file, "crate::platform::run", .Rust), [], [], mut ctx)? is .None
+        let unique = maps.system_symbol(system_call(file, "crate::platform::unique", .Rust), [], [], mut ctx)? ?? fail std.sys.io(.Invalid, "missing cfg")
+        assert (ctx.get_node_by_id(unique.target_node_id)? ?? fail std.sys.io(.Invalid, "missing node")).file_path == "src/linux.rs"
+        for name in ["start", "api::run", "users::run", "crate::users::run"] {
+            let hit = maps.system_symbol(system_call(file, name, .Rust), imports, [], mut ctx)? ?? fail std.sys.io(.Invalid, "missing $name")
+            let target = ctx.get_node_by_id(hit.target_node_id)? ?? fail std.sys.io(.Invalid, "missing node")
+            assert hit.confidence == 0.9 && hit.resolved_by == .Import
+            let expected = if name == "users::run" { "src/http/users.rs" } else if name == "crate::users::run" { "src/users.rs" } else { "lib/src/users.rs" }
+            assert target.file_path == expected && target.name == "run"
+        }
+    }
+}
+
+test "Go aliases only expose exported symbols in the exact module package" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        std.sys.write_text("$root/go.mod", "module example.org/app")?
+        for path in ["pkg/a.go", "pkg/b.go", "other/b.go"] {
+            std.sys.Fs.make_dir_all("$root/${std.path.parent(path) ?? ""}")?
+            let source = if path == "pkg/a.go" { "package pkg\nfunc hidden() {}" } else { "package pkg\nfunc Run() {}" }
+            std.sys.write_text("$root/$path", source)?
+            db.upsert_file(bloodcodegraph.model.FileRecord { path: path.clone(), content_hash: "x", language: .Go,
+                size: 0, modified_at: 1, indexed_at: 1, node_count: 0 })?
+            for node in bloodcodegraph.extract.extract_go(path, source).nodes { db.insert_node(node)? }
+        }
+        let ctx = ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let maps = load_module_maps(mut ctx)?
+        let imports = system_imports("package main\nimport (\np \"example.org/app/pkg\"\nx \"example.org/app2/pkg\"\n)", .Go)
+        assert imports.len() == 2
+        assert maps.system_files("main.go", imports[0], .Go, []) == ["pkg/a.go", "pkg/b.go"]
+        let plain = system_imports("package main\nimport \"example.org/app/pkg\"", .Go)
+        assert plain.len() == 1 && plain[0].local_name == "pkg"
+        assert maps.system_symbol(system_call("main.go", "pkg.Run", .Go), plain, [], mut ctx)? is .Some(_)
+        let hit = maps.system_symbol(system_call("main.go", "p.Run", .Go), imports, [], mut ctx)? ?? fail std.sys.io(.Invalid, "missing Go")
+        assert (ctx.get_node_by_id(hit.target_node_id)? ?? fail std.sys.io(.Invalid, "missing node")).file_path == "pkg/b.go"
+        for name in ["x.Run", "pkg.Run", "p.hidden"] {
+            assert maps.system_symbol(system_call("main.go", name, .Go), imports, [], mut ctx)? is .None
+        }
+    }
+}
+
+test "C includes prefer siblings, respect compile flags and map implementations without basename scans" {
+    provide { std.sys.Host, bloodcodegraph.syntax.TreeSitter, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let maps = ModuleMaps { root: tmp.path() }
+        for path in ["src/a.h", "include/a.h", "include/b.hpp", "src/b.cpp", "else/b.cpp", "src/stdio.h", "include/vector.hpp", "else/private.h"] {
+            let _ = maps.files.insert(path.clone())
+        }
+        let db = bloodcodegraph.db.open_graph(tmp.path(), "")?
+        let ctx = ResolutionContext.new(tmp.path(), move db)
+        defer ctx.close()
+        assert maps.include_dirs(mut ctx).contains("include")
+        std.sys.write_text("${tmp.path()}/compile_commands.json", r#"[{"command":"cc -Iinclude -isystem /usr/include"},{"arguments":["cc","-I","../outside"]}]"#)?
+        ctx.clear_caches()
+        let dirs = maps.include_dirs(mut ctx)
+        assert dirs == ["include"]
+        let imports = system_imports("#include <vector>\n#include \"a.h\"\n#include \"b.hpp\"\n", .Cpp)
+        assert imports.len() == 3 && imports[2].local_name == "b"
+        assert maps.system_files("src/m.cpp", imports[2], .Cpp, dirs) == ["include/b.hpp"]
+        assert maps.c_implementations("include/b.h").is_empty()
+        assert maps.c_implementations("include/b.hpp") == ["src/b.cpp"]
+        assert maps.c_include("src/m.c", "a.h", .C, dirs) is .Some("src/a.h")
+        assert maps.c_include("src/m.c", "../include/a.h", .C, dirs) is .Some("include/a.h")
+        assert maps.c_include("src/m.cpp", "b", .Cpp, dirs) is .Some("include/b.hpp")
+        for name in ["stdio.h", "vector", "private.h", "../../src/a.h"] {
+            assert maps.c_include("src/m.cpp", name, .Cpp, dirs) is .None
+        }
+    }
+}
+
+test "C++ dependency keeps the header and resolves the call in its matching source" {
+    provide { std.sys.Host, bloodcodegraph.syntax.TreeSitter, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let source = "#include \"../include/net/api.hpp\"\nint main() { return run(); }"
+        for path in ["src/main.cpp", "include/net/api.hpp", "src/net/api.cpp", "other/api.cpp"] {
+            std.sys.Fs.make_dir_all("$root/${std.path.parent(path) ?? ""}")?
+            let code = if path == "src/main.cpp" { source.clone() } else if path.ends_with(".hpp") { "int run();" } else { "int run() { return 1; }" }
+            std.sys.write_text("$root/$path", code)?
+            let result = bloodcodegraph.extract.extract_cxx(path, code, .Cpp)
+            db.upsert_file(bloodcodegraph.model.FileRecord { path: path.clone(), content_hash: "x", language: .Cpp,
+                size: code.len(), modified_at: 1, indexed_at: 1, node_count: result.nodes.len() })?
+            for node in result.nodes { db.insert_node(node)? }
+        }
+        let ctx = ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let maps = load_module_maps(mut ctx)?
+        let imports = system_imports(source, .Cpp)
+        let dirs = maps.include_dirs(mut ctx)
+        assert maps.system_files("src/main.cpp", imports[0], .Cpp, dirs) == ["include/net/api.hpp"]
+        let hit = maps.system_symbol(system_call("src/main.cpp", "run", .Cpp), imports, dirs, mut ctx)? ?? fail std.sys.io(.Invalid, "missing implementation")
+        assert (ctx.get_node_by_id(hit.target_node_id)? ?? fail std.sys.io(.Invalid, "missing node")).file_path == "src/net/api.cpp"
+    }
+}
