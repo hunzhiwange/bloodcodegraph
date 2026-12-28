@@ -1,0 +1,295 @@
+namespace bloodcodegraph.install
+
+pub struct ChatTarget {
+    id: TargetId
+    loc: Location
+    base: str
+    dir: str
+    legacy_project: bool
+}
+
+pub fn chat_target(id: TargetId, loc: Location, home: str, cwd: str) -> ChatTarget fails { std.sys.IoError } {
+    let base = if loc == .Global { home.clone() } else { cwd.clone() }
+    let name = match id {
+        .Claude => ".claude",
+        .Gemini | .Antigravity => ".gemini",
+        .Kiro => ".kiro",
+        _ => fail std.sys.io(.Invalid, id.key()),
+    }
+    let dir = std.path.join(base, name)
+    // In HOME itself the legacy project path is the active global config.
+    let legacy_project = loc == .Local && id == .Claude && std.path.normalize(home) != std.path.normalize(cwd)
+    ChatTarget { id, loc, base, dir, legacy_project }
+}
+
+priv fn gravity_file(dir: str, folder: str) -> str {
+    std.path.join(std.path.join(dir, folder), "mcp_config.json")
+}
+
+pub fn ChatTarget.describe_paths(t: ChatTarget) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !t.id.supports_location(t.loc) { return [] }
+    match t.id {
+        .Claude => [
+            std.path.join(t.base, if t.loc == .Global { ".claude.json" } else { ".mcp.json" }),
+            std.path.join(t.dir, "settings.json"), std.path.join(t.dir, "CLAUDE.md"),
+        ],
+        .Gemini => [std.path.join(t.dir, "settings.json"),
+            std.path.join(if t.loc == .Global { t.dir.clone() } else { t.base.clone() }, "GEMINI.md")],
+        .Kiro => [std.path.join(std.path.join(t.dir, "settings"), "mcp.json"),
+            std.path.join(std.path.join(t.dir, "steering"), "bloodcodegraph.md")],
+        .Antigravity => {
+            let unified = gravity_file(t.dir, "config")
+            let marker = std.path.join(std.path.join(t.dir, "config"), ".migrated")
+            if std.sys.Fs.exists(marker)? || std.sys.Fs.exists(unified)? { [unified] }
+            else { [gravity_file(t.dir, "antigravity")] }
+        },
+        _ => fail std.sys.io(.Invalid, t.id.key()),
+    }
+}
+
+pub fn ChatTarget.detect(t: ChatTarget) -> DetectionResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    let paths = t.describe_paths()?
+    if paths.is_empty() { return DetectionResult {} }
+    let installed = if t.id == .Antigravity {
+        std.sys.Fs.exists(std.path.join(t.dir, "config"))? || std.sys.Fs.exists(std.path.join(t.dir, "antigravity"))?
+    } else { std.sys.Fs.exists(t.dir)? || std.sys.Fs.exists(paths[0])? }
+    DetectionResult { installed, already_configured: has_mcp_server(paths[0], "mcpServers")?, config_path: .Some(paths[0].clone()) }
+}
+
+priv fn chat_entry(id: TargetId) -> std.json.Value {
+    if id == .Antigravity {
+        return std.json.Value.parse(r#"{"command":"bloodcodegraph","args":["serve","--mcp"]}"#) ?? .Null
+    }
+    mcp_server_value()
+}
+
+pub fn ChatTarget.print_config(t: ChatTarget) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let paths = t.describe_paths()?
+    if paths.is_empty() { return "# Antigravity IDE has no project-local config - use --location=global.\n" }
+    let snippet = mcp_json_snippet("mcpServers", chat_entry(t.id))
+    "# Add to ${paths[0]}\n\n$snippet\n"
+}
+
+pub fn ChatTarget.install(t: ChatTarget, opts: InstallOptions) -> WriteResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    edit_chat(t, false, opts.auto_allow)?
+}
+
+pub fn ChatTarget.uninstall(t: ChatTarget) -> WriteResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    edit_chat(t, true, false)?
+}
+
+priv fn edit_chat(t: ChatTarget, removing: bool, allow: bool) -> WriteResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    let paths = t.describe_paths()?
+    let result = WriteResult {}
+    if paths.is_empty() {
+        if !removing { result.notes = .Some(["Antigravity IDE has no project-local config - re-run with --location=global."]) }
+        return result
+    }
+    result.files.push(if removing { remove_mcp_server(paths[0], "mcpServers")? }
+        else { write_chat_server(paths[0], t.id)? })
+    if t.id == .Antigravity {
+        let legacy = gravity_file(t.dir, "antigravity")
+        if paths[0] != legacy {
+            let cleanup = remove_mcp_server(legacy, "mcpServers")?
+            if cleanup.action == .Removed { result.files.push(move cleanup) }
+        }
+        if !removing { result.notes = .Some(["Restart Antigravity for MCP changes to take effect."]) }
+    } else if t.id == .Kiro {
+        if std.sys.Fs.exists(paths[1])? {
+            if std.sys.Fs.stat(paths[1])?.kind != .File { fail std.sys.io(.Invalid, paths[1]) }
+            std.sys.Fs.remove(paths[1])?
+            result.files.push(FileWrite { path: paths[1].clone(), action: .Removed })
+        } else if removing { result.files.push(FileWrite { path: paths[1].clone(), action: .NotFound }) }
+        if !removing {
+            result.notes = .Some(["Restart Kiro for MCP changes to take effect.",
+                "Kiro IDE: also enable MCP in Settings (search \"MCP\" -> \"Enabled\"). Kiro CLI users can skip this step."])
+        }
+    } else {
+        if t.id == .Claude {
+            if t.legacy_project {
+                let legacy = std.path.join(t.base, ".claude.json")
+                let cleanup = remove_mcp_server(legacy, "mcpServers")?
+                if cleanup.action == .Removed {
+                    let text = read_config(legacy)? ?? ""
+                    if !text.contains("/") && parse_jsonc(text)?.encode() == "{}" { std.sys.Fs.remove(legacy)? }
+                    result.files.push(move cleanup)
+                }
+            }
+            edit_claude_settings(paths[1], removing, allow, mut result)?
+        }
+        let doc = paths[paths.len() - 1]
+        result.files.push(if removing { remove_instructions(doc)? } else { upsert_instructions(doc)? })
+    }
+    result
+}
+
+// Antigravity accepts only command and args as launch fields. Remove a stale
+// transport type in the same atomic edit, keeping user fields and comments.
+priv fn write_chat_server(path: str, id: TargetId) -> FileWrite needs { std.sys.Fs } fails { std.sys.IoError } {
+    if id != .Antigravity {
+        return upsert_mcp_server_under(path, "mcpServers", chat_entry(id), true)?
+    }
+    let before = read_config(path)?
+    let raw = before.clone() ?? ""
+    let source = if std.json.skip_ws(raw, 0) == raw.len() { "{\n}\n" } else { raw.clone() }
+    let after = edit_server(source, "mcpServers", .Some(chat_entry(id)), true)?
+    let clean = validated_object(after)?
+    let root = object_span(clean, std.json.skip_ws(clean, 0))?
+    let wrapper = root.fields.get_cloned("mcpServers") ?? fail invalid_config()
+    let servers = object_span(clean, wrapper.start)?
+    let field = servers.fields.get_cloned(SERVER_KEY) ?? fail invalid_config()
+    let server = object_span(clean, field.start)?
+    if server.fields.get_cloned("type") is .Some(transport) {
+        after = remove_member(after, server, transport)?
+        let _ = validated_object(after)?
+    }
+    save_change(path, before, after, false)?
+}
+
+priv fn stale_command(command: str) -> bool {
+    for part in command.replace("&", ";").replace("|", ";").split(";") {
+        let cmd = part.trim()
+        for old in ["bloodcodegraph mark-dirty", "bloodcodegraph sync-if-dirty"] {
+            if cmd == old || cmd.starts_with("$old ") { return true }
+        }
+    }
+    false
+}
+
+@derive(Copy, Eq)
+priv enum ClaudeList { Permissions, Groups, Commands }
+
+// Keep the original slices of surviving items and the trivia around separators.
+// A comma is emitted only when there is a surviving item on either side.
+priv fn filter_claude_list(raw: str, kind: ClaudeList) -> str fails { std.sys.IoError } {
+    let clean = mask_jsonc(raw)?
+    let out: str = "["
+    let i: u64 = 1
+    let kept = false
+    while i < clean.len() {
+        let start = std.json.skip_ws(clean, i)
+        out.push(raw[i..start])
+        if clean.byte(start) == ']' { break }
+        if clean.byte(start) == ',' {
+            i = start + 1
+            continue
+        }
+        i = start
+        std.json.skip_value(clean, mut i) catch { std.json.Bad {} => fail invalid_config() }
+        let value = std.json.Value.parse(clean[start..i]) catch { std.json.Bad {} => fail invalid_config() }
+        let item = raw[start..i].clone()
+        if kind == .Permissions {
+            if (value.as_str() ?? "").starts_with("mcp__bloodcodegraph__") { continue }
+        } else if kind == .Commands {
+            let command = value.get("command") ?? std.json.Value.Null
+            if stale_command(command.as_str() ?? "") { continue }
+        } else if value.is_object() {
+            let group = object_span(clean, start)?
+            if group.fields.get_cloned("hooks") is .Some(field) && clean.byte(field.start) == '[' {
+                let commands = filter_claude_list(raw[field.start..field.end].clone(), .Commands)?
+                if parse_jsonc(commands)?.encode() == "[]" { continue }
+                item = splice(item, field.start - start, field.end - start, commands)
+            }
+        }
+        if kept { out.push(",") }
+        out.push(item)
+        kept = true
+    }
+    out.push("]")
+    // No edits means no whitespace or trailing-comma normalization either.
+    if parse_jsonc(out)? == parse_jsonc(raw)? { return raw.clone() }
+    out
+}
+
+priv fn clean_claude_hooks(raw: str) -> str fails { std.sys.IoError } {
+    let clean = validated_object(raw)?
+    let root = object_span(clean, std.json.skip_ws(clean, 0))?
+    let field = root.fields.get_cloned("hooks") ?? return raw.clone()
+    if clean.byte(field.start) != '{' { return raw.clone() }
+    let events = object_span(clean, field.start)?
+    let out = raw.clone()
+    for name in events.fields.keys_view() {
+        let current = mask_jsonc(out)?
+        let obj = object_span(current, field.start)?
+        let event = obj.fields.get_cloned(name) ?? continue
+        if current.byte(event.start) != '[' { continue }
+        let groups = filter_claude_list(out[event.start..event.end].clone(), .Groups)?
+        if parse_jsonc(groups)?.encode() == "[]" && !groups.contains("/") {
+            if obj.fields.len() == 1 && !out[field.start..event.key_start].contains("/") &&
+                !out[event.end..obj.close].contains("/") {
+                let parent = object_span(current, std.json.skip_ws(current, 0))?
+                return remove_member(out, parent, parent.fields.get_cloned("hooks") ?? fail invalid_config())?
+            }
+            out = remove_member(out, obj, event)?
+        } else { out = splice(out, event.start, event.end, groups) }
+    }
+    out
+}
+
+priv fn claude_permissions(raw: str, removing: bool) -> str fails { std.sys.IoError } {
+    let clean = validated_object(raw)?
+    let root = object_span(clean, std.json.skip_ws(clean, 0))?
+    let wanted = code_graph_permissions()
+    let field = root.fields.get_cloned("permissions") ?? {
+        if removing { return raw.clone() }
+        return append_member(raw, root, "permissions", "{\"allow\": ${std.json.encode(wanted)}}")?
+    }
+    let permissions = object_span(clean, field.start)?
+    let allow = permissions.fields.get_cloned("allow") ?? {
+        if removing { return raw.clone() }
+        return append_member(raw, permissions, "allow", std.json.encode(wanted))?
+    }
+    if clean.byte(allow.start) != '[' { fail invalid_config() }
+    let list = raw[allow.start..allow.end].clone()
+    if removing {
+        let filtered = filter_claude_list(list, .Permissions)?
+        if filtered == list { return raw.clone() }
+        if parse_jsonc(filtered)?.encode() == "[]" && !list.contains("/") {
+            if permissions.fields.len() == 1 && !raw[field.key_start..field.end].contains("/") {
+                return remove_member(raw, root, field)?
+            }
+            return remove_member(raw, permissions, allow)?
+        }
+        return splice(raw, allow.start, allow.end, filtered)
+    }
+    let existing = std.json.decode<Vec<std.json.Value>>(clean[allow.start..allow.end]) catch { std.json.Bad {} => fail invalid_config() }
+    let missing: Vec<str> = []
+    for perm in wanted {
+        if !existing.contains(std.json.Value.Str(perm.clone())) { missing.push(std.json.encode(perm)) }
+    }
+    if missing.is_empty() { return raw.clone() }
+    let pos = std.json.skip_ws(clean, allow.start + 1)
+    let added = std.text.join(missing, ", ")
+    if existing.is_empty() { return splice(raw, pos, pos, added) }
+    // Append after the final item, before optional comments or a trailing comma.
+    while pos < allow.end - 1 {
+        std.json.skip_value(clean, mut pos) catch { std.json.Bad {} => fail invalid_config() }
+        let next = std.json.skip_ws(clean, pos)
+        if clean.byte(next) == ']' { break }
+        pos = std.json.skip_ws(clean, next + 1)
+    }
+    splice(raw, pos, pos, ", $added")
+}
+
+priv fn edit_claude_settings(path: str, removing: bool, allow: bool, mut result: WriteResult) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let before = read_config(path)?
+    let raw = before.clone() ?? ""
+    let source = if std.json.skip_ws(raw, 0) == raw.len() {
+        if !allow {
+            if removing { result.files.push(FileWrite { path: path.clone(), action: .NotFound }) }
+            return
+        }
+        "{}"
+    } else { raw.clone() }
+    let permissions = if removing || allow { claude_permissions(source, removing)? } else { source.clone() }
+    let after = clean_claude_hooks(permissions)?
+    let _ = validated_object(after)?
+    if removing || allow {
+        let action = if permissions == source {
+            if removing { WriteAction.NotFound } else { WriteAction.Unchanged }
+        } else if removing { WriteAction.Removed } else if before.is_none() { WriteAction.Created } else { WriteAction.Updated }
+        result.files.push(FileWrite { path: path.clone(), action })
+    }
+    if permissions != after { result.files.push(FileWrite { path: path.clone(), action: .Removed }) }
+    if raw != after { atomic_write_config(path, after)? }
+}

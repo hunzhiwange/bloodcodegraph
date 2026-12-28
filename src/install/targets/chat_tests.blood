@@ -1,0 +1,153 @@
+namespace bloodcodegraph.install
+
+test "chat targets repair partial entries in each supported scope and preserve JSONC" {
+    provide { std.sys.Host } {
+        for id in [TargetId.Claude, TargetId.Gemini, TargetId.Kiro, TargetId.Antigravity] {
+            for loc in [Location.Global, Location.Local] {
+                if !id.supports_location(loc) { continue }
+                let tmp = std.r#test.TempDir.new()?
+                defer std.r#test.TempDir.close_quiet(move tmp)
+                let home = "${tmp.path()}/home"
+                let cwd = "${tmp.path()}/project"
+                let base = if loc == .Global { home.clone() } else { cwd.clone() }
+                let paths: Vec<str> = match id {
+                    .Claude => [if loc == .Global { "$home/.claude.json" } else { "$cwd/.mcp.json" },
+                        "$base/.claude/settings.json", "$base/.claude/CLAUDE.md"],
+                    .Gemini => ["$base/.gemini/settings.json", if loc == .Global { "$home/.gemini/GEMINI.md" } else { "$cwd/GEMINI.md" }],
+                    .Kiro => ["$base/.kiro/settings/mcp.json", "$base/.kiro/steering/bloodcodegraph.md"],
+                    _ => ["$home/.gemini/antigravity/mcp_config.json"],
+                }
+                let t = chat_target(id, loc, home, cwd)?
+                assert t.describe_paths()? == paths
+                let file = paths[0].clone()
+                let detected = t.detect()?
+                assert !detected.installed && detected.config_path == .Some(file.clone())
+                assert t.print_config()?.starts_with("# Add to $file\n\n")
+                assert t.uninstall()?.files[0].action == .NotFound
+                assert !std.sys.Fs.exists(base)?
+                atomic_write_config(file, r#"{/* keep */"mcpServers":{"other":{"disabled":true},"bloodcodegraph":{"extra":1}}}"#)?
+                if id == .Kiro { atomic_write_config(paths[1], "old")? }
+                assert t.install(InstallOptions {})?.files[0].action == .Updated
+                let before = std.sys.Fs.read_text(file)?
+                let entry = parse_jsonc(before)?.get("mcpServers")?.get(SERVER_KEY)?
+                assert entry.get("command")?.encode() == "\"bloodcodegraph\""
+                assert entry.get("args")?.encode() == r#"["serve","--mcp"]"#
+                assert entry.get("extra")?.encode() == "1"
+                if id == .Antigravity { assert (try entry.get("type")).is_err() }
+                else { assert entry.get("type")?.encode() == "\"stdio\"" }
+                if id == .Kiro { assert !std.sys.Fs.exists(paths[1])? }
+                if id == .Claude || id == .Gemini {
+                    assert std.sys.Fs.read_text(paths[paths.len() - 1])?.contains(INSTRUCTIONS_BLOCK)
+                }
+                assert t.detect()?.already_configured
+                for write in t.install(InstallOptions {})?.files { assert write.action == .Unchanged }
+                assert std.sys.Fs.read_text(file)? == before
+                assert t.uninstall()?.files[0].action == .Removed
+                let after = std.sys.Fs.read_text(file)?
+                assert after.contains("/* keep */") && after.contains(r#""other":{"disabled":true}"#)
+                assert !t.detect()?.already_configured
+            }
+        }
+    }
+}
+
+test "Antigravity rejects local writes and switches paths when the marker appears" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+        let local = chat_target(.Antigravity, .Local, home, home)?
+        assert local.describe_paths()?.is_empty() && local.detect()?.config_path.is_none()
+        assert local.install(InstallOptions {})?.notes.is_some() && local.uninstall()?.files.is_empty()
+        assert !std.sys.Fs.exists("$home/.gemini")?
+        let t = chat_target(.Antigravity, .Global, home, home)?
+        let legacy = "$home/.gemini/antigravity/mcp_config.json"
+        let unified = "$home/.gemini/config/mcp_config.json"
+        let marker = "$home/.gemini/config/.migrated"
+        let gemini = "$home/.gemini/settings.json"
+        atomic_write_config(gemini, "untouched")?
+        assert !t.detect()?.installed
+        assert t.install(InstallOptions {})?.files[0].path == legacy
+        assert !std.sys.Fs.exists(unified)?
+        atomic_write_config(marker, "")?
+        assert !t.detect()?.already_configured
+        let migrated = t.install(InstallOptions {})?
+        assert migrated.files[0].path == unified && migrated.files[1].path == legacy
+        assert !has_mcp_server(legacy, "mcpServers")?
+        std.sys.Fs.remove(marker)?
+        let sibling = r#"{/*old*/"mcpServers":{"other":{"args":[]}}}"#
+        atomic_write_config(legacy, sibling)?
+        assert t.install(InstallOptions {})?.files[0].action == .Unchanged
+        assert std.sys.Fs.read_text(legacy)? == sibling
+        let _ = upsert_mcp_server(legacy)?
+        assert t.uninstall()?.files.len() == 2
+        assert !has_mcp_server(unified, "mcpServers")? && !has_mcp_server(legacy, "mcpServers")?
+        assert std.sys.Fs.read_text(gemini)? == "untouched"
+        assert !std.sys.Fs.exists("$home/.gemini/GEMINI.md")?
+    }
+}
+
+test "Claude migrates local entries and edits only managed permissions and hooks" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cwd = "${tmp.path()}/project"
+        let t = chat_target(.Claude, .Local, tmp.path(), cwd)?
+        let legacy = "$cwd/.claude.json"
+        let settings = "$cwd/.claude/settings.json"
+        let _ = upsert_mcp_server(legacy)?
+        let _ = t.install(InstallOptions { auto_allow: false })?
+        assert !std.sys.Fs.exists(legacy)? && !std.sys.Fs.exists(settings)?
+        atomic_write_config(legacy, r#"{"mcpServers":{"bloodcodegraph":{},"rustcodegraph":{}}}"#)?
+        atomic_write_config(settings, r#"{
+          "permissions":{"allow":["user", /*keep*/ "mcp__bloodcodegraph__bloodcodegraph_search",],"deny":["other"]},
+          "hooks":{"Stop":[{"hooks":[{"command":"true && bloodcodegraph sync-if-dirty --x"},{"command":"rustcodegraph mark-dirty"}]}],
+                   "PostToolUse":[{"hooks":[{"command":"bloodcodegraph mark-dirty"}]}]}
+        }"#)?
+        let _ = t.install(InstallOptions {})?
+        assert std.sys.Fs.read_text(legacy)?.contains("rustcodegraph") && !has_mcp_server(legacy, "mcpServers")?
+        let text = std.sys.Fs.read_text(settings)?
+        assert !text.contains("PostToolUse") && !text.contains("sync-if-dirty")
+        assert text.contains("rustcodegraph mark-dirty") && text.contains("/*keep*/")
+        for perm in code_graph_permissions() { assert text.split(perm).len() == 2 }
+        let _ = t.install(InstallOptions {})?
+        assert std.sys.Fs.read_text(settings)? == text
+        let _ = t.uninstall()?
+        let after = std.sys.Fs.read_text(settings)?
+        assert !after.contains("mcp__bloodcodegraph__") && after.contains("/*keep*/")
+        assert parse_jsonc(after)?.get("permissions")?.get("allow")?.encode() == r#"["user"]"#
+        assert after.contains(r#""deny":["other"]"#)
+    }
+}
+
+test "repair stale launch parameters and strip the unsupported Antigravity type" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        for id in [TargetId.Claude, TargetId.Gemini, TargetId.Kiro, TargetId.Antigravity] {
+            let t = chat_target(id, .Global, tmp.path(), tmp.path())?
+            let file = t.describe_paths()?[0].clone()
+            atomic_write_config(file, r#"{"mcpServers":{"bloodcodegraph":{"type":"http",/*keep*/"command":"old","args":[]}}}"#)?
+            let _ = t.install(InstallOptions {})?
+            let raw = std.sys.Fs.read_text(file)?
+            assert raw.contains("/*keep*/")
+            let snippet = t.print_config()?.split("\n\n")
+            assert parse_jsonc(raw)? == parse_jsonc(snippet[1])?
+            assert t.install(InstallOptions {})?.files[0].action == .Unchanged
+            assert std.sys.Fs.read_text(file)? == raw
+        }
+    }
+}
+
+test "Claude local cleanup cannot remove global MCP when the project is home" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let global = chat_target(.Claude, .Global, tmp.path(), tmp.path())?
+        let local = chat_target(.Claude, .Local, tmp.path(), tmp.path())?
+        let _ = global.install(InstallOptions {})?
+        let _ = local.install(InstallOptions {})?
+        let _ = local.uninstall()?
+        assert global.detect()?.already_configured
+    }
+}
