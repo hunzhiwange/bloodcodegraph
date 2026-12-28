@@ -1,0 +1,173 @@
+namespace bloodcodegraph.index
+
+priv fn seed_incoming(db: bloodcodegraph.db.Connection) needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    db.exec(r#"
+        INSERT INTO nodes(id,kind,name,qualified_name,file_path,language,start_line,end_line,start_column,end_column,signature,updated_at)
+        VALUES ('caller','function','use','use','app.ts','typescript',1,8,0,1,NULL,1),
+               ('old','function','run','lib.run','lib.ts','typescript',2,3,0,1,'run()',1);
+        INSERT INTO edges(source,target,kind,line,col,metadata,provenance)
+        VALUES ('caller','old','calls',6,0,'{"x":1}','scip'),
+               ('caller','old','imports',1,8,NULL,NULL),
+               ('caller','old','calls',7,4,NULL,'heuristic');
+    "#)?
+}
+
+priv const RETURN_TARGET: str = r#"
+    INSERT INTO nodes(id,kind,name,qualified_name,file_path,language,start_line,end_line,start_column,end_column,signature,updated_at)
+    VALUES ('new','function','run','lib.run','lib.ts','typescript',12,13,0,1,'run(x?: number)',2)
+"#
+
+test "missing target survives reopen and reconnects static sites after a line shift" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        for first in [true, false] {
+            let db = bloodcodegraph.db.open_graph(tmp.path(), "")?
+            defer db.close()
+            if first { seed_incoming(db)? }
+            db.transaction { tx =>
+                save_incoming_edges(tx, ["lib.ts"])?
+                if first { tx.delete_file("lib.ts")? } else { tx.exec(RETURN_TARGET)? }
+                restore_incoming_edges(tx)?
+            }?
+            let pending = db.get_pending_incoming("lib.ts")?
+            if first {
+                assert pending.len() == 2
+                assert db.get_outgoing_edges("caller", .None, .None)?.len() == 0
+            } else {
+                assert pending.len() == 0
+                let calls = db.get_incoming_edges("new", .Some([.Calls]))?
+                assert calls.len() == 1 && calls[0].source == "caller"
+                assert calls[0].line == .Some(6) && calls[0].column == .Some(0)
+                assert calls[0].provenance == .Some(.Scip) && calls[0].metadata_key() == .Some(r#"{"x":1}"#)
+                let imports = db.get_incoming_edges("new", .Some([.Imports]))?
+                assert imports.len() == 1 && imports[0].line == .Some(1) && imports[0].column == .Some(8)
+                assert imports[0].provenance == .None
+            }
+        }
+    }
+}
+
+priv fn incoming_fixture() -> bloodcodegraph.db.Connection needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let db = bloodcodegraph.db.open_sqlite(":memory:", false)?
+    errdefer db.close()
+    db.initialize_schema()?
+    seed_incoming(db)?
+    move db
+}
+
+test "selected callers are excluded and deleting a caller cancels missing sites" {
+    provide { bloodcodegraph.db.Sqlite } {
+        let db = incoming_fixture()?
+        defer db.close()
+        save_incoming_edges(db, ["app.ts", "lib.ts"])?
+        assert db.get_pending_incoming("lib.ts")?.len() == 0
+        restore_incoming_edges(db)?
+        save_incoming_edges(db, ["lib.ts"])?
+        db.delete_file("lib.ts")?
+        restore_incoming_edges(db)?
+        assert db.get_pending_incoming("lib.ts")?.len() == 2
+        save_incoming_edges(db, ["app.ts", "lib.ts"])?
+        db.delete_file("app.ts")?
+        db.exec(RETURN_TARGET)?
+        restore_incoming_edges(db)?
+        assert db.get_pending_incoming("lib.ts")?.len() == 0
+        assert db.get_incoming_edges("new", .None)?.len() == 0
+    }
+}
+
+test "duplicate declarations and new overloads cannot claim a unique function's sites" {
+    provide { bloodcodegraph.db.Sqlite } {
+        let db = incoming_fixture()?
+        defer db.close()
+        save_incoming_edges(db, ["lib.ts"])?
+        db.exec(RETURN_TARGET)?
+        restore_incoming_edges(db)?
+        assert db.get_pending_incoming("lib.ts")?.len() == 2
+        assert db.get_incoming_edges("new", .None)?.len() == 0
+        db.exec("UPDATE nodes SET signature='run()' WHERE id='new'")?
+        save_incoming_edges(db, ["lib.ts"])?
+        assert db.get_pending_incoming("lib.ts")?.len() == 2
+        restore_incoming_edges(db)?
+        assert db.get_pending_incoming("lib.ts")?.len() == 2
+    }
+}
+
+test "signature based dispatch and fallback IDs must match before restoring" {
+    provide { bloodcodegraph.db.Sqlite } {
+        let db = incoming_fixture()?
+        defer db.close()
+        db.exec("UPDATE nodes SET language='java' WHERE id='old'")?
+        save_incoming_edges(db, ["lib.ts"])?
+        db.delete_file("lib.ts")?
+        db.exec(RETURN_TARGET)?
+        db.exec("UPDATE nodes SET language='java' WHERE id='new'")?
+        restore_incoming_edges(db)?
+        assert db.get_incoming_edges("new", .None)?.len() == 0
+        save_incoming_edges(db, ["lib.ts"])?
+        db.exec("UPDATE nodes SET signature='run()', id='lib.ts:12:function:run' WHERE id='new'")?
+        restore_incoming_edges(db)?
+        assert db.get_pending_incoming("lib.ts")?.len() == 2
+        save_incoming_edges(db, ["lib.ts"])?
+        db.exec("UPDATE nodes SET id='native' WHERE file_path='lib.ts'")?
+        restore_incoming_edges(db)?
+        assert db.get_incoming_edges("native", .None)?.len() == 2
+        assert db.get_pending_incoming("lib.ts")?.len() == 0
+        save_incoming_edges(db, ["lib.ts"])?
+        restore_incoming_edges(db)?
+        assert db.get_incoming_edges("native", .None)?.len() == 2
+    }
+}
+
+test "an overload without a signature cannot match a relaxed signature" {
+    provide { bloodcodegraph.db.Sqlite } {
+        let db = incoming_fixture()?
+        defer db.close()
+        save_incoming_edges(db, ["lib.ts"])?
+        db.exec(RETURN_TARGET)?
+        db.exec("UPDATE nodes SET signature=NULL WHERE id='new'")?
+        restore_incoming_edges(db)?
+        assert db.get_incoming_edges("new", .None)?.len() == 0
+        assert db.get_pending_incoming("lib.ts")?.len() == 2
+    }
+}
+
+test "moving an overload reconnects only the matching signature" {
+    provide { bloodcodegraph.db.Sqlite } {
+        let db = incoming_fixture()?
+        defer db.close()
+        db.exec(RETURN_TARGET)?
+        save_incoming_edges(db, ["lib.ts"])?
+        db.exec("DELETE FROM nodes WHERE id='old'")?
+        db.exec(r#"INSERT INTO nodes(id,kind,name,qualified_name,file_path,language,start_line,end_line,start_column,end_column,signature,updated_at)
+            VALUES ('moved','function','run','lib.run','lib.ts','typescript',8,9,0,1,'run()',3)"#)?
+        restore_incoming_edges(db)?
+        assert db.get_incoming_edges("new", .None)?.len() == 0
+        assert db.get_incoming_edges("moved", .None)?.len() == 2
+        assert db.get_pending_incoming("lib.ts")?.len() == 0
+    }
+}
+
+test "editing a caller invalidates saved calls even when its node ID survives" {
+    provide { bloodcodegraph.db.Sqlite } {
+        let db = incoming_fixture()?
+        defer db.close()
+        save_incoming_edges(db, ["lib.ts"])?
+        db.delete_file("lib.ts")?
+        restore_incoming_edges(db)?
+        assert db.get_pending_incoming("lib.ts")?.len() == 2
+        let file = bloodcodegraph.model.FileRecord {
+            path: "app.ts", content_hash: "edited", language: .TypeScript,
+            size: 15, modified_at: 2, indexed_at: 2, node_count: 1
+        }
+        save_incoming_edges(db, ["app.ts"])?
+        db.replace_file_nodes(file, .None, db.get_nodes_by_file("app.ts")?)?
+        restore_incoming_edges(db)?
+        assert db.get_node_by_id("caller")? is .Some(_)
+        assert db.get_pending_incoming("lib.ts")?.len() == 0
+        save_incoming_edges(db, ["lib.ts"])?
+        db.exec(RETURN_TARGET)?
+        restore_incoming_edges(db)?
+        assert db.get_incoming_edges("new", .None)?.len() == 0
+    }
+}

@@ -1,0 +1,73 @@
+namespace bloodcodegraph.index
+
+/// Call before replacing any selected file, in the same transaction as restore.
+/// The temporary view reads the old declarations now and the new ones on restore.
+pub fn save_incoming_edges(db: bloodcodegraph.db.Connection, paths: Vec<str>)
+    needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    db.exec("CREATE TEMP TABLE incoming_paths(path TEXT PRIMARY KEY) WITHOUT ROWID")?
+    db.graph_change("INSERT OR IGNORE INTO incoming_paths SELECT value FROM json_each(?)",
+        [.Text(std.json.encode(paths))])?
+    db.exec(r#"
+        CREATE TEMP VIEW incoming_targets AS
+        WITH declarations AS (
+            SELECT MIN(n.id) AS id, n.file_path, n.language, n.kind, n.name, n.qualified_name,
+                   n.signature, n.visibility, n.is_exported,
+                   instr(n.id, n.file_path || ':') = 1 AS fallback,
+                   COUNT(*) AS copies,
+                   SUM(COUNT(*)) OVER (PARTITION BY n.file_path, n.kind, n.qualified_name) AS variants
+            FROM incoming_paths p CROSS JOIN nodes n ON n.file_path = p.path
+            GROUP BY n.file_path, n.language, n.kind, n.name, n.qualified_name,
+                     n.signature, n.visibility, n.is_exported, fallback
+        ), candidates AS (
+            SELECT *, kind IN ('function','method')
+                      AND language IN ('typescript','tsx','javascript','jsx','python','go','rust')
+                      AS by_name
+            FROM declarations WHERE copies = 1
+        )
+        SELECT id, file_path, language, kind, name, qualified_name, visibility, is_exported, fallback,
+               CASE WHEN by_name AND variants = 1 THEN NULL ELSE signature END AS signature
+        FROM candidates
+        -- NULL represents a relaxed signature here, never an unidentified overload.
+        WHERE NOT by_name OR variants = 1 OR signature IS NOT NULL;
+
+        INSERT INTO pending_incoming
+            (source, file_path, language, kind, name, qualified_name, signature, visibility,
+             is_exported, fallback, edge_kind, metadata, line, col, provenance)
+        SELECT e.source, t.file_path, t.language, t.kind, t.name, t.qualified_name,
+               t.signature, t.visibility, t.is_exported, t.fallback,
+               e.kind, e.metadata, e.line, e.col, e.provenance
+        FROM incoming_targets t CROSS JOIN edges e ON e.target = t.id
+        WHERE e.provenance IS NOT 'heuristic'
+          AND e.source NOT IN (
+              SELECT n.id FROM incoming_paths p CROSS JOIN nodes n ON n.file_path = p.path
+          );
+    "#)?
+}
+
+/// Consume only matched sites. A missing target can return in a later transaction.
+pub fn restore_incoming_edges(db: bloodcodegraph.db.Connection)
+    needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    db.exec(r#"
+        CREATE TEMP TABLE incoming_restored AS
+        SELECT i.rowid AS site, t.id AS target
+        FROM incoming_paths p CROSS JOIN pending_incoming i ON i.file_path = p.path
+        JOIN incoming_targets t ON t.file_path = i.file_path AND t.language = i.language
+             AND t.kind = i.kind AND t.name = i.name AND t.qualified_name = i.qualified_name
+             AND t.fallback = i.fallback AND t.signature IS i.signature
+             AND t.visibility IS i.visibility AND t.is_exported IS i.is_exported;
+
+        -- replace_file_nodes retains nodes with stable IDs and their incoming edges.
+        INSERT INTO edges (source, target, kind, metadata, line, col, provenance)
+        SELECT i.source, r.target, i.edge_kind, i.metadata, i.line, i.col, i.provenance
+        FROM incoming_restored r CROSS JOIN pending_incoming i ON i.rowid = r.site
+        WHERE NOT EXISTS (
+            SELECT 1 FROM edges e WHERE e.source = i.source AND e.target = r.target
+              AND e.kind = i.edge_kind AND e.line IS i.line AND e.col IS i.col
+              AND e.metadata IS i.metadata AND e.provenance IS i.provenance
+        );
+        DELETE FROM pending_incoming WHERE rowid IN (SELECT site FROM incoming_restored);
+        DROP TABLE temp.incoming_restored;
+        DROP VIEW temp.incoming_targets;
+        DROP TABLE temp.incoming_paths;
+    "#)?
+}
