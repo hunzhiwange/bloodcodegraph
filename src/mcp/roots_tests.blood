@@ -1,0 +1,174 @@
+namespace bloodcodegraph.mcp
+
+test "only local roots decode percent escapes and keep literal plus" {
+    assert file_uri_to_path("file:///repo%20%E4%B8%AD+%zz") == .Some("/repo 中+%zz")
+    assert file_uri_to_path("/a%23b") == .Some("/a#b")
+    assert file_uri_to_path("file://localhost/a%20b") == .Some("/a b")
+    for uri in ["", "file://", "https://example.org/repo", "untitled:tab", "file://remote/share", "file:///a%00b"] {
+        assert file_uri_to_path(uri) is .None
+    }
+}
+
+priv fn session_request(id: i64, method: str, params: str) -> jsonrpc.Message {
+    .Request { request: jsonrpc.Request { id: jsonrpc.Id.int(id), method: method.clone(), params: .Some(params.clone()) } }
+}
+
+test "roots negotiation correlates responses and replays each wire exactly once" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let cwd = std.path.resolve(tmp.path())?
+        let session = RootSession.new(cwd, .None, "", "")
+        let init = session_request(0, "initialize", r#"{"capabilities":{"roots":{}}}"#)
+        assert session.route(.Newline, init).len() == 1
+        assert session.route(.Newline, session_request(8, "tools/list", "{}")).len() == 1
+        let first = session_request(1, "tools/call", r#"{"name":"status"}"#)
+        let second = session_request(3, "tools/call", r#"{"name":"bloodcodegraph_files","arguments":{"path":"src"}}"#)
+        let pending = session.route(.ContentLength, first)
+        assert pending.len() == 1
+        let .Ask { wire, request } = pending[0] else { assert false; return }
+        assert wire == .ContentLength
+        assert request == jsonrpc.Request.new(jsonrpc.Id.str("roots/list:1"), "roots/list")
+        let ping = session.route(.Newline, session_request(2, "ping", "{}"))
+        assert ping.len() == 1
+        let .Dispatch { message, .. } = ping[0] else { assert false; return }
+        assert message == session_request(2, "ping", "{}")
+        assert session.route(.Newline, second).is_empty()
+        assert session.route(.Newline, jsonrpc.parse_message(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#)?).is_empty()
+        let result = "{\"roots\":[{\"uri\":\"file://$cwd/a%20b\"}]}"
+        let reply = jsonrpc.Message.Response { response: jsonrpc.Response.ok_raw(request.id.clone(), result.clone())? }
+        let batch = session.route(.Newline, reply)
+        assert batch.len() == 2
+        for i in 0..batch.len() {
+            let .Dispatch { wire, message, root } = batch[i] else { assert false; return }
+            assert root == "$cwd/a b"
+            assert (wire == .ContentLength) == (i == 0)
+            if i == 0 { assert message == first } else { assert message == second }
+            let reader = WireReader.new()
+            let responses = reader.feed(wire_result(wire, message, "{}")?)
+            assert responses.len() == 1
+            let .Frame { message: decoded, .. } = responses[0] else { assert false; return }
+            let .Response { response } = decoded else { assert false; return }
+            assert response.id == jsonrpc.Id.int(if i == 0 { 1 } else { 3 })
+        }
+        assert session.route(.Newline, reply).is_empty()
+        assert session.finish().is_empty()
+        assert !std.sys.Fs.exists("$cwd/a b")?
+    }
+}
+
+test "startup and initialization priorities never promote an explicit child to its parent" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let base = std.path.resolve(tmp.path())?
+        let cwd = "$base/src"
+        std.sys.Fs.make_dir_all(cwd)?
+        std.sys.Fs.make_dir_all("$base/.custom")?
+        std.sys.write_text("$base/.custom/bloodcodegraph.db", "")?
+        assert RootSession.new(cwd, .None, "", ".custom").root() == base
+        let session = RootSession.new(cwd, .Some("."), "", ".custom")
+        assert session.root() == cwd
+        assert !session.active(cwd)
+        let folders = "[{\"uri\":\"file://$base/first\"},{\"uri\":\"file://$base/second\"}]"
+        let init = "{\"rootUri\":\"file://$base\",\"workspaceFolders\":$folders,\"capabilities\":{\"roots\":{}}}"
+        assert session.route(.Newline, session_request(1, "initialize", init)).len() == 1
+        assert session.root() == base
+        assert session.active(base)
+        let call = session.route(.Newline, session_request(2, "tools/call", "{}"))
+        assert call[0] is .Dispatch
+        assert session.route(.Newline, session_request(3, "initialize", "{\"workspaceFolders\":$folders}")).len() == 1
+        assert session.root() == "$base/first"
+        assert session.route(.Newline, session_request(4, "initialize", "{}")).len() == 1
+        assert session.root() == "$base/first"
+        assert session.route(.Newline, session_request(5, "tools/call", "{}"))[0] is .Dispatch
+    }
+}
+
+test "empty, non-file, RPC error and EOF retain the current root and drain once" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let cwd = std.path.resolve(tmp.path())?
+        for body in ["", r#""result":{"roots":[]}"#, r#""result":{"roots":[{"uri":""}]}"#, r#""result":{"roots":[{"uri":"https://host"},{"uri":"file:///other"}]}"#, r#""error":{"code":-32601,"message":"unsupported"}"#] {
+            let session = RootSession.new(cwd, .None, "", "")
+            assert session.route(.Newline, session_request(0, "initialize", r#"{"rootUri":"","capabilities":{"roots":{}}}"#)).len() == 1
+            let call = session_request(1, "tools/call", "{}")
+            assert session.route(.Newline, call)[0] is .Ask
+            let actions = if body.is_empty() { session.finish() } else {
+                session.route(.Newline, jsonrpc.parse_message("{\"jsonrpc\":\"2.0\",\"id\":\"roots/list:1\",$body}")?)
+            }
+            assert actions.len() == 1
+            let .Dispatch { root, message, .. } = actions[0] else { assert false; return }
+            assert root == cwd && message == call
+            assert session.finish().is_empty()
+            assert session.route(.Newline, session_request(2, "tools/call", "{}"))[0] is .Dispatch
+        }
+    }
+}
+
+test "same symbol in two SQLite projects follows per-call selection without changing the session" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let cwd = std.path.resolve(tmp.path())?
+        for repo in ["a", "b"] {
+            let dir = "$cwd/$repo/.bloodcodegraph"
+            std.sys.Fs.make_dir_all(dir)?
+            let conn = bloodcodegraph.db.open_sqlite("$dir/bloodcodegraph.db", false)?
+            defer conn.close()
+            conn.exec("CREATE TABLE symbols(name TEXT, file TEXT); INSERT INTO symbols VALUES('run','$repo.ts')")?
+        }
+        let session = RootSession.new(cwd, .Some("a"), "", "")
+        let args = [r#"{"projectPath":"b","path":"a"}"#, "{}", r#"{"path":"b"}"#, r#"{"path":"src"}"#]
+        for i in 0..args.len() {
+            let name = if i == 3 { "files" } else { "search" }
+            let params = "{\"name\":\"$name\",\"arguments\":${args[i]}}"
+            let actions = session.route(.Newline, session_request(i.to_i64(), "tools/call", params))
+            let .Dispatch { root, .. } = actions[0] else { assert false; return }
+            assert session.active(root)
+            let .Ready(path) = bloodcodegraph.project.database_path(root, "") else { assert false; return }
+            let conn = bloodcodegraph.db.open_sqlite(path, true)?
+            defer conn.close()
+            let query = conn.prepare("SELECT file FROM symbols WHERE name='run'")?
+            defer query.finalize()
+            assert query.step()?
+            let expected = if i == 0 || i == 2 { "b.ts" } else { "a.ts" }
+            assert query.column(0)? == .Text(expected.clone())
+            assert !query.step()?
+            assert session.root() == "$cwd/a"
+        }
+    }
+}
+
+test "explicit projects skip negotiation and queued overrides retain their own root" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let cwd = std.path.resolve(tmp.path())?
+        let session = RootSession.new(cwd, .None, "", "")
+        let init = session_request(0, "initialize", r#"{"capabilities":{"roots":{}},"rootUri":"https://host/repo"}"#)
+        assert session.route(.Newline, init).len() == 1
+        assert session.root() == cwd
+        let params = r#"{"name":"files","arguments":{"path":"src","projectPath":"other"}}"#
+        let direct = session.route(.Newline, session_request(1, "tools/call", params))
+        let .Dispatch { root, .. } = direct[0] else { assert false; return }
+        assert root == "$cwd/other"
+        let call = session_request(2, "tools/call", r#"{"name":"files","arguments":{"path":"src"}}"#)
+        assert session.route(.Newline, call)[0] is .Ask
+        let notification = jsonrpc.parse_message(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)?
+        assert session.route(.Newline, notification).is_empty()
+        let override_call = session_request(3, "tools/call", params)
+        assert session.route(.ContentLength, override_call).is_empty()
+        for method in ["tools/list", "resources/list", "prompts/list"] {
+            assert session.route(.Newline, session_request(4, method, "{}"))[0] is .Dispatch
+        }
+        let batch = session.finish()
+        assert batch.len() == 2
+        let .Dispatch { root: original, .. } = batch[0] else { assert false; return }
+        let .Dispatch { root: other, message, wire } = batch[1] else { assert false; return }
+        assert original == cwd && other == "$cwd/other"
+        assert message == override_call && wire == .ContentLength
+        assert session.root() == cwd
+    }
+}

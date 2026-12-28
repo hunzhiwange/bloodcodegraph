@@ -1,0 +1,137 @@
+namespace bloodcodegraph.mcp
+
+/// MCP clients also send bare absolute paths. Never interpret an opaque URI
+/// or a remote authority as a relative path under the server's cwd.
+pub fn file_uri_to_path(uri: str) -> Option<str> {
+    let local = "file://localhost/"
+    let scheme = "file://"
+    let start: u64 = if uri.starts_with(local) { local.len() - 1 }
+        else if uri.starts_with(scheme) { scheme.len() }
+        else { 0 }
+    let path = ""
+    std.enc.push_percent_decode_lossy(mut path, uri[start..uri.len()].clone())
+    if path.contains("\x00") { return .None }
+    if std.os.windows() && path.len() >= 3 && path.byte(0) == '/' && path.byte(2) == ':' {
+        path = path[1..path.len()].clone()
+    }
+    if !std.path.is_abs_in(std.path.host_flavor(), path) { return .None }
+    .Some(path)
+}
+
+priv fn first_folder(params: std.json.Value, key: str) -> Option<str> {
+    let .List { items } = params.get(key) ?? std.json.Value.Null else { return .None }
+    if items.len() == 0 { return .None }
+    file_uri_to_path((items[0].get("uri") ?? std.json.Value.Null).as_str() ?? "")
+}
+
+priv fn tool_project(params: std.json.Value) -> Option<str> {
+    let args = params.get("arguments") ?? std.json.Value.Null
+    let path = (args.get("projectPath") ?? std.json.Value.Null).as_str()
+    let name = (params.get("name") ?? std.json.Value.Null).as_str() ?? ""
+    if path.is_some() || name == "files" || name == "bloodcodegraph_files" { return path }
+    (args.get("path") ?? std.json.Value.Null).as_str()
+}
+
+/// Send Ask immediately using its wire format. Dispatch retains the original
+/// arguments (including files.path). Check active(root) before opening a DB.
+pub enum RootAction {
+    Ask { wire: WireFormat, request: jsonrpc.Request }
+    Dispatch { wire: WireFormat, message: jsonrpc.Message, root: str }
+}
+
+priv struct WaitingCall {
+    wire: WireFormat
+    message: jsonrpc.Message
+}
+
+pub struct RootSession {
+    priv cwd: str
+    priv current: str
+    priv home: str
+    priv data_dir: str
+    priv supported: bool = false
+    priv attempted: bool = false
+    priv waiting: Vec<WaitingCall> = []
+}
+
+priv fn absolute_project(cwd: str, path: str) -> str needs { std.sys.Fs } {
+    let normalized = bloodcodegraph.project.normalize_path(path)
+    let flavor = std.path.host_flavor()
+    let full = if std.path.is_abs_in(flavor, normalized) { normalized.clone() } else { std.path.join_in(flavor, cwd, normalized) }
+    std.path.resolve(full) ?? full
+}
+
+/// Only implicit startup searches ancestors. Explicit paths stay pinned even
+/// when the project is missing, so a query cannot leak into another index.
+pub fn RootSession.new(start: str, cli: Option<str>, home: str, data_dir: str) -> RootSession needs { std.sys.Fs } {
+    let cwd = std.path.resolve(start) ?? start.clone()
+    let current = cwd.clone()
+    if cli is .Some(path) {
+        current = absolute_project(cwd, path)
+    } else if bloodcodegraph.project.select_project(cwd, .None, data_dir) is .Ready(dir) {
+        current = dir.clone()
+    }
+    RootSession { cwd, current, home: home.clone(), data_dir: data_dir.clone() }
+}
+
+pub fn RootSession.root(s: RootSession) -> str { s.current.clone() }
+
+/// Check dispatch roots again at use time, including per-call overrides.
+pub fn RootSession.active(s: RootSession, root: str) -> bool needs { std.sys.Fs } {
+    if root.trim().is_empty() || root.contains("\x00") { return false }
+    if !(bloodcodegraph.project.validate_project_path(root, s.home) is .Ready) { return false }
+    bloodcodegraph.project.select_project(root, .Some("."), s.data_dir) is .Ready
+}
+
+priv const ROOTS_ID: str = "roots/list:1"
+
+priv fn RootSession.request(mut s: RootSession, wire: WireFormat, message: jsonrpc.Message, mut out: Vec<RootAction>) needs { std.sys.Fs } {
+    let .Request { request } = message else { return }
+    let method = request.method
+    if !s.waiting.is_empty() && method != "ping" && method != "tools/list" && method != "resources/list" && method != "prompts/list" {
+        s.waiting.push(WaitingCall { wire, message: message.clone() })
+        return
+    }
+    let params = std.json.Value.parse(request.params ?? "{}") ?? std.json.Value.Null
+    let root = s.current.clone()
+    if method == "initialize" {
+        let caps = params.get("capabilities") ?? std.json.Value.Null
+        s.supported = (try caps.get("roots")).is_ok()
+        let uri = (params.get("rootUri") ?? std.json.Value.Null).as_str() ?? ""
+        let selected = file_uri_to_path(uri) ?? first_folder(params, "workspaceFolders") ?? s.current.clone()
+        s.current = absolute_project(s.cwd, selected)
+        root = s.current.clone()
+    } else if method == "tools/call" {
+        if tool_project(params) is .Some(path) {
+            root = if path.trim().is_empty() || path.contains("\x00") { "" } else { absolute_project(s.cwd, path) }
+        } else if s.supported && !s.attempted && !s.active(root) {
+            s.attempted = true
+            s.waiting.push(WaitingCall { wire, message: message.clone() })
+            out.push(.Ask { wire, request: jsonrpc.Request.new(jsonrpc.Id.str(ROOTS_ID.clone()), "roots/list") })
+            return
+        }
+    }
+    out.push(.Dispatch { wire, message: message.clone(), root })
+}
+
+/// Drain on a matching reply (including RPC errors) or transport EOF.
+pub fn RootSession.finish(mut s: RootSession) -> Vec<RootAction> needs { std.sys.Fs } {
+    let calls = std.mem.replace(mut s.waiting, [])
+    let out: Vec<RootAction> = []
+    for call in calls { s.request(call.wire, call.message, mut out) }
+    return out
+}
+
+pub fn RootSession.route(mut s: RootSession, wire: WireFormat, message: jsonrpc.Message) -> Vec<RootAction> needs { std.sys.Fs } {
+    if message is .Response { response } {
+        if s.waiting.is_empty() || response.id != jsonrpc.Id.str(ROOTS_ID.clone()) { return [] }
+        if response.outcome is .Result { raw } {
+            let result = std.json.Value.parse(raw) ?? std.json.Value.Null
+            if first_folder(result, "roots") is .Some(path) { s.current = absolute_project(s.cwd, path) }
+        }
+        return s.finish()
+    }
+    let out: Vec<RootAction> = []
+    s.request(wire, message, mut out)
+    return out
+}
