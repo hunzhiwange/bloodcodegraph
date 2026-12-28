@@ -1,0 +1,176 @@
+namespace bloodcodegraph.extract
+
+pub fn extract_lua(path: str, source: str, language: bloodcodegraph.model.Language)
+    -> bloodcodegraph.model.ExtractionResult needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    extract_with_hook(path, source, language, LanguageExtractor {}) { ctx, tree, node, kind =>
+        let owner = ctx.result.nodes[ctx.owner()].kind
+        if owner == .TypeAlias {
+            // The reference scans descendants of the alias value, excluding its root.
+            if tree.parent(node) is .Some(parent) && tree.kind(parent) == "type_definition" {
+                if tree.next_named_sibling(node) is .Some(_) { return .Skip }
+            } else if kind == "identifier" || kind == "named_type" || kind == "type_identifier" {
+                ctx.pending(tree, node, tree.text(node), .TypeOf)
+            }
+            return .Children
+        }
+        let body = owner == .Function || owner == .Method
+        if !body && lua_binding(mut ctx, tree, node, kind) is .Some(decision) { return decision }
+        match kind {
+            "function_declaration" => lua_function(mut ctx, tree, node, body),
+            "function_call" => lua_call(mut ctx, tree, node, body),
+            "type_definition" if !body && language == .Luau => {
+                let .Some(key) = tree.field(node, "name") else { return .Skip }
+                let extra = NodeExtra { exported: tree.text(node).starts_with("export ") }
+                if ctx.create_node(tree, node, .TypeAlias, tree.text(key), extra) is .Some(index) {
+                    ctx.push_scope(index)
+                }
+                .Children
+            },
+            _ => .Delegate
+        }
+    }
+}
+
+priv fn lua_function(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node, nested: bool) -> Visit needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(key) = tree.field(node, "name") else { return .Skip }
+    let part = tree.field(key, "field") ?? tree.field(key, "method") ?? key
+    let name = tree.text(part)
+    let extra = NodeExtra {}
+    let symbol: bloodcodegraph.model.NodeKind = .Function
+    if !nested && tree.field(key, "table") is .Some(receiver) {
+        symbol = .Method
+        extra.qualified_name = .Some("${tree.text(receiver)}::$name")
+    }
+    if tree.field(node, "parameters") is .Some(params) {
+        let signature = tree.text(params)
+        if ctx.result.nodes[0].language == .Luau && tree.next_named_sibling(params) is .Some(ret) &&
+            tree.kind(ret) != "block" {
+            signature.push(": ")
+            signature.push(tree.text(ret))
+        }
+        extra.signature = .Some(signature)
+    }
+    if ctx.create_node(tree, node, symbol, name, extra) is .Some(index) { ctx.push_scope(index) }
+    .Only("body")
+}
+
+priv fn lua_child(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node, kind: str)
+    -> Option<bloodcodegraph.syntax.Node> needs { bloodcodegraph.syntax.TreeSitter } {
+    for i in 0..tree.named_child_count(node) {
+        if tree.named_child(node, i) is .Some(child) && tree.kind(child) == kind { return .Some(child) }
+    }
+    .None
+}
+
+// Emit each binding immediately before the walker visits its initializer.
+// A plain assignment has no variable_declaration parent and defines no symbols.
+priv fn lua_binding(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node, kind: str) -> Option<Visit> needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(parent) = tree.parent(node) else { return .None }
+    let list = node
+    let first: u64 = 0
+    let last = true
+    if kind == "variable_list" {
+        if tree.kind(parent) == "assignment_statement" {
+            let .Some(decl) = tree.parent(parent) else { return .None }
+            if tree.kind(decl) != "variable_declaration" { return .None }
+            if lua_child(tree, parent, "expression_list") is .Some(_) { return .Some(.Skip) }
+        } else if tree.kind(parent) != "variable_declaration" { return .None }
+    } else {
+        if tree.kind(parent) != "expression_list" { return .None }
+        let .Some(assignment) = tree.parent(parent) else { return .None }
+        let .Some(decl) = tree.parent(assignment) else { return .None }
+        if tree.kind(decl) != "variable_declaration" { return .None }
+        let .Some(names) = lua_child(tree, assignment, "variable_list") else { return .None }
+        list = names
+        let cursor = node
+        while tree.prev_named_sibling(cursor) is .Some(prev) { first += 1; cursor = prev }
+        last = tree.next_named_sibling(node) is .None
+    }
+    let count: u64 = 0
+    let decision: Option<Visit> = .None
+    for i in 0..tree.named_child_count(list) {
+        let .Some(key) = tree.named_child(list, i) else { continue }
+        if tree.kind(key) != "identifier" && tree.kind(key) != "variable" { continue }
+        let name = tree.text(key).trim()
+        if name.is_empty() { continue }
+        if count >= first {
+            let _ = ctx.create_node(tree, key, .Variable, name, NodeExtra {})
+            if !last { return .None }
+            // A final import precedes any names without a matching initializer.
+            if count == first && kind == "function_call" {
+                decision = .Some(lua_call(mut ctx, tree, node, false))
+            }
+        }
+        count += 1
+    }
+    if kind == "variable_list" || first >= count { return .Some(.Skip) }
+    decision
+}
+
+priv fn lua_module(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node, body: bool)
+    -> str needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(name) = tree.field(node, "name") else { return "" }
+    if tree.kind(name) != "identifier" || tree.text(name) != "require" { return "" }
+    // The body walker extracts direct calls itself. A call's children re-enter
+    // the normal visitor, where require is once again an import.
+    if body {
+        let cursor = node
+        while tree.parent(cursor) is .Some(parent) {
+            if tree.kind(parent) == "function_declaration" { return "" }
+            if tree.kind(parent) == "function_call" { break }
+            cursor = parent
+        }
+    }
+    let .Some(args) = tree.field(node, "arguments") else { return "" }
+    // Breadth first within each category, with string content taking priority.
+    let queue: Vec<bloodcodegraph.syntax.Node> = [args]
+    let pos: u64 = 0
+    let literal = ""
+    let field = ""
+    let method = ""
+    while pos < queue.len() {
+        let current = queue[pos]
+        pos += 1
+        match tree.kind(current) {
+            "string_content" => return tree.text(current).trim(),
+            "string" if literal.is_empty() => literal = tree.text(current).trim(),
+            "dot_index_expression" if field.is_empty() => {
+                if tree.field(current, "field") is .Some(key) { field = tree.text(key).trim() }
+            },
+            "method_index_expression" if method.is_empty() => {
+                if tree.field(current, "method") is .Some(key) { method = tree.text(key).trim() }
+            },
+            _ => ()
+        }
+        for i in 0..tree.named_child_count(current) {
+            if tree.named_child(current, i) is .Some(child) { queue.push(child) }
+        }
+    }
+    while literal.starts_with("[[") { literal = literal[2..literal.len()].clone() }
+    while literal.ends_with("]]") { literal = literal[0..literal.len() - 2].clone() }
+    while literal.starts_with("'") || literal.starts_with("\"") { literal = literal[1..literal.len()].clone() }
+    while literal.ends_with("'") || literal.ends_with("\"") { literal = literal[0..literal.len() - 1].clone() }
+    if !literal.is_empty() { literal } else if !field.is_empty() { field } else { method }
+}
+
+priv fn lua_call(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node, body: bool) -> Visit needs { bloodcodegraph.syntax.TreeSitter } {
+    let module = lua_module(tree, node, body)
+    if module.is_empty() {
+        collect_call(mut ctx, tree, node)
+        return .Children
+    }
+    let signature = ""
+    let count: u64 = 0
+    for c in tree.text(node).trim().chars() {
+        if count == 100 { break }
+        std.text.push_scalar(mut signature, c)
+        count += 1
+    }
+    if ctx.create_node(tree, node, .Import, module, NodeExtra { signature: .Some(signature) }) is .Some(_) {
+        ctx.pending(tree, node, module, .Imports)
+    }
+    .Skip
+}

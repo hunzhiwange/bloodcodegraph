@@ -1,0 +1,103 @@
+namespace bloodcodegraph.extract
+
+priv fn lua_sample(lang: bloodcodegraph.model.Language, source: str, owners: Vec<u64>)
+    -> bloodcodegraph.model.ExtractionResult needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    let path = "mod.${lang.key()}"
+    let r = extract_lua(path, source, lang)
+    let again = extract_lua(path, source, lang)
+    r.duration_ms = 0
+    again.duration_ms = 0
+    assert std.json.encode(r) == std.json.encode(again)
+    assert r.errors.is_empty() && r.nodes.len() == owners.len() + 1
+    assert r.nodes[0].kind == .File && r.edges.len() == owners.len()
+    for i in 0..owners.len() {
+        assert r.nodes[i + 1].language == lang
+        assert r.edges[i].kind == .Contains && r.edges[i].source == r.nodes[owners[i]].id
+        assert r.edges[i].target == r.nodes[i + 1].id
+    }
+    r
+}
+
+test "Lua and Luau split table receivers and keep shadowing locals inside function bodies" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        for lang in [bloodcodegraph.model.Language.Lua, .Luau] {
+            let r = lua_sample(lang, "local M = {}\nfunction M.connect(host) return host end\nfunction M:send(data)\n local M = require('inner')\n local function helper(x) return x end\n return helper(data)\nend\nM.count = 1\n", [0, 0, 0, 3])
+            assert r.nodes[1].kind == .Variable && r.nodes[1].name == "M"
+            assert r.nodes[1].start_column == 6 && r.nodes[1].end_column == 7
+            assert r.nodes[2].kind == .Method && r.nodes[2].qualified_name == "M::connect"
+            let m = r.nodes[3]
+            assert m.kind == .Method && m.name == "send" && m.qualified_name == "M::send"
+            assert m.signature == .Some("(data)") && m.start_line == 3 && m.end_line == 7 && m.end_column == 3
+            assert r.nodes[4].kind == .Function && r.nodes[4].signature == .Some("(x)")
+            assert r.unresolved_references.len() == 3
+            expect_ref(r, 3, .Calls, "require", 4, 11)
+            expect_ref(r, 3, .Calls, "helper", 6, 8)
+            expect_ref(r, 3, .FunctionRef, "data", 6, 15)
+        }
+    }
+}
+
+test "Lua and Luau pair initializers with locals and distinguish dynamic calls from imports" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        for lang in [bloodcodegraph.model.Language.Lua, .Luau] {
+            let r = lua_sample(lang, "local a, b = require('one'), require(script.Parent.Signal)\nlocal c\nrequire 'side.effect'\nobj.require('skip')\nrequire(dynamic)\nlocal d = make(), require('extra')\n", [0, 0, 0, 0, 0, 0, 0])
+            assert r.nodes[1].name == "a" && r.nodes[1].kind == .Variable
+            assert r.nodes[2].kind == .Import && r.nodes[2].name == "one"
+            assert r.nodes[2].signature == .Some("require('one')") && r.nodes[2].end_column == 27
+            assert r.nodes[3].name == "b" && r.nodes[3].start_column == 9
+            assert r.nodes[4].kind == .Import && r.nodes[4].name == "Signal"
+            assert r.nodes[5].name == "c" && r.nodes[5].is_exported == .Some(false)
+            assert r.nodes[6].kind == .Import && r.nodes[6].name == "side.effect"
+            assert r.nodes[7].name == "d" && r.unresolved_references.len() == 7
+            expect_ref(r, 0, .Imports, "one", 1, 13)
+            expect_ref(r, 0, .Imports, "Signal", 1, 29)
+            expect_ref(r, 0, .Imports, "side.effect", 3, 0)
+            expect_ref(r, 0, .Calls, "obj.require", 4, 0)
+            expect_ref(r, 0, .Calls, "require", 5, 0)
+            expect_ref(r, 0, .Calls, "make", 6, 10)
+            expect_ref(r, 0, .FunctionRef, "dynamic", 5, 8)
+        }
+    }
+}
+
+test "Luau preserves type exports and typed method signatures" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = lua_sample(.Luau, "export type Vector = { x: number }\ntype Handler = (msg: string) -> boolean\nfunction Client:fetch(path: string): Response\n return path\nend\n", [0, 0, 0])
+        assert r.nodes[1].kind == .TypeAlias && r.nodes[1].qualified_name == "mod.luau::Vector"
+        assert r.nodes[1].is_exported == .Some(true) && r.nodes[1].start_column == 0
+        assert r.nodes[2].kind == .TypeAlias && r.nodes[2].name == "Handler" && r.nodes[2].is_exported == .Some(false)
+        assert r.nodes[3].kind == .Method && r.nodes[3].qualified_name == "Client::fetch"
+        assert r.nodes[3].signature == .Some("(path: string): Response")
+        expect_ref(r, 1, .TypeOf, "x", 1, 23)
+        for item in r.unresolved_references { assert item.reference_kind == .TypeOf && item.reference_name != "Vector" }
+    }
+}
+
+test "Lua and Luau retain uninitialized names after the final paired import" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        for lang in [bloodcodegraph.model.Language.Lua, .Luau] {
+            let r = lua_sample(lang, "local x, y = require('net')\nfunction configure(opts) return opts end\nrequire('')\n", [0, 0, 0, 0])
+            assert r.nodes[1].name == "x" && r.nodes[2].kind == .Import && r.nodes[2].name == "net"
+            assert r.nodes[3].kind == .Variable && r.nodes[3].name == "y"
+            assert r.nodes[4].kind == .Function && r.nodes[4].signature == .Some("(opts)")
+            assert r.unresolved_references.len() == 2
+            expect_ref(r, 0, .Imports, "net", 1, 13)
+            expect_ref(r, 0, .Calls, "require", 3, 0)
+        }
+    }
+}
+
+test "Lua and Luau distinguish direct body calls from require in call arguments" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        for lang in [bloodcodegraph.model.Language.Lua, .Luau] {
+            let r = lua_sample(lang, "local function run()\n use(require('nested'))\nend\nrequire([[core]])\n", [0, 1, 0])
+            assert r.nodes[1].name == "run" && r.nodes[1].kind == .Function
+            assert r.nodes[2].kind == .Import && r.nodes[2].qualified_name == "mod.${lang.key()}::run::nested"
+            assert r.nodes[3].kind == .Import && r.nodes[3].name == "core"
+            assert r.unresolved_references.len() == 3
+            expect_ref(r, 1, .Calls, "use", 2, 1)
+            expect_ref(r, 1, .Imports, "nested", 2, 5)
+            expect_ref(r, 0, .Imports, "core", 4, 0)
+        }
+    }
+}
