@@ -1,0 +1,128 @@
+namespace bloodcodegraph.framework
+
+priv layer SampleHooks: FrameworkHooks needs { std.sys.Fs, bloodcodegraph.db.Sqlite } {
+    fn detect(key: str, mut ctx: bloodcodegraph.resolve.ResolutionContext) -> bool fails { bloodcodegraph.db.SqlError } {
+        if key == "broken" { fail bloodcodegraph.db.bad_column(0) }
+        if key == "bridge" { return ctx.file_exists("bridge.config") }
+        let manifest = ctx.read_file("package.json") ?? return false
+        manifest.contains("\"express\"")
+    }
+
+    fn extract(key: str, path: str, source: str, language: bloodcodegraph.model.Language,
+        nodes: Vec<bloodcodegraph.model.Node>) -> bloodcodegraph.resolve.FrameworkExtractionResult {
+        let result = bloodcodegraph.resolve.FrameworkExtractionResult { nodes: [], references: [] }
+        if !source.contains("/ping") { return move result }
+        let route = route_node(path, language, 1, "GET", "/ping", 7)
+        let target = if key == "server" && !nodes.is_empty() { nodes[0].id.clone() } else { key.clone() }
+        result.references.push(bloodcodegraph.resolve.UnresolvedRef {
+            from_node_id: route.id.clone(), reference_name: move target, reference_kind: .Calls,
+            line: 1, column: 0, file_path: path.clone(), language })
+        result.nodes.push(move route)
+        move result
+    }
+
+    fn claims_reference(key: str, name: str) -> bool { key == "server" && name == "@ping" }
+
+    fn resolve(key: str, reference: bloodcodegraph.resolve.UnresolvedRef, mut ctx: bloodcodegraph.resolve.ResolutionContext)
+        -> Option<bloodcodegraph.resolve.ResolvedRef> fails { bloodcodegraph.db.SqlError } {
+        if key != "bridge" { return .None }
+        let found = ctx.get_node_by_id(reference.from_node_id)? ?? return .None
+        .Some(bloodcodegraph.resolve.ResolvedRef { original: reference.clone(), target_node_id: found.id.clone(),
+            confidence: 1.0, resolved_by: .Framework })
+    }
+
+    fn post_extract(key: str, mut ctx: bloodcodegraph.resolve.ResolutionContext) -> Vec<bloodcodegraph.model.Node> fails { bloodcodegraph.db.SqlError } {
+        if key == "bridge" { return ctx.get_nodes_by_kind(.Route)? }
+        []
+    }
+}
+
+priv fn sample_registry() -> FrameworkRegistry {
+    let rules = FrameworkRegistry.new()
+    rules.register("web", "old", .Some([.JavaScript]))
+    rules.register("bad", "broken", .None)
+    rules.register("shared", "bridge", .None)
+    rules.register("web", "server", .Some([.JavaScript]))
+    move rules
+}
+
+test "project markers gate detection even for identical file extensions" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, SampleHooks } {
+        let a = std.r#test.TempDir.new()?
+        defer a.close_quiet()
+        let b = std.r#test.TempDir.new()?
+        defer b.close_quiet()
+        let left = a.path()
+        let right = b.path()
+        std.sys.write_text("$left/app.js", "app.get('/ping', ping)")?
+        std.sys.write_text("$right/app.js", "app.get('/ping', ping)")?
+        std.sys.write_text("$left/package.json", "{\"dependencies\":{\"express\":\"^4.18.0\"}}")?
+        std.sys.write_text("$right/package.json", "{\"dependencies\":{}}")?
+        let x = bloodcodegraph.resolve.ResolutionContext.new(left, bloodcodegraph.db.open_graph(left, "")?)
+        defer x.close()
+        let y = bloodcodegraph.resolve.ResolutionContext.new(right, bloodcodegraph.db.open_graph(right, "")?)
+        defer y.close()
+        let rules = sample_registry()
+        let active = rules.detect(mut x)
+        assert rules.detect(mut y).applicable(.JavaScript).is_empty()
+        assert active.applicable(.JavaScript) == ["web"]
+        assert active.applicable(.Python).is_empty()
+        assert active.claims_reference(.JavaScript, "@ping")
+        assert !active.claims_reference(.Python, "@ping")
+    }
+}
+
+test "replacement runs once after bridge despite failed detector and shares route nodes" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, SampleHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.write_text("$root/package.json", "{\"dependencies\":{\"express\":\"4\"}}")?
+        std.sys.write_text("$root/bridge.config", "")?
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        db.insert_node(route_node("app.js", .JavaScript, 1, "GET", "/ping", 7))?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root,
+            bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let rules = sample_registry()
+        assert rules.names() == ["bad", "shared", "web"]
+        assert rules.lookup("web") is .Some("server")
+        let active = rules.detect(mut ctx)
+        assert active.applicable(.JavaScript) == ["shared", "web"]
+        assert active.applicable(.Python) == ["shared"]
+        let nodes: Vec<bloodcodegraph.model.Node> = []
+        let refs = active.extract("app.js", "app.get('/ping', ping)", .JavaScript, mut nodes)
+        assert nodes.len() == 1 && refs.len() == 2
+        assert nodes[0].id == "route:app.js:1:GET:/ping" && nodes[0].qualified_name == "app.js::GET:/ping"
+        assert refs[0].reference_name == "bridge" && refs[1].reference_name == nodes[0].id
+        let resolved = active.resolve(refs[0], mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
+        assert resolved.target_node_id == nodes[0].id
+        assert active.post_extract(mut ctx)?.len() == 1
+        let other = active.extract("app.py", "'/ping'", .Python, mut nodes)
+        assert other.len() == 1 && other[0].reference_name == "bridge"
+    }
+}
+
+test "empty language list disables file hooks and replacement leaves prior detections intact" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, SampleHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.write_text("$root/bridge.config", "")?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_graph(root, "")?)
+        defer ctx.close()
+        let rules = FrameworkRegistry.new()
+        assert rules.lookup("shared") is .None
+        rules.register("shared", "bridge", .None)
+        let before = rules.detect(mut ctx)
+        rules.register("shared", "bridge", .Some([]))
+        let after = rules.detect(mut ctx)
+        let nodes: Vec<bloodcodegraph.model.Node> = []
+        assert after.extract("a.js", "'/ping'", .JavaScript, mut nodes).is_empty()
+        assert nodes.is_empty()
+        assert before.extract("a.js", "'/ping'", .JavaScript, mut nodes).len() == 1
+        assert nodes.len() == 1 && nodes[0].name == "GET /ping" && nodes[0].kind == .Route
+        assert nodes[0].start_line == 1 && nodes[0].end_column == 9 && nodes[0].is_exported is .Some(true)
+    }
+}

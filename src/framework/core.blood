@@ -1,0 +1,120 @@
+namespace bloodcodegraph.framework
+
+// A layer dispatches by implementation key. The public registration name can
+// stay stable when a caller replaces the implementation or its language set.
+pub service FrameworkHooks {
+    fn detect(key: str, mut ctx: bloodcodegraph.resolve.ResolutionContext) -> bool fails { bloodcodegraph.db.SqlError };
+    fn extract(key: str, path: str, source: str, language: bloodcodegraph.model.Language,
+        nodes: Vec<bloodcodegraph.model.Node>) -> bloodcodegraph.resolve.FrameworkExtractionResult;
+    fn claims_reference(key: str, name: str) -> bool;
+    fn resolve(key: str, reference: bloodcodegraph.resolve.UnresolvedRef, mut ctx: bloodcodegraph.resolve.ResolutionContext)
+        -> Option<bloodcodegraph.resolve.ResolvedRef> fails { bloodcodegraph.db.SqlError };
+    fn post_extract(key: str, mut ctx: bloodcodegraph.resolve.ResolutionContext)
+        -> Vec<bloodcodegraph.model.Node> fails { bloodcodegraph.db.SqlError };
+}
+
+priv struct Rule {
+    priv name: str
+    priv key: str
+    priv languages: Option<Vec<bloodcodegraph.model.Language>>
+}
+
+priv fn Rule.supports(rule: Rule, language: bloodcodegraph.model.Language) -> bool {
+    if rule.languages is .Some(allowed) { return allowed.contains(language) }
+    true
+}
+
+pub struct FrameworkRegistry { priv rules: Map<str, Rule> }
+pub struct DetectedFrameworks { priv rules: Vec<Rule> }
+
+pub fn FrameworkRegistry.new() -> FrameworkRegistry { FrameworkRegistry { rules: Map.new() } }
+
+pub fn FrameworkRegistry.register(mut registry: FrameworkRegistry, name: str, key: str,
+    languages: Option<Vec<bloodcodegraph.model.Language>>) {
+    let _ = registry.rules.shift_remove(name)
+    registry.rules.insert(name.clone(), Rule { name: name.clone(), key: key.clone(), languages: languages.clone() })
+}
+
+pub fn FrameworkRegistry.names(registry: FrameworkRegistry) -> Vec<str> {
+    let names: Vec<str> = []
+    for name in registry.rules.keys_view() { names.push(name.clone()) }
+    move names
+}
+
+pub fn FrameworkRegistry.lookup(registry: FrameworkRegistry, name: str) -> Option<str> {
+    let .Some(rule) = registry.rules.get_view(name) else { return .None }
+    .Some(rule.key.clone())
+}
+
+pub fn FrameworkRegistry.detect(registry: FrameworkRegistry, mut ctx: bloodcodegraph.resolve.ResolutionContext)
+    -> DetectedFrameworks needs { FrameworkHooks } {
+    let active = DetectedFrameworks { rules: [] }
+    for name in registry.rules.keys_view() {
+        let .Some(rule) = registry.rules.get_view(name) else { continue }
+        // A failed probe only disables that rule for this pass.
+        if FrameworkHooks.detect(rule.key, mut ctx) ?? false { active.rules.push(rule.to_owned()) }
+    }
+    move active
+}
+
+pub fn DetectedFrameworks.applicable(active: DetectedFrameworks, language: bloodcodegraph.model.Language) -> Vec<str> {
+    let names: Vec<str> = []
+    for rule in active.rules {
+        if rule.supports(language) { names.push(rule.name.clone()) }
+    }
+    move names
+}
+
+// Append in registration order so later rules can refer to real declaration
+// IDs. A duplicate node may still contribute distinct pending references.
+pub fn DetectedFrameworks.extract(active: DetectedFrameworks, path: str, source: str, language: bloodcodegraph.model.Language,
+    mut nodes: Vec<bloodcodegraph.model.Node>) -> Vec<bloodcodegraph.resolve.UnresolvedRef> needs { FrameworkHooks } {
+    let refs: Vec<bloodcodegraph.resolve.UnresolvedRef> = []
+    let seen: Set<str> = Set.new()
+    for node in nodes { let _ = seen.insert(node.id.clone()) }
+    for rule in active.rules {
+        if !rule.supports(language) { continue }
+        let result = FrameworkHooks.extract(rule.key, path, source, language, nodes)
+        for node in result.nodes {
+            if seen.insert(node.id.clone()) { nodes.push(node.clone()) }
+        }
+        for reference in result.references { refs.push(reference.clone()) }
+    }
+    move refs
+}
+
+pub fn DetectedFrameworks.claims_reference(active: DetectedFrameworks, language: bloodcodegraph.model.Language,
+    name: str) -> bool needs { FrameworkHooks } {
+    for rule in active.rules {
+        if rule.supports(language) && FrameworkHooks.claims_reference(rule.key, name) { return true }
+    }
+    false
+}
+
+pub fn DetectedFrameworks.resolve(active: DetectedFrameworks, reference: bloodcodegraph.resolve.UnresolvedRef,
+    mut ctx: bloodcodegraph.resolve.ResolutionContext) -> Option<bloodcodegraph.resolve.ResolvedRef>
+    needs { FrameworkHooks } fails { bloodcodegraph.db.SqlError } {
+    for rule in active.rules {
+        if !rule.supports(reference.language) { continue }
+        let result = FrameworkHooks.resolve(rule.key, reference, mut ctx)?
+        if result is .Some(_) { return move result }
+    }
+    .None
+}
+
+pub fn DetectedFrameworks.post_extract(active: DetectedFrameworks, mut ctx: bloodcodegraph.resolve.ResolutionContext)
+    -> Vec<bloodcodegraph.model.Node> needs { FrameworkHooks } fails { bloodcodegraph.db.SqlError } {
+    let nodes: Vec<bloodcodegraph.model.Node> = []
+    for rule in active.rules {
+        for node in FrameworkHooks.post_extract(rule.key, mut ctx)? { nodes.push(node.clone()) }
+    }
+    move nodes
+}
+
+pub fn route_node(path: str, language: bloodcodegraph.model.Language, line: u64, method: str, route: str,
+    updated_at: i64) -> bloodcodegraph.model.Node {
+    let name = "$method $route"
+    bloodcodegraph.model.Node { id: "route:$path:$line:$method:$route", kind: .Route,
+        name: name.clone(), qualified_name: "$path::$method:$route", file_path: path.clone(), language,
+        start_line: line, end_line: line, start_column: 0, end_column: name.len(), is_exported: .Some(true), updated_at }
+}
