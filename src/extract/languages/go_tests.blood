@@ -1,0 +1,92 @@
+namespace bloodcodegraph.extract
+
+priv fn go_sample(path: str, source: str, owners: Vec<u64>) -> bloodcodegraph.model.ExtractionResult
+    needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    let r = extract_go(path, source)
+    let again = extract_go(path, source)
+    r.duration_ms = 0
+    again.duration_ms = 0
+    assert std.json.encode(r) == std.json.encode(again)
+    assert r.errors.is_empty() && r.nodes.len() == owners.len() + 1
+    assert r.nodes[0].kind == .File && r.edges.len() == owners.len()
+    for i in 0..owners.len() {
+        assert r.nodes[i + 1].language == .Go
+        assert r.edges[i].kind == .Contains && r.edges[i].source == r.nodes[owners[i]].id
+        assert r.edges[i].target == r.nodes[i + 1].id
+    }
+    r
+}
+
+test "Go type specs distinguish structs, interfaces and defined types" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = go_sample("src/types.go", "package shop\ntype Service struct { db *Database }\ntype Reader interface {\n Get(id string) (*api.User, error)\n}\ntype count int\n", [0, 0, 2, 0])
+        assert r.nodes[1].kind == .Struct && r.nodes[1].qualified_name == "types.go::Service"
+        assert r.nodes[1].start_column == 5 && r.nodes[1].end_column == 36
+        assert r.nodes[2].kind == .Interface && r.nodes[2].end_line == 5
+        let m = r.nodes[3]
+        assert m.kind == .Method && m.qualified_name == "types.go::Reader::Get"
+        assert m.signature == .Some("(id string) (*api.User, error)") && m.return_type == .Some("User")
+        assert m.is_exported == .Some(true) && m.start_line == 4 && m.start_column == 1
+        assert r.nodes[4].kind == .TypeAlias && r.nodes[4].is_exported == .Some(false)
+        assert r.unresolved_references.len() == 3
+        expect_ref(r, 1, .TypeOf, "Database", 2, 26)
+        expect_ref(r, 4, .TypeOf, "count", 6, 5)
+        expect_ref(r, 4, .TypeOf, "int", 6, 11)
+    }
+}
+
+test "Go receiver methods retain external type clues without inventing owners" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = go_sample("src/actions.go", "package shop\nfunc (s *Service) GetUser(id string) (u *api.User[T], err error) {\n return s.db.FindUser(id)\n}\nfunc (*Service) close() {}\nfunc (s Service) Save() {}\n", [0, 0, 0])
+        let m = r.nodes[1]
+        assert m.kind == .Method && m.name == "GetUser" && m.qualified_name == "Service::GetUser"
+        assert m.start_line == 2 && m.start_column == 0 && m.end_line == 4 && m.end_column == 1
+        assert m.return_type == .Some("User") && m.is_exported == .Some(true)
+        assert r.nodes[2].qualified_name == "Service::close" && r.nodes[2].is_exported == .Some(false)
+        assert r.nodes[3].qualified_name == "Service::Save"
+        expect_ref(r, 1, .TypeOf, "Service", 2, 9)
+        expect_ref(r, 1, .Calls, "s.db.FindUser", 3, 8)
+        for ref in r.unresolved_references { assert ref.reference_kind != .Returns && ref.reference_name != "db" }
+    }
+}
+
+test "Go package prefixes survive calls and generic literals without local symbols" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = go_sample("main.go", "package main\nfunc ProcessOrder(order Order) (Receipt, error) {\n x := api.Make(order)\n return api.Receipt[Item]{x}, nil\n}\n", [0])
+        let f = r.nodes[1]
+        assert f.kind == .Function && f.qualified_name == "main.go::ProcessOrder"
+        assert f.signature == .Some("(order Order) (Receipt, error)") && f.return_type == .Some("Receipt")
+        expect_ref(r, 1, .Calls, "api.Make", 3, 6)
+        expect_ref(r, 1, .Instantiates, "api.Receipt", 4, 8)
+        expect_ref(r, 1, .TypeOf, "Item", 4, 20)
+        for ref in r.unresolved_references { assert ref.reference_name != "Receipt[Item]" && ref.reference_kind != .Returns }
+    }
+}
+
+test "Go import specs and initializer references keep independent locations" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = go_sample("init.go", "package shop\nimport \"fmt\"\nimport (\n api `example/api`\n _ \"hooks\"\n \"\"\n)\nvar Default = api.New()\nconst limit = 2\nvar first, second = 1, 2\n", [0, 0, 0, 0, 0, 0])
+        for i in 1..4 { assert r.nodes[i].kind == .Import }
+        assert r.nodes[2].name == "example/api" && r.nodes[2].signature == .Some("api `example/api`")
+        assert r.nodes[4].kind == .Variable && r.nodes[4].is_exported == .Some(true)
+        assert r.nodes[5].kind == .Constant && r.nodes[6].name == "first"
+        assert r.unresolved_references.len() == 4
+        expect_ref(r, 0, .Imports, "fmt", 2, 7)
+        expect_ref(r, 0, .Imports, "example/api", 4, 1)
+        expect_ref(r, 0, .Imports, "hooks", 5, 1)
+        expect_ref(r, 4, .Calls, "api.New", 8, 14)
+    }
+}
+
+test "Go interface ownership stops at direct methods and slices have no constructor name" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = go_sample("api.go", "package api\ntype API interface {\n interface { Hidden() }\n Run() func()\n}\nfunc build() { _ = []Item{Item{}} }\n", [0, 1, 0])
+        assert r.nodes[2].qualified_name == "api.go::API::Run" && r.nodes[2].return_type == .None
+        assert r.nodes[3].name == "build" && r.nodes[3].is_exported == .Some(false)
+        expect_ref(r, 3, .Instantiates, "Item", 6, 26)
+        for ref in r.unresolved_references {
+            assert ref.reference_name != "Hidden"
+            if ref.reference_kind == .Instantiates { assert ref.column == 26 }
+        }
+    }
+}

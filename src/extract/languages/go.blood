@@ -1,0 +1,163 @@
+namespace bloodcodegraph.extract
+
+pub fn extract_go(path: str, source: str) -> bloodcodegraph.model.ExtractionResult
+    needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    extract_with_hook(path, source, .Go, LanguageExtractor {}) { ctx, tree, node, kind =>
+        // Go's package clause does not open a scope in the reference extractor.
+        let top = ctx.depth() == 1
+        if ctx.result.nodes[ctx.owner()].kind == .Interface {
+            return match kind {
+                "interface_type" => .Children,
+                "method_elem" | "method_spec" => go_callable(mut ctx, tree, node, .Method),
+                _ => .Skip
+            }
+        }
+        match kind {
+            "package_clause" => .Skip,
+            "import_declaration" => .Children,
+            "import_spec" => {
+                go_import(mut ctx, tree, node)
+                .Skip
+            },
+            "type_spec" if top => go_type(mut ctx, tree, node),
+            "function_declaration" => go_callable(mut ctx, tree, node, .Function),
+            "method_declaration" => go_callable(mut ctx, tree, node, .Method),
+            "var_spec" | "const_spec" if top => go_binding(mut ctx, tree, node, kind),
+            // Declaration scans already emitted TypeOf, including body identifiers.
+            "type_identifier" => .Skip,
+            _ => .Delegate
+        }
+    }
+}
+
+priv fn go_import(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node) needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(path) = tree.field(node, "path") else { return }
+    let literal = tree.text(path).trim()
+    if literal.len() <= 2 { return }
+    let name = literal[1..literal.len() - 1].clone()
+    let extra = NodeExtra { signature: .Some(tree.text(node).trim()) }
+    if ctx.create_node(tree, node, .Import, name, extra) is .Some(_) {
+        ctx.pending(tree, node, name, .Imports)
+    }
+}
+
+priv fn go_binding(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node, kind: str) -> Visit needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(key) = tree.named_child(node, 0) else { return .Skip }
+    if tree.kind(key) != "identifier" || tree.is_missing(key) { return .Skip }
+    let name = tree.text(key)
+    let symbol: bloodcodegraph.model.NodeKind = if kind == "const_spec" { .Constant } else { .Variable }
+    let extra = NodeExtra { exported: std.text.is_ascii_upper(name.byte(0)) }
+    if ctx.create_node(tree, node, symbol, name, extra) is .Some(index) { ctx.push_scope(index) }
+    .Only("value")
+}
+
+priv fn go_type(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node) -> Visit needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(key) = tree.field(node, "name") else { return .Skip }
+    let .Some(value) = tree.field(node, "type") else { return .Skip }
+    let name = tree.text(key)
+    if name.is_empty() { return .Skip }
+    let symbol: bloodcodegraph.model.NodeKind = match tree.kind(value) {
+        "interface_type" => .Interface,
+        "struct_type" => .Struct,
+        _ => .TypeAlias
+    }
+    let extra = NodeExtra { exported: std.text.is_ascii_upper(name.byte(0)) }
+    if ctx.create_node(tree, node, symbol, name, extra) is .Some(index) {
+        ctx.push_scope(index)
+        if symbol == .Interface { return .Only("type") }
+        // A bare type identifier has no children, so the baseline scans the spec.
+        go_type_refs(mut ctx, tree, if tree.kind(value) == "type_identifier" { node } else { value })
+    }
+    .Skip
+}
+
+priv fn go_type_refs(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node) needs { bloodcodegraph.syntax.TreeSitter } {
+    let stack: Vec<bloodcodegraph.syntax.Node> = [node]
+    while !stack.is_empty() {
+        let current = stack.pop() catch { std.NotFound {} => break }
+        let kind = tree.kind(current)
+        if (kind == "identifier" || kind == "type_identifier") && !tree.is_missing(current) {
+            ctx.pending(tree, current, tree.text(current), .TypeOf)
+        }
+        let i = tree.named_child_count(current)
+        while i > 0 {
+            i -= 1
+            if tree.named_child(current, i) is .Some(child) { stack.push(child) }
+        }
+    }
+}
+
+priv fn go_receiver(raw: str) -> str {
+    let words = std.text.split_whitespace(raw)
+    if words.is_empty() { return "" }
+    let word = words[words.len() - 1]
+    let start: u64 = 0
+    while start < word.len() && (word.byte(start) == '(' || word.byte(start) == '*') { start += 1 }
+    let end = start
+    while end < word.len() && (std.text.is_ascii_alnum(word.byte(end)) || word.byte(end) == '_') { end += 1 }
+    word[start..end].clone()
+}
+
+priv fn go_return_type(tree: bloodcodegraph.syntax.Tree, result: bloodcodegraph.syntax.Node)
+    -> Option<str> needs { bloodcodegraph.syntax.TreeSitter } {
+    let value = result
+    if tree.kind(result) == "parameter_list" {
+        for i in 0..tree.named_child_count(result) {
+            let .Some(part) = tree.named_child(result, i) else { continue }
+            if tree.kind(part) != "parameter_declaration" { continue }
+            value = tree.field(part, "type") ?? part
+            break
+        }
+    }
+    if tree.kind(value) == "pointer_type" {
+        if tree.named_child(value, 0) is .Some(inner) { value = inner }
+    }
+    let depth: u64 = 0
+    let clean = ""
+    for c in tree.text(value).trim().chars() {
+        if c == '[' { depth += 1 }
+        else if c == ']' { if depth > 0 { depth -= 1 } }
+        else if depth == 0 && c != '<' && c != '>' && !(clean.is_empty() && c == '*') {
+            std.text.push_scalar(mut clean, c)
+        }
+    }
+    let parts = clean.split(".")
+    let name = parts[parts.len() - 1].trim()
+    if name.is_empty() || std.text.is_ascii_digit(name.byte(0)) { return .None }
+    for i in 0..name.len() {
+        if !std.text.is_ascii_alnum(name.byte(i)) && name.byte(i) != '_' { return .None }
+    }
+    .Some(name)
+}
+
+priv fn go_callable(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node, symbol: bloodcodegraph.model.NodeKind)
+    -> Visit needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(key) = tree.field(node, "name") else { return .Only("body") }
+    let name = tree.text(key)
+    if name.is_empty() { return .Only("body") }
+    let extra = NodeExtra { exported: std.text.is_ascii_upper(name.byte(0)) }
+    if tree.field(node, "receiver") is .Some(receiver) {
+        let owner = go_receiver(tree.text(receiver))
+        if !owner.is_empty() { extra.qualified_name = .Some("${owner}::$name") }
+    }
+    if tree.field(node, "parameters") is .Some(params) {
+        let signature = tree.text(params)
+        if tree.field(node, "result") is .Some(result) {
+            signature.push(" ")
+            signature.push(tree.text(result))
+            extra.return_type = go_return_type(tree, result)
+        }
+        extra.signature = .Some(signature)
+    }
+    if ctx.create_node(tree, node, symbol, name, extra) is .Some(index) {
+        if ctx.result.nodes[ctx.owner()].kind == .Interface { return .Skip }
+        ctx.push_scope(index)
+        go_type_refs(mut ctx, tree, node)
+    }
+    .Only("body")
+}
