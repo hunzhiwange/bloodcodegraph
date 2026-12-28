@@ -1,0 +1,217 @@
+namespace bloodcodegraph.extract
+
+pub fn extract_r(path: str, source: str) -> bloodcodegraph.model.ExtractionResult
+    needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    extract_with_hook(path, source, .R, LanguageExtractor {}) { ctx, tree, node, kind =>
+        if ctx.result.nodes[ctx.owner()].kind == .Class {
+            match kind {
+                "arguments" => return .Children,
+                "argument" => return r_member(mut ctx, tree, node),
+                "call" => return .Only("arguments"),
+                _ => return .Skip
+            }
+        }
+        match kind {
+            "binary_operator" => r_binding(mut ctx, tree, node),
+            "call" => r_call(mut ctx, tree, node),
+            "argument" => r_generic_argument(ctx, tree, node),
+            "function_definition" => if r_bound_function(ctx, tree, node) { .Only("body") } else { .Delegate },
+            _ => .Delegate
+        }
+    }
+}
+
+// Only special forms use the namespace RHS. Ordinary calls retain the full callee.
+priv fn r_callee(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    -> str needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(f) = tree.field(node, "function") else { return "" }
+    if tree.kind(f) == "identifier" { return tree.text(f) }
+    if tree.kind(f) == "namespace_operator" && tree.field(f, "rhs") is .Some(rhs) {
+        return tree.text(rhs)
+    }
+    ""
+}
+
+priv fn r_class(name: str) -> bool {
+    name == "setClass" || name == "setRefClass" || name == "R6Class" || name == "ggproto"
+}
+
+priv fn r_generic(name: str) -> bool { name == "setGeneric" || name == "setMethod" }
+
+priv fn r_constant(name: str) -> bool {
+    if name.is_empty() || name.byte(0) < 'A' || name.byte(0) > 'Z' { return false }
+    for i in 1..name.len() {
+        let c = name.byte(i)
+        if (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' { continue }
+        return false
+    }
+    true
+}
+
+priv fn r_signature(tree: bloodcodegraph.syntax.Tree, value: bloodcodegraph.syntax.Node)
+    -> NodeExtra needs { bloodcodegraph.syntax.TreeSitter } {
+    let extra = NodeExtra {}
+    if tree.field(value, "parameters") is .Some(params) { extra.signature = .Some(tree.text(params)) }
+    extra
+}
+
+priv fn r_binding(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    -> Visit needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(op) = tree.field(node, "operator") else { return .Delegate }
+    let right = match tree.text(op) {
+        "<-" | "<<-" | "=" => false,
+        "->" | "->>" => true,
+        _ => return .Delegate
+    }
+    let target = if right { "rhs" } else { "lhs" }
+    let field = if right { "lhs" } else { "rhs" }
+    let .Some(key) = tree.field(node, target) else { return .Delegate }
+    if tree.kind(key) != "identifier" { return .Delegate }
+    let .Some(value) = tree.field(node, field) else { return .Delegate }
+    let name = tree.text(key)
+    if !right && tree.kind(value) == "function_definition" {
+        let .Some(index) = ctx.create_node(tree, node, .Function, name, r_signature(tree, value)) else { return .Skip }
+        ctx.push_scope(index)
+        return .Only(field)
+    }
+    let .Some(parent) = tree.parent(node) else { return .Delegate }
+    if tree.kind(parent) != "program" { return .Delegate }
+    if !right && tree.kind(value) == "call" {
+        let callee = r_callee(tree, value)
+        if r_class(callee) || r_generic(callee) { return .Only(field) }
+    }
+    let symbol: bloodcodegraph.model.NodeKind = if r_constant(name) { .Constant } else { .Variable }
+    let _ = ctx.create_node(tree, node, symbol, name, NodeExtra {})
+    .Only(field)
+}
+
+priv fn r_literal(tree: bloodcodegraph.syntax.Tree, value: bloodcodegraph.syntax.Node)
+    -> Option<str> needs { bloodcodegraph.syntax.TreeSitter } {
+    if tree.kind(value) == "identifier" { return .Some(tree.text(value)) }
+    if tree.kind(value) != "string" { return .None }
+    for i in 0..tree.named_child_count(value) {
+        if tree.named_child(value, i) is .Some(part) && tree.kind(part) == "string_content" {
+            return .Some(tree.text(part))
+        }
+    }
+    .Some("")
+}
+
+priv fn r_first(tree: bloodcodegraph.syntax.Tree, args: bloodcodegraph.syntax.Node)
+    -> Option<str> needs { bloodcodegraph.syntax.TreeSitter } {
+    for i in 0..tree.named_child_count(args) {
+        let .Some(arg) = tree.named_child(args, i) else { continue }
+        if tree.kind(arg) != "argument" { continue }
+        let .Some(value) = tree.field(arg, "value") else { return .None }
+        return r_literal(tree, value)
+    }
+    .None
+}
+
+priv fn r_implementation(tree: bloodcodegraph.syntax.Tree, args: bloodcodegraph.syntax.Node)
+    -> Option<bloodcodegraph.syntax.Node> needs { bloodcodegraph.syntax.TreeSitter } {
+    for i in 0..tree.named_child_count(args) {
+        let .Some(arg) = tree.named_child(args, i) else { continue }
+        if tree.kind(arg) == "argument" && tree.field(arg, "value") is .Some(value) &&
+            tree.kind(value) == "function_definition" { return .Some(value) }
+    }
+    .None
+}
+
+priv fn r_call(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    -> Visit needs { bloodcodegraph.syntax.TreeSitter } {
+    let callee = r_callee(tree, node)
+    let loader = callee == "library" || callee == "require" || callee == "requireNamespace" ||
+        callee == "loadNamespace" || callee == "source"
+    if !loader && !r_class(callee) && !r_generic(callee) { return .Delegate }
+    let .Some(args) = tree.field(node, "arguments") else { return .Delegate }
+    let .Some(name) = r_first(tree, args) else {
+        if loader { return .Skip }
+        return .Delegate
+    }
+    if loader {
+        let signature = ""
+        let count: u64 = 0
+        for c in tree.text(node).trim().chars() {
+            if count == 100 { break }
+            std.text.push_scalar(mut signature, c)
+            count += 1
+        }
+        if ctx.create_node(tree, node, .Import, name, NodeExtra { signature: .Some(signature) }) is .Some(_) {
+            ctx.pending(tree, node, name, .Imports)
+        }
+        return .Skip
+    }
+    let extra = NodeExtra {}
+    let symbol: bloodcodegraph.model.NodeKind = .Class
+    if r_generic(callee) {
+        symbol = .Function
+        if r_implementation(tree, args) is .Some(value) { extra = r_signature(tree, value) }
+    }
+    let .Some(index) = ctx.create_node(tree, node, symbol, name, extra) else { return .Skip }
+    ctx.push_scope(index)
+    .Only("arguments")
+}
+
+priv fn r_owner_at(ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    -> bool needs { bloodcodegraph.syntax.TreeSitter } {
+    let owner = ctx.result.nodes[ctx.owner()]
+    let span = tree.range(node)
+    span.start_row.to_u64() + 1 == owner.start_line && span.start_column.to_u64() == owner.start_column
+}
+
+// A named binding visits just its body. Anonymous callbacks keep normal descent.
+priv fn r_bound_function(ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    -> bool needs { bloodcodegraph.syntax.TreeSitter } {
+    if ctx.depth() == 1 { return false }
+    let .Some(parent) = tree.parent(node) else { return false }
+    if r_owner_at(ctx, tree, parent) { return true }
+    if tree.kind(parent) != "argument" { return false }
+    let .Some(args) = tree.parent(parent) else { return false }
+    let .Some(call) = tree.parent(args) else { return false }
+    r_owner_at(ctx, tree, call)
+}
+
+// Only filter arguments belonging to the declaration call itself.
+priv fn r_generic_argument(ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree, arg: bloodcodegraph.syntax.Node)
+    -> Visit needs { bloodcodegraph.syntax.TreeSitter } {
+    let owner = ctx.result.nodes[ctx.owner()]
+    if owner.kind != .Function { return .Delegate }
+    let .Some(args) = tree.parent(arg) else { return .Delegate }
+    let .Some(call) = tree.parent(args) else { return .Delegate }
+    if !r_owner_at(ctx, tree, call) { return .Delegate }
+    if tree.field(arg, "value") is .Some(value) && tree.kind(value) == "function_definition" &&
+        r_implementation(tree, args) is .Some(first) && tree.range(first).start_byte == tree.range(value).start_byte {
+        return .Only("value")
+    }
+    .Skip
+}
+
+priv fn r_member(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree, arg: bloodcodegraph.syntax.Node)
+    -> Visit needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(value) = tree.field(arg, "value") else { return .Skip }
+    let .Some(args) = tree.parent(arg) else { return .Skip }
+    let .Some(call) = tree.parent(args) else { return .Skip }
+    let direct = r_class(r_callee(tree, call))
+    let .Some(key) = tree.field(arg, "name") else {
+        if !direct || tree.kind(value) != "identifier" { return .Skip }
+        let cursor = arg
+        let previous: u64 = 0
+        while tree.prev_named_sibling(cursor) is .Some(prev) {
+            if tree.kind(prev) == "argument" && tree.field(prev, "name") is .None { previous += 1 }
+            cursor = prev
+        }
+        if previous == 1 { ctx.pending(tree, value, tree.text(value), .Extends) }
+        return .Skip
+    }
+    let name = tree.text(key)
+    if direct && (name == "inherit" || name == "contains") {
+        if r_literal(tree, value) is .Some(parent) { ctx.pending(tree, value, parent, .Extends) }
+        return .Skip
+    }
+    if direct && tree.kind(value) == "call" && r_callee(tree, value) == "list" { return .Only("value") }
+    if tree.kind(value) != "function_definition" { return .Skip }
+    let .Some(index) = ctx.create_node(tree, arg, .Method, name, r_signature(tree, value)) else { return .Skip }
+    ctx.push_scope(index)
+    .Only("value")
+}

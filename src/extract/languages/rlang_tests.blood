@@ -1,0 +1,106 @@
+namespace bloodcodegraph.extract
+
+priv fn r_sample(source: str, owners: Vec<u64>) -> bloodcodegraph.model.ExtractionResult
+    needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    let r = extract_r("analysis.R", source)
+    let again = extract_r("analysis.R", source)
+    r.duration_ms = 0
+    again.duration_ms = 0
+    assert std.json.encode(r) == std.json.encode(again)
+    assert r.errors.is_empty() && r.nodes.len() == owners.len() + 1
+    assert r.nodes[0].kind == .File && r.edges.len() == owners.len()
+    for i in 0..owners.len() {
+        assert r.nodes[i + 1].language == .R
+        assert r.edges[i].kind == .Contains && r.edges[i].source == r.nodes[owners[i]].id
+        assert r.edges[i].target == r.nodes[i + 1].id
+    }
+    r
+}
+
+test "R function bindings scope nested calls and omit locals and parameter defaults" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = r_sample("fit <- function(x = init()) {\n  helper <<- \\(y) scale(y)\n  tmp <- stats::lm(helper(x))\n}\nnorm = function(x) sd(x)\n", [0, 1, 0])
+        let f = r.nodes[1]
+        assert f.kind == .Function && f.qualified_name == "analysis.R::fit"
+        assert f.signature == .Some("(x = init())") && f.start_line == 1 && f.end_line == 4 && f.end_column == 1
+        assert r.nodes[2].kind == .Function && r.nodes[2].qualified_name == "analysis.R::fit::helper"
+        assert r.nodes[2].signature == .Some("(y)") && r.nodes[2].start_column == 2
+        assert r.nodes[3].kind == .Function && r.nodes[3].name == "norm"
+        assert r.unresolved_references.len() == 4
+        expect_ref(r, 2, .Calls, "scale", 2, 18)
+        expect_ref(r, 1, .Calls, "stats::lm", 3, 9)
+        expect_ref(r, 1, .Calls, "helper", 3, 19)
+        expect_ref(r, 3, .Calls, "sd", 5, 19)
+    }
+}
+
+test "R top-level bindings follow arrow direction and ASCII constant names" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = r_sample("A.B_2 <<- 1\nmax_iter = build()\ncompute(df) -> result\n42 ->> LIMIT\nobj$$x <- 3\na == b\n", [0, 0, 0, 0])
+        assert r.nodes[1].kind == .Constant && r.nodes[1].name == "A.B_2"
+        assert r.nodes[2].kind == .Variable && r.nodes[2].qualified_name == "analysis.R::max_iter"
+        assert r.nodes[3].kind == .Variable && r.nodes[3].name == "result"
+        assert r.nodes[3].start_column == 0 && r.nodes[3].end_column == 21
+        assert r.nodes[4].kind == .Constant && r.nodes[4].name == "LIMIT"
+        assert r.unresolved_references.len() == 2
+        expect_ref(r, 0, .Calls, "build", 2, 11)
+        expect_ref(r, 0, .Calls, "compute", 3, 0)
+    }
+}
+
+test "R imports accept literals and identifiers and consume dynamic loader calls" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = r_sample("base::library(dplyr)\nrequire(stats)\nrequireNamespace('jsonlite')\nloadNamespace(pkg)\nf <- function() source('helpers.R')\nlibrary(paste(x))\n", [0, 0, 0, 0, 0, 5])
+        for i in [1u64, 2, 3, 4, 6] { assert r.nodes[i].kind == .Import }
+        assert r.nodes[1].signature == .Some("base::library(dplyr)")
+        assert r.nodes[6].qualified_name == "analysis.R::f::helpers.R"
+        assert r.unresolved_references.len() == 5
+        expect_ref(r, 0, .Imports, "dplyr", 1, 0)
+        expect_ref(r, 0, .Imports, "stats", 2, 0)
+        expect_ref(r, 0, .Imports, "jsonlite", 3, 0)
+        expect_ref(r, 0, .Imports, "pkg", 4, 0)
+        expect_ref(r, 5, .Imports, "helpers.R", 5, 16)
+    }
+}
+
+test "R class constructors own parents and direct or listed methods without alias variables" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = r_sample("Alias <- R6::R6Class('Stack', inherit = Base,\n  public = list(x = init(), push = function(v) save(v)))\nP <- ggproto('Point', Geom, draw = function() grid::plot())\nsetClass('Cat', contains = 'Animal')\n", [0, 1, 0, 3, 0])
+        assert r.nodes[1].kind == .Class && r.nodes[1].name == "Stack"
+        assert r.nodes[1].start_column == 9 && r.nodes[1].end_line == 2
+        assert r.nodes[2].kind == .Method && r.nodes[2].qualified_name == "analysis.R::Stack::push"
+        assert r.nodes[2].signature == .Some("(v)") && r.nodes[2].start_column == 28
+        assert r.nodes[3].kind == .Class && r.nodes[3].name == "Point"
+        assert r.nodes[4].kind == .Method && r.nodes[4].name == "draw"
+        assert r.nodes[5].kind == .Class && r.nodes[5].name == "Cat"
+        assert r.unresolved_references.len() == 5
+        expect_ref(r, 1, .Extends, "Base", 1, 40)
+        expect_ref(r, 2, .Calls, "save", 2, 47)
+        expect_ref(r, 3, .Extends, "Geom", 3, 22)
+        expect_ref(r, 4, .Calls, "grid::plot", 3, 46)
+        expect_ref(r, 5, .Extends, "Animal", 4, 27)
+    }
+}
+
+test "R generic and method declarations visit only the first implementation body" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = r_sample("alias <- setGeneric('show', function(x) display(x))\nsetMethod('show', sig(), function(y) print(y), function() ignore())\n", [0, 0])
+        for item in r.nodes {
+            if item.kind != .File { assert item.kind == .Function && item.name == "show" }
+        }
+        assert r.nodes[1].signature == .Some("(x)") && r.nodes[2].signature == .Some("(y)")
+        assert r.unresolved_references.len() == 2
+        expect_ref(r, 1, .Calls, "display", 1, 40)
+        expect_ref(r, 2, .Calls, "print", 2, 37)
+    }
+}
+
+test "R anonymous callbacks retain default calls inside named functions" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = r_sample("f <- function() map(function(z = seed()) use(z))\n", [0])
+        assert r.unresolved_references.len() == 3
+        expect_ref(r, 1, .Calls, "map", 1, 16)
+        expect_ref(r, 1, .Calls, "seed", 1, 33)
+        expect_ref(r, 1, .Calls, "use", 1, 41)
+    }
+}
