@@ -1,0 +1,206 @@
+namespace bloodcodegraph.extract
+
+priv fn declaration_probe(tree: bloodcodegraph.syntax.Tree, source: str,
+    language: bloodcodegraph.model.Language, rules: LanguageExtractor)
+    -> bloodcodegraph.model.ExtractionResult needs { bloodcodegraph.syntax.TreeSitter } {
+    assert !tree.has_error(tree.root())
+    let walk = walk_tree(tree, source, "demo.ts", language, rules)
+    let decision: Visit = .Delegate
+    while walk.next(tree, decision) is .Some(node) {
+        let kind = walk.kind()
+        decision = visit_declaration(mut walk.ctx, tree, node, kind, rules)
+        if decision is .Delegate && kind == "call_expression" {
+            let .Some(target) = tree.field(node, "function") else { continue }
+            walk.ctx.pending(tree, target, tree.text(target), .Calls)
+            decision = .Children
+        }
+    }
+    walk.ctx.result
+}
+
+priv fn declaration_rules() -> LanguageExtractor {
+    LanguageExtractor { declarations: [
+        SyntaxRule { kind: "class_declaration", symbol: .Class },
+        SyntaxRule { kind: "public_field_definition", symbol: .Property },
+        SyntaxRule { kind: "field_definition", symbol: .Property, name_field: "property" },
+        SyntaxRule { kind: "method_definition", symbol: .Method },
+        SyntaxRule { kind: "function_declaration", symbol: .Function },
+        SyntaxRule { kind: "arrow_function", symbol: .Function },
+        SyntaxRule { kind: "function_expression", symbol: .Function },
+        SyntaxRule { kind: "variable_declarator", symbol: .Variable, scoped: false },
+        SyntaxRule { kind: "interface_declaration", symbol: .Interface },
+        SyntaxRule { kind: "property_signature", symbol: .Property },
+        SyntaxRule { kind: "type_alias_declaration", symbol: .TypeAlias },
+        SyntaxRule { kind: "enum_declaration", symbol: .Enum },
+        SyntaxRule { kind: "enum_assignment", symbol: .EnumMember },
+        SyntaxRule { kind: "property_identifier", symbol: .EnumMember, name_field: "" }
+    ] }
+}
+
+test "fields only promote callable values and keep their enclosing class" {
+    provide { bloodcodegraph.syntax.TreeSitter } {
+        let parser = bloodcodegraph.syntax.new_parser()?
+        defer parser.close()
+        let source = "class App {\n public fonts: Fonts;\n private static n = 0;\n click = () => run();\n scroll = throttle(() => move(), 5);\n save = function named() {};\n get value(): number { return 1 }\n}\ndone()"
+        let tree = parser.parse("typescript", source, 0)?
+        defer tree.close()
+        let r = declaration_probe(tree, source, .TypeScript, declaration_rules())
+        assert r.nodes.len() == 8 && r.edges.len() == 7
+        assert r.nodes[2].kind == .Property && r.nodes[2].visibility == .Some(.Public)
+        assert r.nodes[2].signature == .Some("Fonts fonts")
+        assert r.nodes[3].kind == .Property && r.nodes[3].visibility == .Some(.Private)
+        assert r.nodes[3].is_static == .Some(true)
+        for i in 4..8 {
+            assert r.nodes[i].kind == .Method
+            assert r.edges[i - 1].source == r.nodes[1].id && r.edges[i - 1].target == r.nodes[i].id
+        }
+        assert r.nodes[4].qualified_name == "demo.ts::App::click"
+        assert r.nodes[7].signature == .Some("(): number")
+        let refs = r.unresolved_references
+        assert refs.len() == 4
+        assert refs[0].reference_name == "run" && refs[0].from_node_id == r.nodes[4].id
+        assert refs[2].reference_name == "move" && refs[2].from_node_id == r.nodes[5].id
+        assert refs[3].reference_name == "done" && refs[3].from_node_id == r.nodes[0].id
+    }
+}
+
+test "delegated arrows use value span and one body visit" {
+    provide { bloodcodegraph.syntax.TreeSitter } {
+        let parser = bloodcodegraph.syntax.new_parser()?
+        defer parser.close()
+        let source = "/** compute */\nexport const work = async (x: X): Promise<X> => use(x);\nlet y = init();\nfunction outer() { each(() => nested()); }\nlast();"
+        let tree = parser.parse("typescript", source, 0)?
+        defer tree.close()
+        let r = declaration_probe(tree, source, .TypeScript, declaration_rules())
+        assert r.nodes.len() == 4
+        let f = r.nodes[1]
+        assert f.kind == .Function && f.qualified_name == "demo.ts::work"
+        assert f.start_line == 2 && f.start_column == 20 && f.end_column == 54
+        assert f.docstring == .Some("compute") && f.is_exported == .Some(true) && f.is_async == .Some(true)
+        assert f.signature == .Some("(x: X): Promise<X>") && f.return_type == .Some("Promise<X>")
+        assert r.nodes[2].kind == .Variable && r.nodes[2].signature == .Some("= init()")
+        let owners: Vec<u64> = [1, 0, 3, 3, 0]
+        assert r.unresolved_references.len() == owners.len()
+        for i in 0..owners.len() {
+            assert r.unresolved_references[i].from_node_id == r.nodes[owners[i]].id
+        }
+    }
+}
+
+test "only exported store objects contribute action functions once" {
+    provide { bloodcodegraph.syntax.TreeSitter } {
+        let parser = bloodcodegraph.syntax.new_parser()?
+        defer parser.close()
+        let source = "export const store = create(persist(() => ({ 'load': async () => reset(), reset() {} })));\nexport const other = create(() => { return { bump: () => inc() } });\nconst local = wrap(() => ({ noise: () => {} }));\nexport const actions = { save: function() {} };"
+        let tree = parser.parse("typescript", source, 0)?
+        defer tree.close()
+        let r = declaration_probe(tree, source, .TypeScript, declaration_rules())
+        let names = ["store", "load", "reset", "other", "bump", "local", "actions", "save"]
+        assert r.nodes.len() == names.len() + 1
+        for i in 0..names.len() {
+            let name = names[i]
+            assert r.nodes[i + 1].qualified_name == "demo.ts::$name"
+            assert r.edges[i].source == r.nodes[0].id
+        }
+        for i in 1..9 {
+            if i == 1 || i == 4 || i == 6 || i == 7 { assert r.nodes[i].kind == .Constant }
+            else { assert r.nodes[i].kind == .Function }
+        }
+        let hits: u64 = 0
+        for ref in r.unresolved_references {
+            if ref.reference_name == "reset" || ref.reference_name == "inc" {
+                let index: u64 = if ref.reference_name == "reset" { 2 } else { 5 }
+                assert ref.from_node_id == r.nodes[index].id
+                hits += 1
+            }
+        }
+        assert hits == 2
+    }
+}
+
+test "enum members stay inside enums and decorators point back to the declaration" {
+    provide { bloodcodegraph.syntax.TreeSitter } {
+        let parser = bloodcodegraph.syntax.new_parser()?
+        defer parser.close()
+        let source = "type Key = string;\ninterface Entry { id: Key }\nenum Mode { Auto, Fixed = 3 }\n@ns.Service()\nclass C { @log run() {} }"
+        let tree = parser.parse("typescript", source, 0)?
+        defer tree.close()
+        let r = declaration_probe(tree, source, .TypeScript, declaration_rules())
+        assert r.nodes.len() == 9
+        assert r.nodes[1].kind == .TypeAlias && r.nodes[1].name == "Key"
+        assert r.nodes[2].kind == .Interface && r.nodes[3].qualified_name == "demo.ts::Entry::id"
+        assert r.nodes[3].signature == .Some("Key id")
+        assert r.nodes[4].kind == .Enum
+        assert r.nodes[5].kind == .EnumMember && r.nodes[5].qualified_name == "demo.ts::Mode::Auto"
+        assert r.nodes[6].kind == .EnumMember && r.nodes[6].qualified_name == "demo.ts::Mode::Fixed"
+        let refs = r.unresolved_references
+        assert refs.len() == 2
+        assert refs[0].reference_kind == .Decorates && refs[0].reference_name == "Service"
+        assert refs[0].from_node_id == r.nodes[7].id && refs[0].line == 4 && refs[0].column == 0
+        assert refs[1].reference_name == "log" && refs[1].from_node_id == r.nodes[8].id
+        assert r.nodes[8].qualified_name == "demo.ts::C::run"
+    }
+}
+
+test "javascript property name field and function valued methods" {
+    provide { bloodcodegraph.syntax.TreeSitter } {
+        let parser = bloodcodegraph.syntax.new_parser()?
+        defer parser.close()
+        let source = "class App { config = { retries: 3 }; onClick = () => this.run(); run() {} }"
+        let tree = parser.parse("javascript", source, 0)?
+        defer tree.close()
+        let r = declaration_probe(tree, source, .JavaScript, declaration_rules())
+        assert r.nodes.len() == 5
+        assert r.nodes[2].kind == .Property && r.nodes[2].name == "config"
+        assert r.nodes[3].kind == .Method && r.nodes[3].name == "onClick"
+        assert r.nodes[4].kind == .Method && r.nodes[4].name == "run"
+        assert r.unresolved_references.len() == 1
+        assert r.unresolved_references[0].from_node_id == r.nodes[3].id
+    }
+}
+
+test "non script rules preserve field types and method scopes" {
+    provide { bloodcodegraph.syntax.TreeSitter } {
+        let parser = bloodcodegraph.syntax.new_parser()?
+        defer parser.close()
+        let source = "class A { private int a, b; public int size() { return a; } }"
+        let tree = parser.parse("java", source, 0)?
+        defer tree.close()
+        let rules = LanguageExtractor { declarations: [
+            SyntaxRule { kind: "class_declaration", symbol: .Class },
+            SyntaxRule { kind: "field_declaration", symbol: .Field },
+            SyntaxRule { kind: "method_declaration", symbol: .Method }
+        ] }
+        let r = declaration_probe(tree, source, .Java, rules)
+        assert r.nodes.len() == 5
+        assert r.nodes[2].kind == .Field && r.nodes[2].signature == .Some("int a")
+        assert r.nodes[3].kind == .Field && r.nodes[3].qualified_name == "demo.ts::A::b"
+        assert r.nodes[3].visibility == .Some(.Private)
+        assert r.nodes[4].return_type == .Some("int") && r.nodes[4].signature == .Some("int ()")
+    }
+}
+
+test "grouped bindings restore the surrounding function for sibling initializers" {
+    provide { bloodcodegraph.syntax.TreeSitter } {
+        let parser = bloodcodegraph.syntax.new_parser()?
+        defer parser.close()
+        let source = "function outer() { const f = () => inner(), x = next(); f(); } outside();"
+        let tree = parser.parse("typescript", source, 0)?
+        defer tree.close()
+        let rules = LanguageExtractor { declarations: [
+            SyntaxRule { kind: "function_declaration", symbol: .Function },
+            SyntaxRule { kind: "lexical_declaration", symbol: .Variable },
+            SyntaxRule { kind: "arrow_function", symbol: .Function }
+        ] }
+        let r = declaration_probe(tree, source, .TypeScript, rules)
+        assert r.nodes.len() == 4 && r.nodes[2].qualified_name == "demo.ts::outer::f"
+        assert r.nodes[3].qualified_name == "demo.ts::outer::x" && r.nodes[3].kind == .Constant
+        let owners: Vec<u64> = [2, 1, 1, 0]
+        let calls = ["inner", "next", "f", "outside"]
+        assert r.unresolved_references.len() == owners.len()
+        for i in 0..owners.len() {
+            assert r.unresolved_references[i].reference_name == calls[i]
+            assert r.unresolved_references[i].from_node_id == r.nodes[owners[i]].id
+        }
+    }
+}

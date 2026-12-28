@@ -1,0 +1,248 @@
+namespace bloodcodegraph.extract
+
+priv fn callable_value(kind: str) -> bool {
+    kind == "arrow_function" || kind == "function_expression"
+}
+
+priv fn field_callable(tree: bloodcodegraph.syntax.Tree, value: bloodcodegraph.syntax.Node)
+    -> Option<bloodcodegraph.syntax.Node> needs { bloodcodegraph.syntax.TreeSitter } {
+    if callable_value(tree.kind(value)) { return .Some(value) }
+    if tree.kind(value) == "call_expression" {
+        let .Some(args) = tree.field(value, "arguments") else { return .None }
+        for i in 0..tree.named_child_count(args) {
+            let .Some(arg) = tree.named_child(args, i) else { continue }
+            if callable_value(tree.kind(arg)) { return .Some(arg) }
+        }
+    }
+    .None
+}
+
+priv fn exported_decl(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    -> bool needs { bloodcodegraph.syntax.TreeSitter } {
+    let cursor = node
+    while tree.parent(cursor) is .Some(parent) {
+        if tree.kind(parent) == "export_statement" { return true }
+        cursor = parent
+    }
+    false
+}
+
+/// Accept a direct exported object or the object returned by a factory callback.
+/// Do not treat arbitrary objects passed as configuration as action containers.
+priv fn action_object(tree: bloodcodegraph.syntax.Tree, object: bloodcodegraph.syntax.Node)
+    -> bool needs { bloodcodegraph.syntax.TreeSitter } {
+    let cursor = object
+    let calls: u64 = 0
+    let callback = false
+    while tree.parent(cursor) is .Some(parent) {
+        match tree.kind(parent) {
+            "variable_declarator" => return (!callback || calls > 0) && exported_decl(tree, parent),
+            "parenthesized_expression" | "return_statement" | "statement_block" => (),
+            "arrow_function" | "function_expression" => {
+                if callback { return false }
+                callback = true
+            },
+            "arguments" => { if !callback { return false } },
+            "call_expression" => {
+                if !callback || calls >= 5 { return false }
+                calls += 1
+            },
+            _ => return false
+        }
+        cursor = parent
+    }
+    false
+}
+
+priv fn annotation_text(text: str) -> str {
+    let t = text.trim()
+    if t.starts_with(":") { return t[1..t.len()].trim().clone() }
+    t.clone()
+}
+
+priv fn value_preview(text: str) -> str {
+    let result = "= "
+    let count: u64 = 0
+    for c in text.chars() {
+        if count == 100 { result.push("..."); break }
+        std.text.push_scalar(mut result, c)
+        count += 1
+    }
+    result
+}
+
+priv fn decorator_kind(kind: str) -> bool {
+    kind == "decorator" || kind == "annotation" || kind == "marker_annotation" || kind == "attribute"
+}
+
+priv fn declaration_modifiers(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node,
+    mut extra: NodeExtra, mut decorators: Vec<bloodcodegraph.syntax.Node>)
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    for i in 0..tree.child_count(node) {
+        let .Some(child) = tree.child(node, i) else { continue }
+        let kind = tree.kind(child)
+        if decorator_kind(kind) { decorators.push(child); continue }
+        if kind == "modifiers" {
+            declaration_modifiers(tree, child, mut extra, mut decorators)
+            continue
+        }
+        if kind == "accessibility_modifier" || kind == "visibility_modifier" { kind = tree.text(child) }
+        match kind {
+            "public" | "pub" => extra.visibility = .Some(.Public),
+            "private" => extra.visibility = .Some(.Private),
+            "protected" => extra.visibility = .Some(.Protected),
+            "internal" => extra.visibility = .Some(.Internal),
+            "async" => extra.asynchronous = true,
+            "static" => extra.is_static = true,
+            _ => ()
+        }
+    }
+}
+
+priv fn decorator_name(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    -> str needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(child) = tree.named_child(node, 0) else { return "" }
+    let target = tree.field(child, "function") ?? child
+    let parts = tree.text(target).split(".")
+    parts[parts.len() - 1].clone()
+}
+
+priv fn callable_signature(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node,
+    mut extra: NodeExtra) needs { bloodcodegraph.syntax.TreeSitter } {
+    if tree.field(node, "return_type") is .Some(ret) {
+        extra.return_type = .Some(annotation_text(tree.text(ret)))
+    }
+    if tree.field(node, "parameters") is .Some(params) {
+        let signature = tree.text(params)
+        if extra.return_type is .Some(ret) { signature.push(": "); signature.push(ret) }
+        extra.signature = .Some(signature)
+    }
+}
+
+priv fn declaration_name(text: str) -> str {
+    if text.len() >= 2 && ((text.starts_with("'") && text.ends_with("'")) ||
+        (text.starts_with("\"") && text.ends_with("\""))) {
+        return text[1..text.len() - 1].clone()
+    }
+    text.clone()
+}
+
+priv fn declaration_rule(rules: LanguageExtractor, kind: str) -> Option<SyntaxRule> {
+    for rule in rules.declarations {
+        if rule.kind == kind { return .Some(rule.clone()) }
+    }
+    .None
+}
+
+/// Delegate leaves a non-declaration available to other hooks. All handled
+/// declarations bypass the walker's fallback table. Only TreeWalk descends.
+pub fn visit_declaration(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node, kind: str, rules: LanguageExtractor)
+    -> Visit needs { bloodcodegraph.syntax.TreeSitter } {
+    if decorator_kind(kind) { return .Skip }
+    let language = ctx.result.nodes[0].language
+    let script = language == .TypeScript || language == .Tsx || language == .JavaScript || language == .Jsx
+    let selected = declaration_rule(rules, kind)
+    // A declaration may group several bindings. Materialize each at its
+    // declarator and use the shared header only for type and modifiers.
+    let header = node
+    if kind == "variable_declarator" && tree.parent(node) is .Some(group) {
+        if selected is .None { selected = declaration_rule(rules, tree.kind(group)) }
+        if language == .Java { header = group }
+    }
+    if script && kind == "pair" && tree.field(node, "value") is .Some(value) {
+        let value_kind = tree.kind(value)
+        if callable_value(value_kind) && declaration_rule(rules, value_kind) is .Some(fn_rule) {
+            selected = .Some(SyntaxRule { kind: "pair", symbol: fn_rule.symbol, name_field: "key" })
+        }
+    }
+    let .Some(rule) = selected else { return .Delegate }
+    let symbol = rule.symbol
+    if symbol == .EnumMember && ctx.result.nodes[ctx.owner()].kind != .Enum { return .Children }
+    let parent = tree.parent(node) ?? node
+    if script && (kind == "field_definition" || kind == "public_field_definition") {
+        symbol = .Property
+    }
+    let object_member = script && tree.kind(parent) == "object" && (kind == "pair" || kind == "method_definition")
+    if object_member {
+        if !action_object(tree, parent) { return .Children }
+        symbol = .Function
+    }
+    // The binding already owns this value, including named function expressions.
+    if script && callable_value(kind) { return .Children }
+    let part: Option<bloodcodegraph.syntax.Node> = if rule.name_field.is_empty() {
+        .Some(node)
+    } else { tree.field(node, rule.name_field) }
+    let .Some(key) = part else { return .Children }
+    if tree.is_missing(key) || tree.kind(key) == "computed_property_name" { return .Children }
+    let name = declaration_name(tree.text(key))
+    if name.is_empty() { return .Children }
+    let position = node
+    let extra = NodeExtra { exported: exported_decl(tree, node) }
+    let variable = symbol == .Variable || symbol == .Constant
+    let field = symbol == .Property || symbol == .Field
+    let scoped = rule.scoped && !(script && variable)
+    let decision: Visit = .Children
+    let decorators: Vec<bloodcodegraph.syntax.Node> = []
+    let anchor = header
+    while tree.prev_named_sibling(anchor) is .Some(prev) {
+        if !decorator_kind(tree.kind(prev)) { break }
+        decorators.push(prev)
+        anchor = prev
+    }
+    declaration_modifiers(tree, header, mut extra, mut decorators)
+    if variable && script && kind == "variable_declarator" {
+        if tree.child(parent, 0) is .Some(token) && tree.kind(token) == "const" { symbol = .Constant }
+    }
+    if language == .Java && symbol == .Field && extra.is_static {
+        if tree.named_child(header, 0) is .Some(mods) && tree.text(mods).contains("final") {
+            symbol = .Constant
+        }
+    }
+    if field {
+        if tree.field(header, "type") is .Some(t) {
+            let ty = annotation_text(tree.text(t))
+            extra.signature = .Some("$ty $name")
+        }
+    }
+    if tree.field(node, "value") is .Some(value) {
+        if script && (variable || kind == "pair") && callable_value(tree.kind(value)) {
+            symbol = .Function
+            scoped = true
+            position = value
+            declaration_modifiers(tree, value, mut extra, mut decorators)
+            decision = .Only("value")
+        } else if script && field {
+            if field_callable(tree, value) is .Some(fn_node) {
+                symbol = .Method
+                scoped = true
+                callable_signature(tree, fn_node, mut extra)
+                declaration_modifiers(tree, fn_node, mut extra, mut decorators)
+            }
+        } else if variable {
+            extra.signature = .Some(value_preview(tree.text(value)))
+            decision = .Only("value")
+        }
+    }
+    if symbol == .Function || symbol == .Method { callable_signature(tree, position, mut extra) }
+    if language == .Java && symbol == .Method && tree.field(node, "type") is .Some(ret) {
+        let ty = tree.text(ret)
+        extra.return_type = .Some(ty.clone())
+        if extra.signature is .Some(params) { extra.signature = .Some("$ty $params") }
+    }
+    if symbol == .EnumMember { decision = .Skip }
+    let names: Vec<str> = []
+    let sites: Vec<bloodcodegraph.syntax.Node> = []
+    for decorator in decorators {
+        let label = decorator_name(tree, decorator)
+        if !label.is_empty() { names.push(label); sites.push(decorator) }
+    }
+    if !names.is_empty() { extra.decorators = .Some(names.clone()) }
+    if ctx.create_node(tree, position, symbol, name, extra) is .Some(index) {
+        let depth = ctx.depth()
+        if scoped || !sites.is_empty() { ctx.push_scope(index) }
+        for i in 0..sites.len() { ctx.pending(tree, sites[i], names[i], .Decorates) }
+        if !scoped { ctx.scopes.truncate(depth) }
+    }
+    decision
+}
