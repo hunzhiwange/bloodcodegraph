@@ -1,0 +1,172 @@
+namespace bloodcodegraph.extract
+
+pub fn extract_nix(path: str, source: str) -> bloodcodegraph.model.ExtractionResult
+    needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    extract_with_hook(path, source, .Nix, LanguageExtractor {}) { ctx, tree, node, kind =>
+        match kind {
+            "binding" => {
+                let .Some(key) = tree.field(node, "attrpath") else { return .Skip }
+                let .Some(value) = tree.field(node, "expression") else { return .Skip }
+                let name = tree.text(key).trim()
+                if name.is_empty() || nix_dynamic(tree, key) { return .Skip }
+                let (exported, local) = nix_position(tree, node)
+                if tree.kind(value) == "function_expression" {
+                    let signature = nix_signature(tree, ctx.source, value)
+                    let extra = NodeExtra { exported, signature: .Some(signature) }
+                    let .Some(index) = ctx.create_node(tree, node, .Function, name, extra) else { return .Skip }
+                    ctx.push_scope(index)
+                } else if !local {
+                    let extra = NodeExtra { exported, signature: .Some(value_preview(tree.text(value))) }
+                    ctx.create_node(tree, node, .Variable, name, extra)
+                }
+                .Only("expression")
+            },
+            "inherit" | "inherit_from" => {
+                let (exported, local) = nix_position(tree, node)
+                if !local && tree.field(node, "attrs") is .Some(attrs) {
+                    for i in 0..tree.named_child_count(attrs) {
+                        if tree.named_child(attrs, i) is .Some(attr) && !nix_dynamic(tree, attr) {
+                            ctx.create_node(tree, attr, .Variable, tree.text(attr), NodeExtra { exported })
+                        }
+                    }
+                }
+                .Skip
+            },
+            "function_expression" => .Only("body"),
+            "formals" | "formal" => .Skip,
+            "select_expression" => {
+                if nix_callee(tree, node) && !nix_dynamic(tree, node) { return .Skip }
+                .Children
+            },
+            "apply_expression" => { nix_apply(mut ctx, tree, node); .Children },
+            _ => .Children
+        }
+    }
+}
+
+priv fn nix_dynamic(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    -> bool needs { bloodcodegraph.syntax.TreeSitter } {
+    if tree.kind(node) == "interpolation" { return true }
+    for i in 0..tree.named_child_count(node) {
+        if tree.named_child(node, i) is .Some(child) && nix_dynamic(tree, child) { return true }
+    }
+    false
+}
+
+priv fn nix_signature(tree: bloodcodegraph.syntax.Tree, source: str, value: bloodcodegraph.syntax.Node)
+    -> str needs { bloodcodegraph.syntax.TreeSitter } {
+    let params: Vec<str> = []
+    let current = value
+    while tree.kind(current) == "function_expression" {
+        let .Some(body) = tree.field(current, "body") else { return "()" }
+        let start = tree.range(current).start_byte.to_u64()
+        let end = tree.range(body).start_byte.to_u64()
+        let prefix = source[start..end].trim()
+        let limit = prefix.len()
+        while limit > 0 && prefix.byte(limit - 1) == ':' { limit -= 1 }
+        params.push(prefix[0..limit].trim().clone())
+        current = body
+    }
+    if params.len() == 1 {
+        let p = params[0]
+        if !p.contains("{") && !p.contains("@") && !p.starts_with("(") { return "($p)" }
+    }
+    std.text.join(params, " : ")
+}
+
+priv fn nix_path(tree: bloodcodegraph.syntax.Tree, arg: bloodcodegraph.syntax.Node)
+    -> Option<str> needs { bloodcodegraph.syntax.TreeSitter } {
+    let node = arg
+    while tree.kind(node) == "parenthesized_expression" {
+        let .Some(inner) = tree.named_child(node, 0) else { return .None }
+        node = inner
+    }
+    let kind = tree.kind(node)
+    if kind != "path_expression" && kind != "string_expression" { return .None }
+    if nix_dynamic(tree, node) { return .None }
+    let raw = tree.text(node).trim()
+    let start: u64 = 0
+    let end = raw.len()
+    while start < end && raw.byte(start) == '"' { start += 1 }
+    while end > start && raw.byte(end - 1) == '"' { end -= 1 }
+    let path = raw[start..end]
+    if !path.starts_with("./") && !path.starts_with("../") { return .None }
+    for c in path.chars() {
+        if std.text.is_whitespace(c) { return .None }
+        for banned in "{}()[];\"'<>$$".chars() {
+            if c == banned { return .None }
+        }
+    }
+    .Some(path.clone())
+}
+
+// Native parent links retain fields, so declarations can check return position
+// without taking over traversal or scope restoration from the shared walker.
+priv fn nix_position(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    -> (bool, bool) needs { bloodcodegraph.syntax.TreeSitter } {
+    let member = false
+    let let_binding = false
+    let current = node
+    while tree.parent(current) is .Some(parent) {
+        match tree.kind(parent) {
+            "function_expression" if let_binding => return (false, true),
+            "attrset_expression" | "rec_attrset_expression" if !let_binding => member = true,
+            "binding" | "apply_expression" if !let_binding => return (false, false),
+            "let_expression" if !let_binding => {
+                if tree.field(parent, "body") is .Some(body) &&
+                    tree.range(body).start_byte == tree.range(current).start_byte {
+                    current = parent
+                    continue
+                }
+                if member { return (false, false) }
+                let_binding = true
+            },
+            _ => ()
+        }
+        current = parent
+    }
+    (member, false)
+}
+
+priv fn nix_callee(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    -> bool needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(parent) = tree.parent(node) else { return false }
+    tree.kind(parent) == "apply_expression" && tree.range(parent).start_byte == tree.range(node).start_byte
+}
+
+priv fn nix_apply(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    // Only the outer application emits a call. The walker still visits
+    // every argument in source order, including nested applications.
+    if nix_callee(tree, node) { return }
+    let first = node
+    let base = node
+    while tree.kind(base) == "apply_expression" {
+        first = base
+        let .Some(next) = tree.field(base, "function") else { return }
+        base = next
+    }
+    let kind = tree.kind(base)
+    if kind != "variable_expression" && kind != "identifier" && kind != "select_expression" { return }
+    if nix_dynamic(tree, base) { return }
+    let name = tree.text(base).trim()
+    let importing = name == "import" || name == "builtins.import"
+    if !importing {
+        ctx.pending(tree, node, name, .Calls)
+        let parts = name.split(".")
+        let tail = parts[parts.len() - 1]
+        if tail != "callPackage" && tail != "callPackages" { return }
+    }
+    let .Some(arg) = tree.field(first, "argument") else { return }
+    let .Some(path) = nix_path(tree, arg) else { return }
+    let anchor = if importing { first } else { node }
+    let signature = ""
+    let count: u64 = 0
+    for c in tree.text(anchor).chars() {
+        if count == 100 { break }
+        std.text.push_scalar(mut signature, c)
+        count += 1
+    }
+    ctx.create_node(tree, anchor, .Import, path, NodeExtra { signature: .Some(signature) })
+    ctx.pending(tree, anchor, path, .Imports)
+}

@@ -1,0 +1,86 @@
+namespace bloodcodegraph.extract
+
+priv fn nix_sample(source: str, owners: Vec<u64>) -> bloodcodegraph.model.ExtractionResult
+    needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    let r = extract_nix("default.nix", source)
+    let again = extract_nix("default.nix", source)
+    r.duration_ms = 0
+    again.duration_ms = 0
+    assert std.json.encode(r) == std.json.encode(again)
+    assert r.errors.is_empty() && r.nodes.len() == owners.len() + 1
+    assert r.nodes[0].kind == .File && r.nodes[0].language == .Nix
+    assert r.edges.len() == owners.len()
+    for i in 0..owners.len() {
+        let owner = r.nodes[owners[i]]
+        let child = r.nodes[i + 1]
+        assert r.edges[i].kind == .Contains && r.edges[i].source == owner.id && r.edges[i].target == child.id
+        assert child.qualified_name == "${owner.qualified_name}::${child.name}"
+    }
+    r
+}
+
+test "Nix exports returned members and scopes curried function bodies" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = nix_sample("let\n  value = 42;\n  add = x: y: x + y;\n  factory = { name, ... }@args: { result = name; };\nin rec {\n  run = x: x;\n  nested = { hidden = 1; };\n  inherit value;\n  services.web.enable = true;\n}", [0,0,0,3,0,0,0,0,0])
+        let names = ["value","add","factory","result","run","nested","hidden","value","services.web.enable"]
+        let lines: Vec<u64> = [2,3,4,4,6,7,7,8,9]
+        for i in 0..names.len() {
+            let n = r.nodes[i + 1]
+            assert n.name == names[i] && n.start_line == lines[i] && n.end_line == lines[i]
+            assert n.is_exported == .Some(i >= 4 && i != 6)
+            if i == 1 || i == 2 || i == 4 { assert n.kind == .Function } else { assert n.kind == .Variable }
+        }
+        assert r.nodes[1].signature == .Some("= 42") && r.nodes[2].signature == .Some("x : y")
+        assert r.nodes[3].signature == .Some("{ name, ... }@args") && r.nodes[5].signature == .Some("(x)")
+        assert r.unresolved_references.is_empty()
+    }
+}
+
+test "Nix omits anonymous parameters and local scalars, retaining owned calls" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = nix_sample("{ config, ... }: let\n  helper = x: let scratch = f x (g x); in scratch;\nin { answer = helper 1; }", [0,0])
+        assert r.nodes[1].name == "helper" && r.nodes[1].is_exported == .Some(false)
+        assert r.nodes[2].name == "answer" && r.nodes[2].is_exported == .Some(true)
+        assert r.unresolved_references.len() == 3
+        expect_ref(r, 1, .Calls, "f", 2, 28)
+        expect_ref(r, 1, .Calls, "g", 2, 33)
+        expect_ref(r, 0, .Calls, "helper", 3, 14)
+    }
+}
+
+test "Nix anchors import at its first argument and callPackage at the full application" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = nix_sample("{\n  load = x: import ./lib.nix x;\n  pkg = pkgs.callPackage (\"../pkg.nix\") {};\n  other = builtins.import ./other;\n}", [0,1,0,0,0,0])
+        for i in [2u64, 4, 6] { assert r.nodes[i].kind == .Import }
+        assert r.nodes[2].name == "./lib.nix" && r.nodes[2].signature == .Some("import ./lib.nix")
+        assert r.nodes[2].start_column == 12 && r.nodes[2].end_column == 28
+        assert r.nodes[4].name == "../pkg.nix" && r.nodes[4].signature == .Some("pkgs.callPackage (\"../pkg.nix\") {}")
+        assert r.nodes[6].name == "./other" && r.unresolved_references.len() == 4
+        expect_ref(r, 1, .Imports, "./lib.nix", 2, 12)
+        expect_ref(r, 0, .Calls, "pkgs.callPackage", 3, 8)
+        expect_ref(r, 0, .Imports, "../pkg.nix", 3, 8)
+        expect_ref(r, 0, .Imports, "./other", 4, 10)
+    }
+}
+
+test "Nix ignores dynamic attributes and rejects nonstatic or nonrelative import targets" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        for source in ["", "{}", "{ $${key} = import ./bad; \"$${key}\" = x: f x; }", "import ./$${key}.nix",
+            "import \"./$${key}\"", "import name", "import /abs.nix", "import \"./a b\"", "pkgs.$${key} ./bad"] {
+            let r = nix_sample(source, [])
+            assert r.unresolved_references.is_empty()
+        }
+    }
+}
+
+test "Nix preserves quoted bindings and inherited names without walking inherit sources" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = nix_sample("{ \"static-name\" = \"你好🌍\"; inherit (get x) a b; }", [0, 0, 0])
+        assert r.nodes[1].name == "\"static-name\"" && r.nodes[1].signature == .Some("= \"你好🌍\"")
+        assert r.nodes[2].name == "a" && r.nodes[3].name == "b"
+        for i in 1..4 {
+            assert r.nodes[i].kind == .Variable && r.nodes[i].is_exported == .Some(true)
+        }
+        assert r.unresolved_references.is_empty()
+    }
+}
