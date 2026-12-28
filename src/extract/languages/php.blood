@@ -1,0 +1,255 @@
+namespace bloodcodegraph.extract
+
+priv fn script_child(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node, kind: str)
+    -> Option<bloodcodegraph.syntax.Node> needs { bloodcodegraph.syntax.TreeSitter } {
+    for i in 0..tree.named_child_count(node) {
+        if tree.named_child(node, i) is .Some(child) && tree.kind(child) == kind { return .Some(child) }
+    }
+    .None
+}
+
+priv fn script_import(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node, name: str) needs { bloodcodegraph.syntax.TreeSitter } {
+    if name.is_empty() { return }
+    let visibility: bloodcodegraph.model.Visibility = if ctx.result.nodes[0].language == .Ruby {
+        ruby_visibility(tree, node)
+    } else { .Public }
+    let extra = NodeExtra { visibility: .Some(visibility), signature: .Some(tree.text(node)) }
+    let _ = ctx.create_node(tree, node, .Import, name, extra)
+    ctx.pending(tree, node, name, .Imports)
+}
+
+pub fn extract_php(path: str, source: str) -> bloodcodegraph.model.ExtractionResult
+    needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    extract_with_hook(path, source, .Php, LanguageExtractor {}) { ctx, tree, node, kind =>
+        // Rust enumerates cases without visiting other enum members.
+        if ctx.result.nodes[ctx.owner()].kind == .Enum && kind != "enum_case" && kind != "enum_declaration_list" {
+            return .Skip
+        }
+        match kind {
+            "program" => {
+                // Only a semicolon namespace applies to the entire file.
+                if script_child(tree, node, "namespace_definition") is .Some(ns) &&
+                    tree.field(ns, "body") is .None && script_child(tree, ns, "namespace_name") is .Some(_) {
+                    package_scope(mut ctx, tree, LanguageExtractor { packages: ["namespace_definition"] })
+                }
+                .Children
+            },
+            "namespace_use_declaration" => {
+                php_use(mut ctx, tree, node)
+                .Skip
+            },
+            "include_expression" | "include_once_expression" | "require_expression" | "require_once_expression" => {
+                php_include(mut ctx, tree, node)
+                .Skip
+            },
+            "use_declaration" => {
+                for i in 0..tree.named_child_count(node) {
+                    let .Some(part) = tree.named_child(node, i) else { continue }
+                    if tree.kind(part) == "name" || tree.kind(part) == "qualified_name" {
+                        ctx.pending(tree, node, tree.text(part), .Implements)
+                    }
+                }
+                .Skip
+            },
+            "class_declaration" => php_definition(mut ctx, tree, node, .Class),
+            "trait_declaration" => php_definition(mut ctx, tree, node, .Trait),
+            "interface_declaration" => php_definition(mut ctx, tree, node, .Interface),
+            "enum_declaration" => php_definition(mut ctx, tree, node, .Enum),
+            "enum_case" => php_definition(mut ctx, tree, node, .EnumMember),
+            "const_element" => php_definition(mut ctx, tree, node, .Constant),
+            "property_declaration" => php_definition(mut ctx, tree, node, .Field),
+            "function_definition" => php_definition(mut ctx, tree, node, .Function),
+            "method_declaration" => php_definition(mut ctx, tree, node, .Method),
+            "member_call_expression" | "scoped_call_expression" => {
+                if tree.named_child(node, 0) is .Some(first) { ctx.pending(tree, node, tree.text(first), .Calls) }
+                .Children
+            },
+            _ => .Delegate
+        }
+    }
+}
+
+priv fn php_use(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    let group = script_child(tree, node, "namespace_use_group")
+    let container = group ?? node
+    let prefix = ""
+    if group is .Some(_) && script_child(tree, node, "namespace_name") is .Some(ns) {
+        prefix = tree.text(ns)
+        prefix.push("\\")
+    }
+    for i in 0..tree.named_child_count(container) {
+        let .Some(clause) = tree.named_child(container, i) else { continue }
+        if tree.kind(clause) != "namespace_use_clause" { continue }
+        // The alias is a later name in the clause. Retain it in the signature.
+        for j in 0..tree.named_child_count(clause) {
+            let .Some(part) = tree.named_child(clause, j) else { continue }
+            if tree.kind(part) == "name" || tree.kind(part) == "qualified_name" {
+                script_import(mut ctx, tree, node, "$prefix${tree.text(part)}")
+                break
+            }
+        }
+        if group is .None { break }
+    }
+}
+
+priv fn php_include(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(arg) = tree.named_child(node, 0) else { return }
+    if tree.kind(arg) == "parenthesized_expression" { arg = tree.named_child(arg, 0) ?? arg }
+    if tree.kind(arg) != "string" && tree.kind(arg) != "encapsed_string" { return }
+    for i in 0..tree.named_child_count(arg) {
+        if tree.named_child(arg, i) is .Some(part) && tree.kind(part) != "string_content" { return }
+    }
+    if tree.named_child(arg, 0) is .Some(content) { script_import(mut ctx, tree, node, tree.text(content)) }
+}
+
+priv fn php_short_name(raw: str) -> str {
+    let parts = raw.split("\\")
+    parts[parts.len() - 1].clone()
+}
+
+priv fn php_return(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    -> Option<str> needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(ret) = tree.field(node, "return_type") else { return .None }
+    if tree.kind(ret) == "optional_type" { ret = tree.named_child(ret, 0) ?? ret }
+    if tree.kind(ret) == "primitive_type" { return .None }
+    let name = php_short_name(tree.text(ret).trim())
+    match std.text.ascii_lower_str(name) {
+        "self" | "static" | "this" | "$$this" => .Some("self"),
+        "array" | "string" | "int" | "integer" | "float" | "double" | "bool" | "boolean" |
+        "void" | "mixed" | "never" | "null" | "false" | "true" | "object" | "callable" |
+        "iterable" | "resource" => .None,
+        _ => {
+            if name.is_empty() || std.text.is_ascii_digit(name.byte(0)) { return .None }
+            for i in 0..name.len() {
+                if !std.text.is_ascii_alnum(name.byte(i)) && name.byte(i) != '_' { return .None }
+            }
+            .Some(name)
+        }
+    }
+}
+
+priv fn php_definition(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node, symbol: bloodcodegraph.model.NodeKind)
+    -> Visit needs { bloodcodegraph.syntax.TreeSitter } {
+    let key = tree.field(node, "name")
+    if symbol == .Constant { key = script_child(tree, node, "name") }
+    let name = "<anonymous>"
+    if key is .Some(part) { name = tree.text(part) }
+    let extra = NodeExtra { visibility: .Some(.Public), return_type: php_return(tree, node),
+        is_static: script_child(tree, node, "static_modifier") is .Some(_) }
+    if script_child(tree, node, "visibility_modifier") is .Some(modifier) {
+        match tree.text(modifier) {
+            "private" => extra.visibility = .Some(.Private),
+            "protected" => extra.visibility = .Some(.Protected),
+            _ => ()
+        }
+    }
+    let .Some(index) = ctx.create_node(tree, node, symbol, name, extra) else { return .Skip }
+    if symbol == .Constant || symbol == .EnumMember { return .Skip }
+    ctx.push_scope(index)
+    if symbol == .Function || symbol == .Method || symbol == .Field {
+        let stack: Vec<bloodcodegraph.syntax.Node> = [node]
+        while !stack.is_empty() {
+            let part = stack.pop() catch { std.NotFound {} => break }
+            if tree.kind(part) == "named_type" { ctx.pending(tree, part, tree.text(part), .TypeOf) }
+            let i = tree.named_child_count(part)
+            while i > 0 {
+                i -= 1
+                if tree.named_child(part, i) is .Some(child) { stack.push(child) }
+            }
+        }
+        if symbol == .Field { return .Skip }
+    } else {
+        for i in 0..tree.named_child_count(node) {
+            let .Some(clause) = tree.named_child(node, i) else { continue }
+            let role: bloodcodegraph.model.ReferenceKind = match tree.kind(clause) {
+                "base_clause" => .Extends,
+                "class_interface_clause" => .Implements,
+                _ => continue
+            }
+            for j in 0..tree.named_child_count(clause) {
+                let .Some(base) = tree.named_child(clause, j) else { continue }
+                if tree.kind(base) == "name" || tree.kind(base) == "qualified_name" {
+                    ctx.pending(tree, base, php_short_name(tree.text(base)), role)
+                }
+            }
+        }
+    }
+    .Only("body")
+}
+
+pub fn extract_ruby(path: str, source: str) -> bloodcodegraph.model.ExtractionResult
+    needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    extract_with_hook(path, source, .Ruby, LanguageExtractor {}) { ctx, tree, node, kind =>
+        match kind {
+            "call" => {
+                ruby_call(mut ctx, tree, node)
+                .Skip
+            },
+            "assignment" => .Skip,
+            "module" | "class" | "method" | "singleton_method" => {
+                let owner = ctx.result.nodes[ctx.owner()].kind
+                let symbol: bloodcodegraph.model.NodeKind = match kind {
+                    "module" => .Module,
+                    "class" => .Class,
+                    _ => if owner == .Class || owner == .Module { .Method } else { .Function }
+                }
+                if tree.field(node, "name") is .Some(key) {
+                    let extra = NodeExtra { visibility: .Some(ruby_visibility(tree, node)) }
+                    if ctx.create_node(tree, node, symbol, tree.text(key), extra) is .Some(index) {
+                        ctx.push_scope(index)
+                    }
+                }
+                .Only("body")
+            },
+            _ => .Delegate
+        }
+    }
+}
+
+priv fn ruby_visibility(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    -> bloodcodegraph.model.Visibility needs { bloodcodegraph.syntax.TreeSitter } {
+    let cursor = node
+    while tree.prev_named_sibling(cursor) is .Some(prev) {
+        cursor = prev
+        let key = prev
+        if tree.kind(prev) == "call" && tree.field(prev, "receiver") is .None {
+            key = tree.field(prev, "method") ?? prev
+        }
+        if tree.kind(key) != "identifier" { continue }
+        match tree.text(key) {
+            "private" => return .Private,
+            "protected" => return .Protected,
+            "public" => return .Public,
+            _ => ()
+        }
+    }
+    .Public
+}
+
+priv fn ruby_call(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    if tree.field(node, "receiver") is .Some(_) { return }
+    let .Some(method) = tree.field(node, "method") else { return }
+    let .Some(args) = script_child(tree, node, "argument_list") else { return }
+    match tree.text(method) {
+        "include" | "extend" | "prepend" => {
+            for i in 0..tree.named_child_count(args) {
+                let .Some(arg) = tree.named_child(args, i) else { continue }
+                if tree.kind(arg) == "constant" || tree.kind(arg) == "scope_resolution" {
+                    ctx.pending(tree, node, tree.text(arg), .Implements)
+                }
+            }
+        },
+        "require" | "require_relative" => {
+            let .Some(literal) = script_child(tree, args, "string") else { return }
+            if script_child(tree, literal, "string_content") is .Some(path) {
+                script_import(mut ctx, tree, node, tree.text(path))
+            }
+        },
+        _ => ()
+    }
+}

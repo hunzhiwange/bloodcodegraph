@@ -1,0 +1,103 @@
+namespace bloodcodegraph.extract
+
+priv fn php_ruby_sample(source: str, lang: bloodcodegraph.model.Language, owners: Vec<u64>)
+    -> bloodcodegraph.model.ExtractionResult needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    let r = if lang == .Php { extract_php("demo.php", source) } else { extract_ruby("demo.rb", source) }
+    let again = if lang == .Php { extract_php("demo.php", source) } else { extract_ruby("demo.rb", source) }
+    r.duration_ms = 0
+    again.duration_ms = 0
+    assert std.json.encode(r) == std.json.encode(again)
+    assert r.errors.is_empty() && r.nodes[0].language == lang
+    let offset: u64 = if r.nodes.len() > 1 && r.nodes[1].kind == .Namespace { 2 } else { 1 }
+    assert r.nodes.len() == owners.len() + offset && r.edges.len() == owners.len()
+    for i in 0..owners.len() {
+        assert r.edges[i].kind == .Contains && r.edges[i].source == r.nodes[owners[i]].id
+        assert r.edges[i].target == r.nodes[i + offset].id
+    }
+    r
+}
+
+test "PHP namespace and grouped imports preserve aliases only in signatures" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let source = "<?php\nnamespace App\\Api;\nuse Core\\User as U;\nuse Lib\\{A as X, B};\nrequire_once('boot.php');\ninclude \"$$dir/test.php\";\ninclude 'a' . 'b';\n"
+        let r = php_ruby_sample(source, .Php, [1,1,1,1])
+        assert r.nodes[1].kind == .Namespace && r.nodes[1].qualified_name == "demo.php::"
+        assert r.nodes[2].qualified_name == "demo.php::App\\Api::Core\\User"
+        assert r.nodes[2].signature == .Some("use Core\\User as U;")
+        assert r.nodes[3].signature == .Some("use Lib\\{A as X, B};")
+        assert r.nodes[3].start_line == 4 && r.nodes[4].end_column == 20
+        assert r.unresolved_references.len() == 4
+        for i in 2..6 { assert r.nodes[i].kind == .Import }
+        expect_ref(r, 1, .Imports, "Core\\User", 3, 0)
+        expect_ref(r, 1, .Imports, "Lib\\A", 4, 0)
+        expect_ref(r, 1, .Imports, "Lib\\B", 4, 0)
+        expect_ref(r, 1, .Imports, "boot.php", 5, 0)
+    }
+}
+
+test "PHP braced namespaces, trait composition, inheritance and method types" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let source = "<?php\nnamespace App {\ntrait Log {}\nclass C extends Base implements I, J {\n  use Log;\n  const A = 1, B = 2;\n  private static function load(): ?Lib\\User { return fetch(); }\n  function reset(): void {}\n}\n}\n"
+        let r = php_ruby_sample(source, .Php, [0,0,2,2,2,2])
+        assert r.nodes[1].kind == .Trait && r.nodes[2].kind == .Class
+        assert r.nodes[3].kind == .Constant && r.nodes[3].name == "A"
+        assert r.nodes[4].kind == .Constant && r.nodes[4].start_column == 15
+        let m = r.nodes[5]
+        assert m.kind == .Method && m.qualified_name == "demo.php::C::load"
+        assert m.visibility == .Some(.Private) && m.is_static == .Some(true)
+        assert m.return_type == .Some("User") && r.nodes[6].return_type is .None
+        assert r.unresolved_references.len() == 6
+        expect_ref(r, 2, .Extends, "Base", 4, 16)
+        expect_ref(r, 2, .Implements, "I", 4, 32)
+        expect_ref(r, 2, .Implements, "J", 4, 35)
+        expect_ref(r, 2, .Implements, "Log", 5, 2)
+        expect_ref(r, 5, .TypeOf, "Lib\\User", 7, 35)
+        expect_ref(r, 5, .Calls, "fetch", 7, 53)
+    }
+}
+
+test "Ruby module and class mixins reject dynamic arguments and receivers" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let source = "require 'app/model'\nrequire_relative 'boot'\nrequire path\nmodule App\n  include Trackable\n  class Model\n    prepend Cache, Log::Trace, dynamic\n    extend Tools\n    obj.include Wrong\n  end\nend\n"
+        let r = php_ruby_sample(source, .Ruby, [0,0,0,3])
+        assert r.nodes[1].kind == .Import && r.nodes[2].signature == .Some("require_relative 'boot'")
+        assert r.nodes[3].kind == .Module && r.nodes[3].end_line == 11
+        assert r.nodes[4].kind == .Class && r.nodes[4].qualified_name == "demo.rb::App::Model"
+        assert r.unresolved_references.len() == 6
+        expect_ref(r, 0, .Imports, "app/model", 1, 0)
+        expect_ref(r, 0, .Imports, "boot", 2, 0)
+        expect_ref(r, 3, .Implements, "Trackable", 5, 2)
+        expect_ref(r, 4, .Implements, "Cache", 7, 4)
+        expect_ref(r, 4, .Implements, "Log::Trace", 7, 4)
+        expect_ref(r, 4, .Implements, "Tools", 8, 4)
+    }
+}
+
+test "Ruby method visibility follows declarations and stays within its scope" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let source = "module App\n  private\n  def hidden; end\n  def other; end\n  protected()\n  def guarded; end\n  public\n  def self.open; end\nend\ndef outside; end\n"
+        let r = php_ruby_sample(source, .Ruby, [0,1,1,1,1,0])
+        assert r.nodes[2].kind == .Method && r.nodes[2].qualified_name == "demo.rb::App::hidden"
+        assert r.nodes[2].start_line == 3 && r.nodes[2].start_column == 2 && r.nodes[2].end_column == 17
+        assert r.nodes[2].visibility == .Some(.Private) && r.nodes[3].visibility == .Some(.Private)
+        assert r.nodes[4].visibility == .Some(.Protected) && r.nodes[5].visibility == .Some(.Public)
+        assert r.nodes[6].kind == .Function && r.nodes[6].qualified_name == "demo.rb::outside"
+        assert r.nodes[6].visibility == .Some(.Public) && r.unresolved_references.is_empty()
+    }
+}
+
+test "PHP enum cases, interface methods and factory return markers" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let source = "<?php\ninterface Factory { public function make(): static; }\nenum State { case Ready; case Done; }\nclass Client {\n  protected Service $$service;\n  function copy(): self { return $$this; }\n}\nfunction all(): array { return []; }\n"
+        let r = php_ruby_sample(source, .Php, [0,1,0,3,3,0,6,6,0])
+        assert r.nodes[1].kind == .Interface && r.nodes[2].kind == .Method
+        assert r.nodes[2].return_type == .Some("self")
+        assert r.nodes[3].kind == .Enum && r.nodes[4].kind == .EnumMember
+        assert r.nodes[4].qualified_name == "demo.php::State::Ready" && r.nodes[5].name == "Done"
+        assert r.nodes[7].kind == .Field && r.nodes[7].visibility == .Some(.Protected)
+        assert r.nodes[8].return_type == .Some("self")
+        assert r.nodes[9].kind == .Function && r.nodes[9].return_type is .None
+        expect_ref(r, 7, .TypeOf, "Service", 5, 12)
+        for item in r.unresolved_references { assert item.reference_name != "array" }
+    }
+}
