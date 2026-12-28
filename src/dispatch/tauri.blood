@@ -1,0 +1,409 @@
+namespace bloodcodegraph.dispatch
+
+priv fn tauri_app(file: str) -> Option<str> {
+    if !file.ends_with(".rs") { return .None }
+    if file.starts_with("src-tauri/") { return .Some("") }
+    let at = file.find("/src-tauri/") ?? return .None
+    .Some(file[0..at].clone())
+}
+
+priv fn tauri_scope(file: str, apps: Set<str>) -> Option<str> {
+    if file.ends_with(".rs") { return tauri_app(file) }
+    if !(file.ends_with(".ts") || file.ends_with(".tsx") || file.ends_with(".js") ||
+        file.ends_with(".jsx") || file.ends_with(".mjs") || file.ends_with(".cjs")) { return .None }
+    let dir = std.path.parent(file) ?? ""
+    while !dir.is_empty() && dir != "." {
+        if apps.contains(dir) { return .Some(dir.clone()) }
+        dir = std.path.parent(dir) ?? ""
+    }
+    if apps.contains("") { return .Some("") }
+    .None
+}
+
+priv fn tauri_field(t: bloodcodegraph.syntax.Tree, n: bloodcodegraph.syntax.Node, key: str)
+    -> str needs { bloodcodegraph.syntax.TreeSitter } {
+    let c = t.field(n, key) ?? return ""
+    t.text(c)
+}
+
+priv fn tauri_find(t: bloodcodegraph.syntax.Tree, root: bloodcodegraph.syntax.Node, kinds: Vec<str>)
+    -> Vec<bloodcodegraph.syntax.Node> needs { bloodcodegraph.syntax.TreeSitter } {
+    let stack: Vec<bloodcodegraph.syntax.Node> = [root]
+    let out: Vec<bloodcodegraph.syntax.Node> = []
+    while !stack.is_empty() {
+        let n = stack.pop() ?? break
+        if kinds.contains(t.kind(n)) { out.push(n) }
+        let i = t.named_child_count(n)
+        while i > 0 {
+            i -= 1
+            if t.named_child(n, i) is .Some(c) { stack.push(c) }
+        }
+    }
+    move out
+}
+
+priv fn tauri_compact(s: str) -> str {
+    s.replace(" ", "").replace("\t", "").replace("\n", "").replace("\r", "")
+}
+
+priv fn tauri_command(t: bloodcodegraph.syntax.Tree, f: bloodcodegraph.syntax.Node)
+    -> bool needs { bloodcodegraph.syntax.TreeSitter } {
+    let prev = t.prev_named_sibling(f)
+    while prev is .Some(n) {
+        let k = t.kind(n)
+        if k == "attribute_item" {
+            let attr = tauri_compact(t.text(n))
+            if attr == "#[tauri::command]" || attr.starts_with("#[tauri::command(") { return true }
+        } else if k != "line_comment" && k != "block_comment" { break }
+        prev = t.prev_named_sibling(n)
+    }
+    false
+}
+
+priv struct TauriEntry {
+    app: str
+    name: str
+    files: Vec<str>
+    site: Option<Registration>
+}
+
+priv struct TauriSite {
+    id: str
+    name: str
+    rust: bool
+    line: u64
+    site: Option<Registration>
+}
+
+priv struct TauriGroup {
+    sources: Set<str> = Set.new()
+    targets: Vec<TauriSite> = []
+}
+
+priv struct TauriScan {
+    commands: Map<str, Vec<str>> = Map.new()
+    entries: Vec<TauriEntry> = []
+    groups: Map<str, TauriGroup> = Map.new()
+    sends: Vec<TauriSend> = []
+}
+
+priv struct TauriSend {
+    key: str
+    sender: TauriSite
+}
+
+// Traverse sends in source order so the first emit wins even if listeners were indexed first.
+priv fn tauri_add(mut scan: TauriScan, app: str, move site: TauriSite, send: bool, command: bool) {
+    let key = "${app.len()}:$app:${site.name}"
+    let group = scan.groups.remove(key) ?? TauriGroup {}
+    if send {
+        if command || (group.sources.len() <= EVENT_FANOUT_CAP && group.sources.insert(site.id.clone())) {
+            scan.sends.push(TauriSend { key: key.clone(), sender: move site })
+        }
+    } else if group.targets.len() <= EVENT_FANOUT_CAP {
+        let found = false
+        for s in group.targets { if s.id == site.id { found = true } }
+        if !found { group.targets.push(move site) }
+    }
+    scan.groups.insert(key.clone(), move group)
+}
+
+// Only identifier paths in a real generate_handler token tree are registration evidence.
+priv fn tauri_entries(mut scan: TauriScan, t: bloodcodegraph.syntax.Tree, file: str, app: str,
+    lines: SourceLines, counts: Map<str, u64>) needs { bloodcodegraph.syntax.TreeSitter } {
+    for m in tauri_find(t, t.root(), ["macro_invocation"]) {
+        if t.has_error(m) || tauri_field(t, m, "macro") != "tauri::generate_handler" { continue }
+        let parent = t.parent(m)
+        let nested = false
+        while parent is .Some(p) {
+            let k = t.kind(p)
+            if k == "mod_item" || k == "impl_item" || k == "trait_item" { nested = true; break }
+            parent = t.parent(p)
+        }
+        if nested { continue }
+        let tokens = t.named_child(m, 1) ?? continue
+        if t.kind(tokens) != "token_tree" || t.child_count(tokens) < 2 { continue }
+        let parts: Vec<str> = []
+        let site: Option<Registration> = .None
+        let valid = true
+        let ident = true
+        for i in 1..t.child_count(tokens) {
+            let c = t.child(tokens, i) ?? continue
+            let k = t.kind(c)
+            if k == "line_comment" || k == "block_comment" { continue }
+            if k != "," && i + 1 < t.child_count(tokens) {
+                if ident && k == "identifier" {
+                    if parts.is_empty() { site = lines.registration_at(t.range(c)) }
+                    parts.push(t.text(c))
+                } else if ident || k != "::" { valid = false }
+                ident = !ident
+                continue
+            }
+            if valid && !ident && !parts.is_empty() {
+                let name = parts.pop() ?? break
+                let files: Vec<str> = []
+                if parts.is_empty() {
+                    if (counts.get(name) ?? 0) == 1 { files.push(file.clone()) }
+                } else {
+                    let base = if file.ends_with("/main.rs") || file.ends_with("/mod.rs") || file.ends_with("/lib.rs") {
+                        std.path.parent(file) ?? ""
+                    } else { file[0..file.len()-3].clone() }
+                    for part in parts { base.push("/"); base.push(part) }
+                    files.push("${base}.rs")
+                    files.push("$base/mod.rs")
+                }
+                scan.entries.push(TauriEntry { app: app.clone(), name: name.clone(), files: move files, site: site.clone() })
+            }
+            parts = []
+            valid = true
+            ident = true
+        }
+    }
+}
+
+priv fn tauri_resolve_entries(mut scan: TauriScan) {
+    let entries = move scan.entries
+    scan.entries = []
+    for entry in entries {
+        let ids: Vec<str> = []
+        for file in entry.files {
+            let matches = scan.commands.get("$file:${entry.name}") ?? continue
+            for id in matches { ids.push(id.clone()) }
+        }
+        if ids.len() == 1 {
+            tauri_add(mut scan, entry.app, TauriSite { id: ids[0].clone(), name: entry.name.clone(),
+                rust: true, line: 0, site: entry.site.clone() }, false, true)
+        }
+    }
+}
+
+priv fn tauri_shadows(t: bloodcodegraph.syntax.Tree) -> Set<str> needs { bloodcodegraph.syntax.TreeSitter } {
+    let names: Set<str> = Set.new()
+    for n in tauri_find(t, t.root(), ["variable_declarator", "class_declaration", "required_parameter",
+        "optional_parameter", "assignment_expression", "augmented_assignment_expression", "update_expression",
+        "catch_clause", "arrow_function", "formal_parameters"]) {
+        let key = match t.kind(n) {
+            "variable_declarator" | "class_declaration" => "name",
+            "required_parameter" | "optional_parameter" => "pattern",
+            "assignment_expression" | "augmented_assignment_expression" => "left",
+            "update_expression" => "argument",
+            "formal_parameters" => {
+                for i in 0..t.named_child_count(n) {
+                    let c = t.named_child(n, i) ?? continue
+                    if t.kind(c) == "identifier" { names.insert(t.text(c)) }
+                }
+                continue
+            },
+            _ => "parameter"
+        }
+        let target = t.field(n, key) ?? continue
+        for id in tauri_find(t, target, ["identifier", "type_identifier", "shorthand_property_identifier_pattern"]) {
+            names.insert(t.text(id))
+        }
+    }
+    move names
+}
+
+priv fn tauri_bindings(module: bloodcodegraph.resolve.ScriptModule, shadows: Set<str>, counts: Map<str, u64>,
+    command: bool) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let seen: Set<str> = Set.new()
+    let duplicates: Set<str> = Set.new()
+    for i in module.imports {
+        if !seen.insert(i.local_name.clone()) { duplicates.insert(i.local_name.clone()) }
+    }
+    for i in module.imports {
+        let name = i.local_name.clone()
+        if i.is_default || shadows.contains(name) || counts.contains(name) || duplicates.contains(name) ||
+            module.type_only.contains(name) { continue }
+        if command {
+            if i.source != "@tauri-apps/api/core" && i.source != "@tauri-apps/api/tauri" &&
+                i.source != "@tauri-apps/api" { continue }
+        } else if i.source != "@tauri-apps/api/event" { continue }
+        let methods: Vec<str> = if command { ["invoke"] } else { ["emit", "listen", "once"] }
+        for method in methods {
+            if i.is_namespace { out.insert("$name.$method", method.clone()) }
+            else if i.exported_name == method { out.insert(name.clone(), method.clone()) }
+        }
+    }
+    move out
+}
+
+priv fn tauri_type(t: bloodcodegraph.syntax.Tree, raw: str) -> bool needs { bloodcodegraph.syntax.TreeSitter } {
+    let ty = if raw.starts_with("&") { raw[1..raw.len()].trim() } else { raw.clone() }
+    if ty == "tauri::AppHandle" || ty == "tauri::App" { return true }
+    if ty != "AppHandle" && ty != "App" { return false }
+    let count: u64 = 0
+    for n in tauri_find(t, t.root(), ["struct_item", "enum_item", "type_item", "use_as_clause", "use_declaration"]) {
+        if tauri_field(t, n, "name") == ty || tauri_field(t, n, "alias") == ty { return false }
+        if t.kind(n) != "use_declaration" { continue }
+        let s = tauri_compact(t.text(n))
+        let prefix = "usetauri::{"
+        if s == "usetauri::$ty;" || (s.starts_with(prefix) && s.ends_with("};") &&
+            s[prefix.len()..s.len()-2].clone().split(",").contains(ty)) { count += 1 }
+    }
+    count == 1
+}
+
+priv fn tauri_method(t: bloodcodegraph.syntax.Tree, f: bloodcodegraph.syntax.Node)
+    -> str needs { bloodcodegraph.syntax.TreeSitter } {
+    if t.kind(f) != "field_expression" { return "" }
+    let method = tauri_field(t, f, "field")
+    if method != "emit" && method != "listen" && method != "once" { return "" }
+    let receiver = tauri_field(t, f, "value")
+    let owner = f
+    while t.kind(owner) != "function_item" { owner = t.parent(owner) ?? return "" }
+    let params = t.field(owner, "parameters") ?? return ""
+    let proven = false
+    for i in 0..t.named_child_count(params) {
+        let p = t.named_child(params, i) ?? continue
+        if tauri_field(t, p, "pattern") == receiver && tauri_type(t, tauri_field(t, p, "type")) { proven = true }
+    }
+    if !proven { return "" }
+    for n in tauri_find(t, owner, ["let_declaration", "assignment_expression", "closure_expression"]) {
+        if tauri_field(t, n, "pattern") == receiver || tauri_field(t, n, "left") == receiver { return "" }
+        if t.field(n, "parameters") is .Some(args) {
+            for id in tauri_find(t, args, ["identifier"]) { if t.text(id) == receiver { return "" } }
+        }
+    }
+    method
+}
+
+priv fn tauri_file(mut scan: TauriScan, t: bloodcodegraph.syntax.Tree, file: str, app: str,
+    nodes: Vec<bloodcodegraph.model.Node>, lines: SourceLines, module: Option<bloodcodegraph.resolve.ScriptModule>,
+    command: bool) needs { bloodcodegraph.syntax.TreeSitter } {
+    let rust = file.ends_with(".rs")
+    let kind = if rust { "function_item" } else { "function_declaration" }
+    let functions = tauri_find(t, t.root(), [kind])
+    let counts: Map<str, u64> = Map.new()
+    for f in functions {
+        let name = tauri_field(t, f, "name")
+        let count = counts.get(name) ?? 0
+        counts.insert(name.clone(), count + 1)
+    }
+    let shadows: Set<str> = if rust { Set.new() } else { tauri_shadows(t) }
+    let bindings: Map<str, str> = Map.new()
+    if module is .Some(m) { bindings = tauri_bindings(m, shadows, counts, command) }
+    if !rust && bindings.is_empty() { return }
+    let handlers: Map<str, str> = Map.new()
+    for f in functions {
+        let parent = t.parent(f) ?? continue
+        let k = t.kind(parent)
+        if k != "source_file" && k != "program" && k != "export_statement" { continue }
+        let name = tauri_field(t, f, "name")
+        if command && (!rust || !tauri_command(t, f)) { continue }
+        if !command && ((counts.get(name) ?? 0) != 1 || shadows.contains(name)) { continue }
+        let span = t.range(f)
+        let ids: Vec<str> = []
+        for node in nodes {
+            if node.kind == .Function && node.name == name && node.start_line <= span.start_row.to_u64()+1 &&
+                node.end_line > span.end_row.to_u64() { ids.push(node.id.clone()) }
+        }
+        if command {
+            let key = "$file:$name"
+            let matches = scan.commands.remove(key) ?? []
+            for id in ids { matches.push(id.clone()) }
+            scan.commands.insert(key.clone(), move matches)
+        } else if ids.len() == 1 { handlers.insert(name.clone(), ids[0].clone()) }
+    }
+    if rust && command { tauri_entries(mut scan, t, file, app, lines, counts); return }
+    for call in tauri_find(t, t.root(), ["call_expression"]) {
+        if t.has_error(call) { continue }
+        let f = t.field(call, "function") ?? continue
+        let method = if rust { tauri_method(t, f) } else { bindings.get(t.text(f)) ?? "" }
+        if method.is_empty() { continue }
+        let args = t.field(call, "arguments") ?? continue
+        let values: Vec<bloodcodegraph.syntax.Node> = []
+        for i in 0..t.named_child_count(args) {
+            let c = t.named_child(args, i) ?? continue
+            let k = t.kind(c)
+            if k != "comment" && k != "block_comment" && k != "line_comment" { values.push(c) }
+        }
+        if values.is_empty() || t.kind(values[0]) != (if rust { "string_literal" } else { "string" }) { continue }
+        let literal = t.text(values[0])
+        if literal.len() <= 2 || literal.contains("\\") { continue }
+        let name = literal[1..literal.len()-1].clone()
+        if !command && name.starts_with("tauri://") { continue }
+        let span = t.range(call)
+        let line = span.start_row.to_u64() + 1
+        let send = command || method == "emit"
+        let id = ""
+        if !send {
+            if values.len() < 2 { continue }
+            let k = t.kind(values[1])
+            if k == "identifier" { id = handlers.get(t.text(values[1])) ?? continue }
+            else if k != "arrow_function" && k != "function_expression" && k != "closure_expression" { continue }
+        }
+        if id.is_empty() {
+            let node = enclosing_fn(nodes, line) ?? continue
+            id = node.id.clone()
+        }
+        tauri_add(mut scan, app, TauriSite { id: move id, name: name.clone(), rust, line,
+            site: lines.registration_at(span) }, send, command)
+    }
+}
+
+priv fn tauri_edges(mut ctx: bloodcodegraph.resolve.ResolutionContext, command: bool)
+    -> Vec<bloodcodegraph.model.Edge> needs { std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { bloodcodegraph.db.SqlError } {
+    let files = ctx.get_all_files()?
+    let apps: Set<str> = Set.new()
+    for file in files { if tauri_app(file) is .Some(app) { apps.insert(app.clone()) } }
+    if apps.is_empty() { return [] }
+    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return [] }
+    defer parser.close()
+    let scan = TauriScan {}
+    let lines = SourceLines.new()
+    for file in files {
+        let app = tauri_scope(file, apps) ?? continue
+        let source = ctx.read_file(file) ?? continue
+        let lang = bloodcodegraph.extract.detect_language(file, .None)
+        let module: Option<bloodcodegraph.resolve.ScriptModule> = .None
+        if !file.ends_with(".rs") {
+            if !source.contains("@tauri-apps/api") { continue }
+            module = .Some(bloodcodegraph.resolve.analyze_script(source, lang))
+        }
+        let t = parser.parse(lang.key(), source, 0) catch { _ => continue }
+        defer t.close()
+        if lines.load(mut ctx, file) {
+            tauri_file(mut scan, t, file, app, ctx.get_nodes_in_file(file)?, lines, module, command)
+        }
+    }
+    if command { tauri_resolve_entries(mut scan) }
+    let out: Vec<bloodcodegraph.model.Edge> = []
+    let seen: Set<str> = Set.new()
+    for call in scan.sends {
+        let group = scan.groups.get(call.key) ?? continue
+        if command && group.targets.len() != 1 { continue }
+        if !command && (group.sources.len() > EVENT_FANOUT_CAP || group.targets.len() > EVENT_FANOUT_CAP) { continue }
+        let sender = call.sender.clone()
+        for target in group.targets {
+            if sender.rust == target.rust || sender.id == target.id { continue }
+            if !command && !seen.insert("${sender.id}>${target.id}") { continue }
+            let meta: Map<str, std.json.Value> = Map.new()
+            meta.insert("tier", .Str(if sender.rust { "server→client" } else { "client→server" }))
+            if command { meta.insert("command", .Str(sender.name.clone())) }
+            else {
+                meta.insert("channel", .Str("event"))
+                meta.insert("event", .Str(sender.name.clone()))
+            }
+            let origin = if command { "tauri-command" } else { "tauri-event" }
+            if edge(sender.id, target.id, .Calls, .Some(sender.line), origin, target.site, meta) is .Some(e) {
+                out.push(move e)
+            }
+        }
+    }
+    move out
+}
+
+pub fn tauri_command_edges(mut ctx: bloodcodegraph.resolve.ResolutionContext)
+    -> Vec<bloodcodegraph.model.Edge> needs { std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { bloodcodegraph.db.SqlError } {
+    tauri_edges(mut ctx, true)?
+}
+
+pub fn tauri_event_edges(mut ctx: bloodcodegraph.resolve.ResolutionContext)
+    -> Vec<bloodcodegraph.model.Edge> needs { std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { bloodcodegraph.db.SqlError } {
+    tauri_edges(mut ctx, false)?
+}

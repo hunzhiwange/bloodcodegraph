@@ -1,0 +1,226 @@
+namespace bloodcodegraph.dispatch
+
+priv fn tauri_fixture(db: bloodcodegraph.db.Connection, root: str, path: str, source: str)
+    needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { std.sys.IoError, bloodcodegraph.db.SqlError } {
+    std.sys.Fs.make_dir_all("$root/${std.path.parent(path) ?? ""}")?
+    std.sys.write_text("$root/$path", source)?
+    let lang = bloodcodegraph.extract.detect_language(path, .None)
+    let result = match lang {
+        .Rust => bloodcodegraph.extract.extract_rust(path, source),
+        .JavaScript => bloodcodegraph.extract.extract_js(path, source, lang),
+        _ => bloodcodegraph.extract.extract_ts(path, source, lang)
+    }
+    assert result.errors.is_empty()
+    db.replace_file_nodes(bloodcodegraph.model.FileRecord { path: path.clone(), content_hash: source.clone(),
+        language: lang, size: source.len(), modified_at: 1, indexed_at: 1, node_count: result.nodes.len() }, .None, result.nodes)?
+}
+
+priv const TAURI_LIB: str = "src-tauri/src/lib.rs"
+
+test "Tauri requires both command attribute and registration and retracts removed entries" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let db = bloodcodegraph.db.open_graph(tmp.path(), "")?
+        defer db.close()
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(tmp.path(),
+            bloodcodegraph.db.open_sqlite("${tmp.path()}/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let rust = r#"#[tauri::command]
+fn greet() {}
+#[tauri::command]
+fn absent() {}
+fn plain() {}
+fn run() { tauri::generate_handler![
+    greet, plain]; }"#
+        tauri_fixture(db, tmp.path(), TAURI_LIB, rust)?
+        tauri_fixture(db, tmp.path(), "ui.ts", r#"import { invoke as run } from '@tauri-apps/api/core';
+export function click(key: string) { run<string>('greet'); run('absent'); run('plain'); run(key); }"#)?
+        tauri_fixture(db, tmp.path(), "fake.js", "function invoke() {}\nfunction local(){ invoke('greet'); }")?
+        tauri_fixture(db, tmp.path(), "shadow.ts", "import { invoke } from '@tauri-apps/api/core';\nfunction fake(invoke: any){ invoke('greet'); }")?
+        let calls = tauri_command_edges(mut ctx)?
+        assert calls.len() == 1
+        assert calls[0].source == ctx.get_nodes_by_name("click")?[0].id && calls[0].target == ctx.get_nodes_by_name("greet")?[0].id
+        assert calls[0].kind == .Calls && calls[0].line == .Some(2) && calls[0].provenance == .Some(.Heuristic)
+        assert calls[0].metadata_key() == .Some(r#"{"command":"greet","registeredAt":"src-tauri/src/lib.rs:7","synthesizedBy":"tauri-command","tier":"client→server"}"#)
+        tauri_fixture(db, tmp.path(), TAURI_LIB, rust.replace("greet, plain", "/* greet */ plain"))?
+        ctx.clear_caches()
+        assert tauri_command_edges(mut ctx)?.is_empty()
+    }
+}
+
+test "Tauri qualified namespace calls stay in the closest app and conflicting targets are silent" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let db = bloodcodegraph.db.open_graph(tmp.path(), "")?
+        defer db.close()
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(tmp.path(),
+            bloodcodegraph.db.open_sqlite("${tmp.path()}/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let cmd = "#[tauri::command]\npub fn greet() {}"
+        let ui = "import * as core from '@tauri-apps/api/core';\nfunction click(){ core.invoke('greet'); }"
+        let main = "mod one; mod two;\nfn run(){ tauri::generate_handler![one::greet]; }"
+        tauri_fixture(db, tmp.path(), TAURI_LIB, main)?
+        tauri_fixture(db, tmp.path(), "src-tauri/src/one.rs", cmd)?
+        tauri_fixture(db, tmp.path(), "src-tauri/src/two.rs", cmd)?
+        tauri_fixture(db, tmp.path(), "nested/src-tauri/lib.rs", cmd)?
+        tauri_fixture(db, tmp.path(), "nested/ui.js", ui)?
+        tauri_fixture(db, tmp.path(), "ui.js", ui)?
+        let calls = tauri_command_edges(mut ctx)?
+        assert calls.len() == 1
+        assert db.get_node_by_id(calls[0].source)? is .Some(src) && src.file_path == "ui.js"
+        assert db.get_node_by_id(calls[0].target)? is .Some(dst) && dst.file_path == "src-tauri/src/one.rs"
+        tauri_fixture(db, tmp.path(), TAURI_LIB, main.replace("one::greet", "one::greet,two::greet"))?
+        ctx.clear_caches()
+        assert tauri_command_edges(mut ctx)?.is_empty()
+    }
+}
+
+test "Tauri event direction, named handlers, receiver evidence and listener removal" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let db = bloodcodegraph.db.open_graph(tmp.path(), "")?
+        defer db.close()
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(tmp.path(),
+            bloodcodegraph.db.open_sqlite("${tmp.path()}/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let rust = r#"use tauri::{AppHandle, Emitter, Listener};
+fn install(app: AppHandle) {
+    app.listen("request", receive);
+}
+fn receive(event: tauri::Event) {}
+fn publish(app: &tauri::AppHandle) {
+    app.emit("response", ()).unwrap();
+}
+fn fake(app: Other) { app.emit("response", ()); }
+fn shadow(app: AppHandle) { let app = other; app.emit("response", ()); }"#
+        let ui = r#"import { emit as send, listen as subscribe } from '@tauri-apps/api/event';
+function click() { send('request'); send('request'); send('response'); }
+function update() {}
+subscribe('response', update);"#
+        tauri_fixture(db, tmp.path(), TAURI_LIB, rust)?
+        tauri_fixture(db, tmp.path(), "ui.ts", ui)?
+        let calls = tauri_event_edges(mut ctx)?
+        assert calls.len() == 2
+        let click = ctx.get_nodes_by_name("click")?[0].id.clone()
+        let i: u64 = if calls[0].source == click { 0 } else { 1 }
+        assert calls[i].source == click && calls[i].target == ctx.get_nodes_by_name("receive")?[0].id
+        assert calls[i].line == .Some(2) && calls[i].kind == .Calls && calls[i].provenance == .Some(.Heuristic)
+        assert calls[i].metadata_key() == .Some(r#"{"channel":"event","event":"request","registeredAt":"src-tauri/src/lib.rs:3","synthesizedBy":"tauri-event","tier":"client→server"}"#)
+        assert calls[1-i].source == ctx.get_nodes_by_name("publish")?[0].id && calls[1-i].target == ctx.get_nodes_by_name("update")?[0].id
+        assert calls[1-i].line == .Some(7)
+        assert calls[1-i].metadata_key() == .Some(r#"{"channel":"event","event":"response","registeredAt":"ui.ts:4","synthesizedBy":"tauri-event","tier":"server→client"}"#)
+        tauri_fixture(db, tmp.path(), TAURI_LIB, rust.replace("request", "renamed"))?
+        ctx.clear_caches()
+        let remaining = tauri_event_edges(mut ctx)?
+        assert remaining.len() == 1 && remaining[0].source == calls[1-i].source
+        db.delete_file("ui.ts")?
+        ctx.clear_caches()
+        assert tauri_event_edges(mut ctx)?.is_empty()
+    }
+}
+
+test "Tauri ignores fake macros, nested registrations and locally ambiguous commands" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let db = bloodcodegraph.db.open_graph(tmp.path(), "")?
+        defer db.close()
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(tmp.path(),
+            bloodcodegraph.db.open_sqlite("${tmp.path()}/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        tauri_fixture(db, tmp.path(), "ui.ts", "import { invoke } from '@tauri-apps/api/tauri';\nfunction click(){ invoke('greet'); }")?
+        for body in ["// tauri::generate_handler![greet]",
+            "fn run(){ let s = \"tauri::generate_handler![greet]\"; }",
+            "mod inner { fn run(){ tauri::generate_handler![greet]; } }",
+            "fn run(){ fn greet(){} tauri::generate_handler![greet]; }"] {
+            tauri_fixture(db, tmp.path(), TAURI_LIB, "#[tauri::command]\nfn greet() {}\n$body")?
+            ctx.clear_caches()
+            assert tauri_command_edges(mut ctx)?.is_empty()
+        }
+    }
+}
+
+test "Tauri namespace once and closures exclude dynamic, internal, shadowed and other app events" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let db = bloodcodegraph.db.open_graph(tmp.path(), "")?
+        defer db.close()
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(tmp.path(),
+            bloodcodegraph.db.open_sqlite("${tmp.path()}/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        tauri_fixture(db, tmp.path(), TAURI_LIB, r#"use tauri::AppHandle;
+fn install(app: AppHandle) {
+    app.once("ping", |event| {});
+    app.listen("tauri://ready", |event| {});
+}
+fn publish(app: AppHandle) { app.emit("pong", ()); }"#)?
+        let ui = r#"import * as events from '@tauri-apps/api/event';
+function click() { events.emit('ping'); }
+function installUI() { events.once('pong', () => {}); }
+function bad(key) { events.emit(key); events.emit('ping' + key); events.emit('tauri://ready'); }"#
+        tauri_fixture(db, tmp.path(), "ui.js", ui)?
+        tauri_fixture(db, tmp.path(), "other/src-tauri/lib.rs", "fn empty() {}")?
+        tauri_fixture(db, tmp.path(), "other/ui.js", ui.replace("click", "otherClick").replace("installUI", "otherUI"))?
+        tauri_fixture(db, tmp.path(), "fake.ts", "import { emit } from '@tauri-apps/api/event';\nfunction fake(emit: any){ emit('ping'); }")?
+        let calls = tauri_event_edges(mut ctx)?
+        assert calls.len() == 2
+        let click = ctx.get_nodes_by_name("click")?[0].id.clone()
+        let i: u64 = if calls[0].source == click { 0 } else { 1 }
+        assert calls[i].source == click && calls[i].target == ctx.get_nodes_by_name("install")?[0].id
+        assert calls[1-i].source == ctx.get_nodes_by_name("publish")?[0].id && calls[1-i].target == ctx.get_nodes_by_name("installUI")?[0].id
+    }
+}
+
+test "Tauri caps distinct endpoints without truncating a noisy channel" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let db = bloodcodegraph.db.open_graph(tmp.path(), "")?
+        defer db.close()
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(tmp.path(),
+            bloodcodegraph.db.open_sqlite("${tmp.path()}/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        tauri_fixture(db, tmp.path(), TAURI_LIB, "fn send(app: tauri::App) { app.emit(\"tick\", ()); }")?
+        let ui = "import { listen } from '@tauri-apps/api/event';\n"
+        for i in 0..EVENT_FANOUT_CAP {
+            ui.push("function receive$i() {}\nlisten('tick', receive$i);\n")
+        }
+        ui.push("listen('tick', receive0);\n")
+        tauri_fixture(db, tmp.path(), "ui.ts", ui)?
+        assert tauri_event_edges(mut ctx)?.len() == EVENT_FANOUT_CAP
+        ui.push("function extra() {}\nlisten('tick', extra);\n")
+        tauri_fixture(db, tmp.path(), "ui.ts", ui)?
+        ctx.clear_caches()
+        assert tauri_event_edges(mut ctx)?.is_empty()
+    }
+}
+
+test "Tauri keeps earliest emit evidence when two events connect the same functions" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let db = bloodcodegraph.db.open_graph(tmp.path(), "")?
+        defer db.close()
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(tmp.path(),
+            bloodcodegraph.db.open_sqlite("${tmp.path()}/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        tauri_fixture(db, tmp.path(), "src-tauri/lib.rs", r#"fn setup(app: tauri::App) {
+    app.listen("second", handle);
+    app.once("first", handle);
+}
+fn handle(event: tauri::Event) {}"#)?
+        tauri_fixture(db, tmp.path(), "ui.ts", r#"import { emit } from '@tauri-apps/api/event';
+function send() {
+    emit('first');
+    emit('second');
+}"#)?
+        let calls = tauri_event_edges(mut ctx)?
+        assert calls.len() == 1 && calls[0].line == .Some(3)
+        assert calls[0].metadata_key() == .Some(r#"{"channel":"event","event":"first","registeredAt":"src-tauri/lib.rs:3","synthesizedBy":"tauri-event","tier":"client→server"}"#)
+    }
+}
