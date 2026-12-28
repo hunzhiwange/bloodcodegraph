@@ -1,0 +1,192 @@
+namespace bloodcodegraph.extract
+
+pub fn extract_scala(path: str, source: str) -> bloodcodegraph.model.ExtractionResult
+    needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    // Direct extraction keeps file scope even when the source declares a package.
+    extract_with_hook(path, source, .Scala, LanguageExtractor {}) { ctx, tree, node, kind =>
+        let owner = ctx.result.nodes[ctx.owner()].kind
+        let local = owner == .Function || owner == .Method
+        // The Rust adapter visits the children of the last extension body field.
+        if tree.parent(node) is .Some(parent) && tree.kind(parent) == "extension_definition" {
+            // Let the collector register receiver names so arguments do not become callbacks.
+            if kind == "parameters" { return .Children }
+            if kind == "type_parameters" || tree.next_named_sibling(node) is .Some(_) {
+                return .Skip
+            }
+            return .Children
+        }
+        if owner == .Enum {
+            return match kind {
+                "simple_enum_case" | "full_enum_case" | "enumerator" => scala_decl(mut ctx, tree, node, .EnumMember),
+                _ => .Children
+            }
+        }
+        match kind {
+            "package_clause" => .Only("body"),
+            "import_declaration" => {
+                if !local { scala_import(mut ctx, tree, node) }
+                .Skip
+            },
+            "class_definition" | "object_definition" => scala_decl(mut ctx, tree, node, .Class),
+            "trait_definition" => scala_decl(mut ctx, tree, node, .Trait),
+            "enum_definition" => scala_decl(mut ctx, tree, node, .Enum),
+            "type_definition" if !local => scala_decl(mut ctx, tree, node, .TypeAlias),
+            "extension_definition" => .Children,
+            "function_definition" | "function_declaration" if !local =>
+                scala_decl(mut ctx, tree, node, if owner == .File { .Function } else { .Method }),
+            "val_definition" | "var_definition" if !local => scala_binding(mut ctx, tree, node, kind),
+            // Callable annotations are scanned once, including identifiers in the body.
+            "type_identifier" => .Skip,
+            "call_expression" if local => {
+                if tree.parent(node) is .Some(parent) && tree.kind(parent) == "function_definition" {
+                    return .Children
+                }
+                .Delegate
+            },
+            _ => .Delegate
+        }
+    }
+}
+
+priv fn scala_import(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    // The reference parser keeps the last repeated path field, before any selectors.
+    let name = ""
+    for i in 0..tree.named_child_count(node) {
+        let .Some(child) = tree.named_child(node, i) else { continue }
+        let kind = tree.kind(child)
+        if kind == "identifier" || kind == "stable_identifier" || kind == "operator_identifier" { name = tree.text(child) }
+    }
+    if name.is_empty() { return }
+    let extra = NodeExtra { visibility: .Some(.Public), signature: .Some(tree.text(node).trim()) }
+    if ctx.create_node(tree, node, .Import, name, extra) is .Some(_) {
+        ctx.pending(tree, node, name, .Imports)
+    }
+}
+
+priv fn scala_return(raw: str) -> Option<str> {
+    if raw.trim().starts_with("this.") { return .None }
+    let depth: u64 = 0
+    let name = ""
+    for c in raw.chars() {
+        if c == '[' { depth += 1; continue }
+        if c == ']' { if depth > 0 { depth -= 1 }; continue }
+        if depth > 0 { continue }
+        if c == '.' { name = ""; continue }
+        std.text.push_scalar(mut name, c)
+    }
+    name = std.text.join(std.text.split_whitespace(name), "")
+    if name.is_empty() || std.text.is_ascii_digit(name.byte(0)) { return .None }
+    for i in 0..name.len() {
+        if name.byte(i) != '_' && !std.text.is_ascii_alnum(name.byte(i)) { return .None }
+    }
+    .Some(name)
+}
+
+priv fn scala_extra(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    -> NodeExtra needs { bloodcodegraph.syntax.TreeSitter } {
+    let extra = NodeExtra { visibility: .Some(.Public) }
+    let signature = ""
+    if tree.field(node, "parameters") is .Some(params) { signature = tree.text(params) }
+    for i in 0..tree.named_child_count(node) {
+        let .Some(child) = tree.named_child(node, i) else { continue }
+        let kind = tree.kind(child)
+        if kind == "parameters" { signature = tree.text(child) }
+        if kind != "modifiers" && kind != "access_modifier" { continue }
+        let text = tree.text(child)
+        if text.contains("private") { extra.visibility = .Some(.Private) }
+        else if text.contains("protected") { extra.visibility = .Some(.Protected) }
+        extra.is_static = kind == "modifiers" && text.contains("static")
+    }
+    if tree.field(node, "return_type") is .Some(ret) {
+        let raw = tree.text(ret)
+        signature.push(": ")
+        signature.push(raw)
+        extra.return_type = scala_return(raw)
+    }
+    if !signature.is_empty() { extra.signature = .Some(signature) }
+    extra
+}
+
+priv fn scala_decl(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node,
+    symbol: bloodcodegraph.model.NodeKind) -> Visit needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(key) = tree.field(node, "name") else { return .Skip }
+    if tree.is_missing(key) { return .Skip }
+    let .Some(index) = ctx.create_node(tree, node, symbol, tree.text(key), scala_extra(tree, node)) else { return .Skip }
+    ctx.push_scope(index)
+    if symbol == .EnumMember { return .Skip }
+    if symbol == .TypeAlias {
+        // A simple alias scans the whole declaration. A compound RHS scans only its children.
+        let value = node
+        if tree.field(node, "type") is .Some(rhs) && tree.kind(rhs) != "type_identifier" { value = rhs }
+        scala_types(mut ctx, tree, value, false)
+        return .Skip
+    }
+    if symbol == .Function || symbol == .Method {
+        scala_types(mut ctx, tree, node, false)
+    } else if tree.field(node, "extend") is .Some(clause) {
+        for i in 0..tree.named_child_count(clause) {
+            let .Some(target) = tree.named_child(clause, i) else { continue }
+            if tree.kind(target) == "type_identifier" || tree.kind(target) == "identifier" {
+                ctx.pending(tree, target, tree.text(target), .Extends)
+            }
+        }
+    }
+    .Only("body")
+}
+
+priv fn scala_binding(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node, kind: str) -> Visit needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(pattern) = tree.field(node, "pattern") else { return .Delegate }
+    let key = pattern
+    if tree.kind(key) != "identifier" {
+        for i in 0..tree.named_child_count(pattern) {
+            let .Some(child) = tree.named_child(pattern, i) else { continue }
+            if tree.kind(child) == "identifier" { key = child; break }
+        }
+    }
+    if tree.kind(key) != "identifier" || tree.is_missing(key) { return .Delegate }
+    let name = tree.text(key)
+    let immutable = kind == "val_definition"
+    let symbol: bloodcodegraph.model.NodeKind = match ctx.result.nodes[ctx.owner()].kind {
+        .Class | .Trait | .Enum | .Struct => .Field,
+        _ => if immutable { .Constant } else { .Variable }
+    }
+    let extra = scala_extra(tree, node)
+    let annotation = tree.field(node, "type")
+    if annotation is .Some(ty) {
+        let keyword = if immutable { "val" } else { "var" }
+        extra.signature = .Some("$keyword $name: ${tree.text(ty)}")
+    }
+    if ctx.create_node(tree, node, symbol, name, extra) is .Some(index) && annotation is .Some(ty) {
+        ctx.push_scope(index)
+        scala_types(mut ctx, tree, ty, true)
+    }
+    .Skip
+}
+
+priv fn scala_types(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    root: bloodcodegraph.syntax.Node, binding: bool) needs { bloodcodegraph.syntax.TreeSitter } {
+    let stack: Vec<bloodcodegraph.syntax.Node> = [root]
+    let first = true
+    while !stack.is_empty() {
+        let node = stack.pop() catch { std.NotFound {} => break }
+        let kind = tree.kind(node)
+        if binding && kind == "type_identifier" {
+            let name = tree.text(node)
+            match name {
+                "" | "Int" | "Long" | "Short" | "Byte" | "Float" | "Double" | "Boolean" | "Char" |
+                "Unit" | "String" | "Any" | "AnyRef" | "AnyVal" | "Nothing" | "Null" => (),
+                _ => ctx.pending(tree, node, name, .References)
+            }
+        } else if !binding && !first && (kind == "type_identifier" || kind == "identifier") {
+            ctx.pending(tree, node, tree.text(node), .TypeOf)
+        }
+        first = false
+        let i = tree.named_child_count(node)
+        while i > 0 {
+            i -= 1
+            if tree.named_child(node, i) is .Some(child) { stack.push(child) }
+        }
+    }
+}

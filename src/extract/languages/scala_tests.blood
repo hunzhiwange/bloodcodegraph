@@ -1,0 +1,109 @@
+namespace bloodcodegraph.extract
+
+priv fn scala_sample(path: str, source: str, owners: Vec<u64>) -> bloodcodegraph.model.ExtractionResult
+    needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    let r = extract_scala(path, source)
+    let again = extract_scala(path, source)
+    r.duration_ms = 0
+    again.duration_ms = 0
+    assert std.json.encode(r) == std.json.encode(again)
+    assert r.errors.is_empty() && r.nodes.len() == owners.len() + 1
+    assert r.nodes[0].kind == .File && r.edges.len() == owners.len()
+    for i in 0..owners.len() {
+        assert r.nodes[i + 1].language == .Scala
+        assert r.edges[i].kind == .Contains && r.edges[i].source == r.nodes[owners[i]].id
+        assert r.edges[i].target == r.nodes[i + 1].id
+    }
+    r
+}
+
+test "Scala imports and inheritance retain separate file scopes" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let base = scala_sample("lib/api/Base.scala", "package lib.api\ntrait Base { def run(): Unit }\n", [0, 1])
+        assert base.nodes[1].kind == .Trait && base.nodes[1].qualified_name == "Base.scala::Base"
+        assert base.nodes[2].kind == .Method && base.nodes[2].signature == .Some("(): Unit")
+        assert base.unresolved_references.len() == 2
+        expect_ref(base, 2, .TypeOf, "run", 2, 17)
+        expect_ref(base, 2, .TypeOf, "Unit", 2, 24)
+        let r = scala_sample("app/Main.scala", "package app\nimport lib.api.Base\nimport scala.collection.{Map, Set}\nobject Main extends Base {\n  def run(): Unit = { launch() }\n}\n", [0, 0, 0, 3])
+        assert r.nodes[1].kind == .Import && r.nodes[1].qualified_name == "Main.scala::Base"
+        assert r.nodes[1].signature == .Some("import lib.api.Base")
+        assert r.nodes[2].kind == .Import && r.nodes[2].name == "collection"
+        assert r.nodes[3].kind == .Class && r.nodes[3].qualified_name == "Main.scala::Main"
+        assert r.nodes[3].start_line == 4 && r.nodes[3].end_line == 6 && r.nodes[3].end_column == 1
+        let m = r.nodes[4]
+        assert m.kind == .Method && m.qualified_name == "Main.scala::Main::run"
+        assert m.start_column == 2 && m.end_column == 32 && m.visibility == .Some(.Public)
+        assert r.unresolved_references.len() == 7
+        expect_ref(r, 0, .Imports, "Base", 2, 0)
+        expect_ref(r, 0, .Imports, "collection", 3, 0)
+        expect_ref(r, 3, .Extends, "Base", 4, 20)
+        expect_ref(r, 4, .Calls, "launch", 5, 22)
+        expect_ref(r, 4, .TypeOf, "launch", 5, 22)
+    }
+}
+
+test "Scala bindings only reference explicit non-builtin field types" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = scala_sample("State.sc", "val Limit: Int = 3\nvar retries = 0\nclass Store(private val repo: Repo) {\n  private val xs: Map[String, User] = build()\n  var count: Long = 0\n}\n", [0, 0, 0, 3, 3])
+        assert r.nodes[1].kind == .Constant && r.nodes[1].signature == .Some("val Limit: Int")
+        assert r.nodes[2].kind == .Variable && r.nodes[2].signature is .None
+        assert r.nodes[3].kind == .Class && r.nodes[3].name == "Store"
+        assert r.nodes[4].kind == .Field && r.nodes[4].visibility == .Some(.Private)
+        assert r.nodes[4].qualified_name == "State.sc::Store::xs"
+        assert r.nodes[4].signature == .Some("val xs: Map[String, User]")
+        assert r.nodes[5].kind == .Field && r.nodes[5].signature == .Some("var count: Long")
+        assert r.unresolved_references.len() == 2
+        expect_ref(r, 4, .References, "Map", 4, 18)
+        expect_ref(r, 4, .References, "User", 4, 30)
+    }
+}
+
+test "Scala functions keep raw signatures and normalize return types" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = scala_sample("Utils.scala", "def load(id: Int): api.Box[List[User]] = { val x = read(id); x }\nclass Service { protected def self: this.type = this }\n", [0, 0, 2])
+        let f = r.nodes[1]
+        assert f.kind == .Function && f.qualified_name == "Utils.scala::load"
+        assert f.signature == .Some("(id: Int): api.Box[List[User]]") && f.return_type == .Some("Box")
+        assert r.nodes[3].visibility == .Some(.Protected) && r.nodes[3].return_type is .None
+        assert r.nodes[3].signature == .Some(": this.type")
+        expect_ref(r, 1, .Calls, "read", 1, 51)
+        expect_ref(r, 1, .TypeOf, "User", 1, 32)
+        for ref in r.unresolved_references { assert ref.reference_kind != .Returns }
+    }
+}
+
+test "Scala enum groups and aliases avoid duplicate cases and constructor fields" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = scala_sample("Color.scala", "type Colors = List[Color]\nenum Color:\n  case Red, Green\n  case Custom(id: Int)\n", [0, 0, 2, 2, 2])
+        assert r.nodes[1].kind == .TypeAlias && r.nodes[1].name == "Colors"
+        assert r.nodes[2].kind == .Enum && r.nodes[2].name == "Color"
+        for i in 3..6 { assert r.nodes[i].kind == .EnumMember }
+        assert r.nodes[3].qualified_name == "Color.scala::Color::Red" && r.nodes[4].name == "Green"
+        assert r.nodes[5].name == "Custom" && r.nodes[5].start_line == 4
+        assert r.unresolved_references.len() == 2
+        expect_ref(r, 1, .TypeOf, "List", 1, 14)
+        expect_ref(r, 1, .TypeOf, "Color", 1, 19)
+    }
+}
+
+test "Scala simple aliases, tuple patterns and curried parameters follow native fields" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = scala_sample("Extra.scala", "type Key = String\nval (left, right) = pair()\nclass C(x: Int) {\n  def foo(a: Int)(b: Int): Int = f(a)\n}\n", [0, 0, 0, 3])
+        assert r.nodes[1].kind == .TypeAlias && r.nodes[1].name == "Key"
+        expect_ref(r, 1, .TypeOf, "Key", 1, 5)
+        expect_ref(r, 1, .TypeOf, "String", 1, 11)
+        assert r.nodes[2].kind == .Constant && r.nodes[2].name == "left"
+        assert r.nodes[3].signature is .None
+        assert r.nodes[4].signature == .Some("(b: Int): Int")
+        for ref in r.unresolved_references { assert ref.reference_kind != .Calls }
+    }
+}
+
+test "Scala extension visits the body children without creating a wrapper" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = scala_sample("Ext.scala", "extension (x: Int) def twice: Int = double(x)\n", [])
+        assert r.unresolved_references.len() == 1
+        expect_ref(r, 0, .Calls, "double", 1, 36)
+    }
+}
