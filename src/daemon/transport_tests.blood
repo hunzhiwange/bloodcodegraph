@@ -1,0 +1,124 @@
+namespace bloodcodegraph.daemon
+
+test "daemon lock rejects corrupt data and accepts legacy PID" {
+    assert decode_lock_info("broken") is .None
+    assert decode_lock_info("0") is .None
+    let .Some(old) = decode_lock_info("42\n") else { assert false; return }
+    assert old.pid == 42 && old.version == "unknown"
+}
+
+test "two projects exchange isolated messages and Windows assigns distinct loopback ports" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let a = daemon_paths(tmp.path(), "")?
+        let deep = "${tmp.path()}/abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"
+        std.sys.Fs.make_dir_all(deep)?
+        let b = daemon_paths(deep, "")?
+        assert a.socket != b.socket
+        if !(std.os.target() is .Windows) { assert b.socket.len() <= 100 && !b.socket.starts_with(deep) }
+        {
+            let first = listen_daemon(a)?
+            defer first.close()
+            let second = listen_daemon(b)?
+            defer second.close()
+            if std.os.target() is .Windows {
+                let .Some(port) = first.info.loopback_port else { assert false; return }
+                assert port > 0 && first.info.loopback_port != second.info.loopback_port
+                let occupied = try {
+                    let duplicate = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 1 })?
+                    std.sys.Net.close_quiet(move duplicate)
+                    false
+                } catch { std.sys.IoError { .. } => true }
+                assert occupied
+            }
+            let ca = connect_daemon(a, 500)?
+            defer ca.close()
+            let cb = connect_daemon(b, 500)?
+            defer cb.close()
+            let sb = second.accept(500)?
+            defer sb.close()
+            let sa = first.accept(500)?
+            defer sa.close()
+            sa.send(daemon_hello(first.info), 500)?
+            sb.send("second\n", 500)?
+            assert cb.read_line(64, 500)? == "second"
+            assert ca.read_line(4096, 500)? == daemon_hello(first.info).trim()
+            ca.send("客户端\nnext\n", 500)?
+            assert sa.read_line(64, 500)? == "客户端"
+            assert sa.read_line(64, 500)? == "next"
+            ca.send("ok  \r\nlong\n", 500)?
+            assert sa.read_line(64, 500)? == "ok  "
+            assert (try sa.read_line(4, 500)) is .Err(std.sys.IoError { kind: .Invalid, .. })
+            cb.send("partial", 500)?
+            assert (try sb.read_line(64, 10)) is .Err(std.sys.IoError { kind: .TimedOut, .. })
+        }
+        assert !std.sys.Fs.exists(a.pid)? && !std.sys.Fs.exists(b.pid)?
+        if !(std.os.target() is .Windows) {
+            assert !std.sys.Fs.exists(a.socket)? && !std.sys.Fs.exists(b.socket)?
+        }
+    }
+}
+
+test "corrupt discovery recovers, excludes a second listener and preserves replacement records" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let p = daemon_paths(tmp.path(), ".custom")?
+        std.sys.Fs.make_dir_all(p.dir)?
+        std.sys.write_text(p.pid, "{broken")?
+        assert read_lock_info(p.pid).is_none()
+        {
+            let owner = listen_daemon(p)?
+            defer owner.close()
+            let duplicate = try {
+                let other = listen_daemon(p)?
+                other.close()
+                true
+            } catch { std.sys.IoError { kind: .Exists, .. } => false, e => fail e }
+            assert !duplicate
+            assert std.sys.Fs.read_text(p.pid)? == encode_lock_info(owner.info)
+            std.sys.write_text(p.pid, "42")?
+        }
+        assert std.sys.Fs.read_text(p.pid)? == "42"
+    }
+}
+
+test "Unix stale sockets are reclaimed but ordinary files are never unlinked" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let p = daemon_paths(tmp.path(), "")?
+        std.sys.Fs.make_dir_all(p.dir)?
+        let stale = std.sys.Unix.listen(p.socket, 1)?
+        std.sys.Net.close(move stale)?
+        std.sys.write_text(p.pid, "2147483647")?
+        let l = listen_daemon(p)?
+        defer l.close()
+        assert (std.sys.Fs.stat(p.socket)?.mode & 511) == 384
+        let timed_out = try { let extra = l.accept(5)?; extra.close(); false } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => true, e => fail e
+        }
+        assert timed_out
+        std.sys.Fs.remove(p.socket)?
+        std.sys.write_text(p.socket, "keep")?
+        defer { let _ = try std.sys.Fs.remove(p.socket) }
+        assert (try retire_socket(p.socket)).is_err()
+        assert std.sys.Fs.read_text(p.socket)? == "keep"
+    }
+}
+
+test "discovery encodes camel case metadata and rejects invalid ports" {
+    let info = DaemonLockInfo { pid: 123, version: "1.2", socket_path: "local", started_at: 789, loopback_port: .Some(4567) }
+    let encoded = encode_lock_info(info)
+    assert encoded.contains("\"loopbackPort\":4567")
+    assert encoded.contains("\"socketPath\":\"local\"")
+    assert encoded.contains("\"startedAt\":789")
+    let .Some(decoded) = decode_lock_info(encoded) else { assert false; return }
+    assert decoded.loopback_port == .Some(4567) && decoded.pid == 123 && decoded.version == "1.2"
+    info.loopback_port = .Some(0)
+    assert decode_lock_info(encode_lock_info(info)) is .None
+    info.loopback_port = .None
+    assert !encode_lock_info(info).contains("loopbackPort")
+}

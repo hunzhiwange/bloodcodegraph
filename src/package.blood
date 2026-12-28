@@ -1,8 +1,8 @@
 Package {
     name: "bloodcodegraph"
     entry: "bloodcodegraph.main"
-    caps: [.Clock, .Env, .Fs, .Process, .Stdio]
-    test_caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio]
     ffi: Ffi {
         symbols: ["bcg_sql_*", "bcg_ts_*"]
         common: Link {

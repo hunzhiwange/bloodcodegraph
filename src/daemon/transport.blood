@@ -1,0 +1,177 @@
+namespace bloodcodegraph.daemon
+
+pub linear struct Listener {
+    priv fd: std.os.Fd
+    priv guard: std.sys.Fs.Lock
+    priv paths: DaemonPaths
+    priv socket_id: Option<std.sys.FileId>
+    priv pid_id: std.sys.FileId
+    pub info: DaemonLockInfo
+}
+
+pub linear struct Stream { priv fd: std.os.Fd }
+
+priv fn remove_owned(path: str, id: Option<std.sys.FileId>) needs { std.sys.Fs } {
+    if id.is_some() && (try std.sys.Fs.stat(path)) is .Ok(st) && st.file_id() == id {
+        let _ = try std.sys.Fs.remove(path)
+    }
+}
+
+priv fn dial_unix(path: str) -> std.os.Fd needs { std.os.Libc } fails { std.sys.IoError } {
+    std.os.unix_connect_nonblocking(path) catch { std.os.Errno { code } => fail std.sys.io_of(code, path) }
+}
+
+priv fn retire_socket(path: str) needs { std.os.Libc, std.sys.Fs, std.sys.Net } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return,
+        e => fail e
+    }
+    // S_IFMT / S_IFSOCK. Never unlink files, FIFOs or symlinks on a failed dial.
+    if (st.mode & 61440) != 49152 { fail std.sys.io(.Denied, path) }
+    let peer = dial_unix(path) catch {
+        std.sys.IoError { kind: .Other { code }, .. } if code == std.os.ECONNREFUSED => {
+            remove_owned(path, st.file_id())
+            return
+        },
+        e => fail e
+    }
+    std.sys.Net.close_quiet(move peer)
+    fail std.sys.io(.Exists, path)
+}
+
+pub fn listen_daemon(paths: DaemonPaths) -> Listener
+    needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(paths.dir)?
+    if !(std.sys.Fs.stat(paths.dir)?.kind is .Dir) { fail std.sys.io(.Denied, paths.dir) }
+    let .Some(guard) = std.sys.Fs.try_lock_path(paths.pid)? else { fail std.sys.io(.Exists, paths.pid) }
+    errdefer guard.release()
+    if (try std.sys.Fs.stat(paths.pid)) is .Ok(existing) && (!(existing.kind is .File) || existing.nlink != 1) {
+        fail std.sys.io(.Denied, paths.pid)
+    }
+    if read_lock_info(paths.pid) is .Some(old) && bloodcodegraph.mcp.process_alive(old.pid.to_u64()) {
+        fail std.sys.io(.Exists, paths.pid)
+    }
+    let windows = std.os.target() is .Windows
+    let fd = if windows {
+        std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 64 })?
+    } else {
+        retire_socket(paths.socket)?
+        std.sys.Unix.listen_with_mode(paths.socket, 64, 384)?
+    }
+    errdefer std.sys.Net.close_quiet(move fd)
+    let id: Option<std.sys.FileId> = if windows { .None } else { std.sys.Fs.stat(paths.socket)?.file_id() }
+    errdefer remove_owned(paths.socket, id)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let info = DaemonLockInfo {
+        pid: std.sys.Process.pid(), version: bloodcodegraph.VERSION, socket_path: paths.socket.clone(),
+        started_at: std.sys.Clock.wall().ns / 1000000,
+        loopback_port: if windows { .Some(std.sys.Net.local_port(fd)?) } else { .None }
+    }
+    std.sys.Fs.write_atomic(paths.pid, std.bytes.of_str(encode_lock_info(info)).view_of())?
+    let .Some(pid_id) = std.sys.Fs.stat(paths.pid)?.file_id() else { fail std.sys.io(.Invalid, paths.pid) }
+    Listener { fd: move fd, guard: move guard, paths: paths.clone(), socket_id: id, pid_id, info }
+}
+
+pub fn Listener.close(move l: Listener) needs { std.sys.Fs, std.sys.Net } {
+    let Listener { fd, guard, paths, socket_id, pid_id, info } = move l
+    std.sys.Net.close_quiet(move fd)
+    remove_owned(paths.socket, socket_id)
+    if read_lock_info(paths.pid) is .Some(now) && encode_lock_info(now) == encode_lock_info(info) {
+        remove_owned(paths.pid, .Some(pid_id))
+    }
+    guard.release()
+}
+
+pub fn Stream.close(move s: Stream) needs { std.sys.Net } {
+    let Stream { fd } = move s
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn stream(move fd: std.os.Fd) -> Stream needs { std.sys.Net } fails { std.sys.IoError } {
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    Stream { fd: move fd }
+}
+
+pub fn connect_daemon(paths: DaemonPaths, timeout_ms: u32) -> Stream
+    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Process } fails { std.sys.IoError } {
+    let .Some(info) = read_lock_info(paths.pid) else { fail std.sys.io(.Invalid, paths.pid) }
+    if info.socket_path != paths.socket || !bloodcodegraph.mcp.process_alive(info.pid.to_u64()) {
+        fail std.sys.io(.Invalid, paths.pid)
+    }
+    let fd = if std.os.target() is .Windows {
+        let .Some(port) = info.loopback_port else { fail std.sys.io(.Invalid, paths.pid) }
+        let t = std.os.Timespec { sec: timeout_ms.to_i64() / 1000, nsec: timeout_ms.to_i64() % 1000 * 1000000 }
+        std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(t))?
+    } else {
+        dial_unix(paths.socket)?
+    }
+    stream(move fd)?
+}
+
+priv fn check_time(start: u64, ms: u32) needs { std.sys.Clock } fails { std.sys.IoError } {
+    if std.sys.Clock.now() - start >= ms.to_u64() * 1000000 { fail std.sys.io(.TimedOut, "daemon") }
+}
+
+pub fn Listener.accept(l: Listener, timeout_ms: u32) -> Stream
+    needs { std.sys.Net, std.sys.Unix, std.sys.Clock } fails { std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    loop {
+        check_time(start, timeout_ms)?
+        let fd = try {
+            if std.os.target() is .Windows { std.sys.Net.accept(l.fd)? } else { std.sys.Unix.accept(l.fd)? }
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => { std.sys.Clock.sleep(std.time.millis(1)); continue },
+            e => fail e
+        }
+        return stream(move fd)?
+    }
+}
+
+pub fn Stream.send(s: Stream, text: str, timeout_ms: u32)
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(text)
+    let start = std.sys.Clock.now()
+    let pos: u64 = 0
+    while pos < bytes.len() {
+        check_time(start, timeout_ms)?
+        let n = std.sys.Net.send_from(s.fd, bytes, pos) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => { std.sys.Clock.sleep(std.time.millis(1)); continue },
+            e => fail e
+        }
+        if n == 0 { fail std.sys.io(.BrokenPipe, "daemon") }
+        pos += n
+    }
+}
+
+pub fn Stream.receive(s: Stream, mut buf: std.bytes.Bytes, limit: u64) -> u64
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.recv_upto(s.fd, mut buf, limit)?
+}
+
+/// One deadline for the complete hello. Leave subsequent RPC bytes on the socket.
+pub fn Stream.read_line(s: Stream, limit: u64, timeout_ms: u32) -> str
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    let buf = std.bytes.Bytes.new()
+    while buf.len() < limit {
+        check_time(start, timeout_ms)?
+        let n = s.receive(mut buf, 1) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => { std.sys.Clock.sleep(std.time.millis(1)); continue },
+            e => fail e
+        }
+        if n == 0 { fail std.sys.io(.UnexpectedEof, "daemon") }
+        if buf.view_of()[buf.len() - 1] == 10 {
+            let line = buf.to_str() catch { _ => fail std.sys.io(.Invalid, "daemon") }
+            let end = line.len() - 1
+            while end > 0 && buf.view_of()[end - 1] == 13 { end -= 1 }
+            return line[0..end].clone()
+        }
+    }
+    fail std.sys.io(.Invalid, "daemon")
+}
+
+pub fn daemon_hello(info: DaemonLockInfo) -> str {
+    "{\"bloodcodegraph\":${std.json.encode(info.version)},\"pid\":${info.pid},\"socketPath\":${std.json.encode(info.socket_path)},\"protocol\":1}\n"
+}

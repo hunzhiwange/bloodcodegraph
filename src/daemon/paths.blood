@@ -1,0 +1,60 @@
+namespace bloodcodegraph.daemon
+
+pub struct DaemonPaths {
+    pub dir: str
+    pub pid: str
+    pub socket: str
+}
+
+pub fn project_hash(root: str) -> str needs { std.sys.Fs } {
+    let base = std.path.resolve(root) ?? root.clone()
+    let hex = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(base)))
+    hex[0..16].clone()
+}
+
+pub fn daemon_paths(root: str, raw: str) -> DaemonPaths
+    needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let .Ready(dir) = bloodcodegraph.project.data_path(root, raw) else { fail std.sys.io(.Denied, root) }
+    let pid = std.path.join(dir, "daemon.pid")
+    let local = std.path.join(dir, "daemon.sock")
+    let socket = if std.os.target() is .Windows {
+        "\\\\.\\pipe\\bloodcodegraph-${project_hash(root)}"
+    } else if local.len() <= 100 {
+        local
+    } else {
+        let leaf = "bloodcodegraph-${project_hash(root)}.sock"
+        let temp = std.path.join(std.sys.temp_dir(), leaf)
+        if temp.len() <= 100 { temp } else { "/tmp/$leaf" }
+    }
+    DaemonPaths { dir, pid, socket }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct DaemonLockInfo {
+    pub pid: u32
+    pub version: str
+    pub socket_path: str
+    pub started_at: i64
+    @std.Json(omit_empty: true) pub loopback_port: Option<u16> = .None
+}
+
+pub fn encode_lock_info(info: DaemonLockInfo) -> str { "${std.json.encode(info)}\n" }
+
+pub fn decode_lock_info(raw: str) -> Option<DaemonLockInfo> {
+    let text = raw.trim()
+    if (try std.json.decode<DaemonLockInfo>(text)) is .Ok(info) {
+        if info.pid == 0 || info.version.is_empty() || info.socket_path.is_empty() || info.loopback_port == .Some(0) {
+            return .None
+        }
+        return .Some(info)
+    }
+    let n = std.num.parse_u64(text) ?? 0
+    if n == 0 || n > 4294967295 { return .None }
+    .Some(DaemonLockInfo { pid: n.to_u32(), version: "unknown", socket_path: "", started_at: 0 })
+}
+
+pub fn read_lock_info(path: str) -> Option<DaemonLockInfo> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 16384) catch { _ => return .None }
+    decode_lock_info(bytes.to_str() ?? "")
+}
