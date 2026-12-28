@@ -1,0 +1,185 @@
+namespace bloodcodegraph.install
+
+test "Copilot paths, previews and installed entries agree for each supported scope" {
+    provide { std.sys.Host } {
+        for id in [TargetId.CopilotVscode, TargetId.CopilotCli, TargetId.CopilotJetbrains] {
+            for loc in [Location.Global, Location.Local] {
+                if loc == .Local && id != .CopilotVscode { continue }
+                let tmp = std.r#test.TempDir.new()?
+                defer std.r#test.TempDir.close_quiet(move tmp)
+                let home = "${tmp.path()}/home"
+                let cwd = "${tmp.path()}/my project"
+                let t = copilot_target(id, loc, home, cwd, CopilotEnv {})?
+                let file = match id {
+                    .CopilotCli => "$home/.copilot/mcp-config.json",
+                    .CopilotJetbrains => if std.os.windows() { "$home/AppData/Local/github-copilot/intellij/mcp.json" } else { "$home/.config/github-copilot/intellij/mcp.json" },
+                    _ => if loc == .Local { "$cwd/.vscode/mcp.json" }
+                        else if std.os.macos() { "$home/Library/Application Support/Code/User/mcp.json" }
+                        else if std.os.windows() { "$home/AppData/Roaming/Code/User/mcp.json" }
+                        else { "$home/.config/Code/User/mcp.json" },
+                }
+                assert t.describe_paths() == [file.clone()]
+                let d = t.detect()?
+                assert !d.installed && !d.already_configured && d.config_path == .Some(file.clone())
+                let header = "# Add to $file\n\n"
+                let preview = t.print_config()?
+                assert preview.starts_with(header)
+                let expected = if id == .CopilotCli {
+                    r#"{"mcpServers":{"bloodcodegraph":{"type":"stdio","command":"bloodcodegraph","args":["serve","--mcp"],"tools":["*"],"deferTools":"never"}}}"#
+                } else if loc == .Local {
+                    let prefix = r#"{"servers":{"bloodcodegraph":{"type":"stdio","command":"bloodcodegraph","args":["serve","--mcp","--path","#
+                    "$prefix${std.json.encode(cwd)}]}}}"
+                } else {
+                    r#"{"servers":{"bloodcodegraph":{"type":"stdio","command":"bloodcodegraph","args":["serve","--mcp"]}}}"#
+                }
+                assert std.json.Value.parse(preview[header.len()..])? == std.json.Value.parse(expected)?
+                assert t.uninstall()?.files[0].action == .NotFound
+                assert !std.sys.Fs.exists(home)? && !std.sys.Fs.exists(cwd)?
+                let result = t.install(InstallOptions { auto_allow: false })?
+                assert result.files[0].action == .Created && result.files[0].path == file
+                assert result.notes.is_some() == (id != .CopilotCli)
+                let before = std.sys.Fs.read_text(file)?
+                assert std.json.Value.parse(before)? == std.json.Value.parse(expected)?
+                assert t.detect()?.installed && t.detect()?.already_configured
+                assert t.install(InstallOptions {})?.files[0].action == .Unchanged
+                assert std.sys.Fs.read_text(file)? == before
+                assert t.uninstall()?.files[0].action == .Removed
+                assert parse_jsonc(std.sys.Fs.read_text(file)?)?.len() == 0
+                assert !std.sys.Fs.exists("$cwd/AGENTS.md")?
+            }
+        }
+    }
+}
+
+test "Copilot global-only targets reject local operations without touching either root" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = "${tmp.path()}/home"
+        let cwd = "${tmp.path()}/project"
+        for id in [TargetId.CopilotCli, TargetId.CopilotJetbrains] {
+            let t = copilot_target(id, .Local, home, cwd, CopilotEnv {})?
+            assert t.describe_paths().is_empty()
+            let d = t.detect()?
+            assert !d.installed && !d.already_configured && d.config_path.is_none()
+            assert t.print_config()?.contains("--location=global")
+            for r in [t.install(InstallOptions {})?, t.uninstall()?] {
+                assert r.files.is_empty() && r.notes.is_some()
+            }
+            assert !std.sys.Fs.exists(home)? && !std.sys.Fs.exists(cwd)?
+        }
+    }
+}
+
+test "Copilot detection distinguishes IDE markers, CLI footprint and PATH from configuration" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = "${tmp.path()}/home"
+        let cwd = "${tmp.path()}/project"
+        let env = CopilotEnv { copilot_home: " override ", xdg_config_home: "~/xdg", path: "bin" }
+        let cli = copilot_target(.CopilotCli, .Global, home, cwd, env)?
+        let jb = copilot_target(.CopilotJetbrains, .Global, home, cwd, env)?
+        assert cli.describe_paths() == ["$cwd/override/mcp-config.json"]
+        assert jb.describe_paths() == ["$home/xdg/github-copilot/intellij/mcp.json"]
+        std.sys.Fs.make_dir_all("$cwd/override/ide")?
+        assert !cli.detect()?.installed
+        let exe = if std.os.windows() { "copilot.cmd" } else { "copilot" }
+        atomic_write_config("$cwd/bin/$exe", "")?
+        assert cli.detect()?.installed && !cli.detect()?.already_configured
+        std.sys.Fs.make_dir_all("$home/.vscode")?
+        std.sys.Fs.make_dir_all("$home/Library/Application Support/JetBrains")?
+        assert jb.detect()?.installed && !jb.detect()?.already_configured
+        assert copilot_target(.CopilotVscode, .Global, home, cwd, env)?.detect()?.installed
+        assert !copilot_target(.CopilotVscode, .Local, home, cwd, env)?.detect()?.installed
+        assert cli.install(InstallOptions {})?.files[0].action == .Created
+        assert std.sys.Fs.exists("$cwd/override/mcp-config.json")?
+        assert !std.sys.Fs.exists("$home/.copilot")?
+    }
+}
+
+test "Copilot repairs partial JSONC and removes only its own service" {
+    provide { std.sys.Host } {
+        for id in [TargetId.CopilotVscode, TargetId.CopilotCli, TargetId.CopilotJetbrains] {
+            let tmp = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let loc = if id == .CopilotVscode { Location.Local } else { Location.Global }
+            let t = copilot_target(id, loc, tmp.path(), tmp.path(), CopilotEnv {})?
+            let file = t.describe_paths()[0].clone()
+            let key = if id == .CopilotCli { "mcpServers" } else { "servers" }
+            let raw = "{\r\n // keep\r\n \"inputs\":[], \"$key\":{\"other\":{\"command\":\"custom\"},\"rustcodegraph\":{},\"bloodcodegraph\":{\"command\":\"old\",\"env\":{\"X\":\"yes\"},\"disabled\":true},},\r\n}\r\n"
+            atomic_write_config(file, raw)?
+            assert t.detect()?.already_configured == (id != .CopilotCli)
+            assert t.install(InstallOptions {})?.files[0].action == .Updated
+            let after = std.sys.Fs.read_text(file)?
+            assert after.contains("// keep") && !after.replace("\r\n", "").contains("\n")
+            let entry = parse_jsonc(after)?.get(key)?.get("bloodcodegraph")?
+            assert entry.get("disabled")?.as_bool() == .Some(true)
+            assert entry.get("env")?.get("X")?.as_str() == .Some("yes")
+            assert entry.get("type")?.as_str() == .Some("stdio")
+            if id == .CopilotVscode {
+                assert entry.get("command")?.as_str() == .Some("bloodcodegraph")
+                let args: Vec<str> = ["serve", "--mcp", "--path", tmp.path().clone()]
+                assert entry.get("args")?.encode() == std.json.encode(args)
+            } else {
+                assert entry.get("command")?.as_str() == .Some("old")
+                assert entry.get("args")?.encode() == r#"["serve","--mcp"]"#
+            }
+            if id == .CopilotCli {
+                assert entry.get("tools")?.encode() == r#"["*"]"#
+                assert entry.get("deferTools")?.as_str() == .Some("never")
+            }
+            assert t.install(InstallOptions {})?.files[0].action == .Unchanged
+            assert std.sys.Fs.read_text(file)? == after
+            assert t.uninstall()?.files[0].action == .Removed
+            let removed = std.sys.Fs.read_text(file)?
+            assert removed.contains("// keep") && !removed.contains("bloodcodegraph")
+            let expected = "{\"inputs\":[],\"$key\":{\"other\":{\"command\":\"custom\"},\"rustcodegraph\":{}}}"
+            assert parse_jsonc(removed)? == std.json.Value.parse(expected)?
+            assert t.uninstall()?.files[0].action == .NotFound
+            assert std.sys.Fs.read_text(file)? == removed
+        }
+    }
+}
+
+test "Copilot leaves empty files and invalid configurations intact" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        for id in [TargetId.CopilotVscode, TargetId.CopilotCli, TargetId.CopilotJetbrains] {
+            let t = copilot_target(id, .Global, tmp.path(), tmp.path(), CopilotEnv {})?
+            let file = t.describe_paths()[0].clone()
+            for raw in ["", "  \r\n", "{}\r\n", "{\"inputs\":[]}"] {
+                atomic_write_config(file, raw)?
+                assert t.uninstall()?.files[0].action == .NotFound
+                assert std.sys.Fs.read_text(file)? == raw
+            }
+            let key = if id == .CopilotCli { "mcpServers" } else { "servers" }
+            for bad in ["{ broken", "{\"$key\":[]}"] {
+                atomic_write_config(file, bad)?
+                assert !t.detect()?.already_configured
+                assert (try t.install(InstallOptions {})).is_err()
+                assert std.sys.Fs.read_text(file)? == bad
+            }
+        }
+    }
+}
+
+test "VS Code refreshes stale workspace arguments while CLI and JetBrains keep custom arguments" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        for id in [TargetId.CopilotVscode, TargetId.CopilotCli, TargetId.CopilotJetbrains] {
+            let t = copilot_target(id, .Global, tmp.path(), tmp.path(), CopilotEnv {})?
+            let file = t.describe_paths()[0].clone()
+            let key = if id == .CopilotCli { "mcpServers" } else { "servers" }
+            atomic_write_config(file, "{\"$key\":{\"bloodcodegraph\":{\"args\":[\"--path\",\"old\"]}}}")?
+            assert t.detect()?.already_configured
+            assert t.install(InstallOptions {})?.files[0].action == .Updated
+            let entry = parse_jsonc(std.sys.Fs.read_text(file)?)?.get(key)?.get("bloodcodegraph")?
+            let expected = if id == .CopilotVscode { r#"["serve","--mcp"]"# } else { r#"["--path","old"]"# }
+            assert entry.get("args")?.encode() == expected
+            assert entry.get("command")?.as_str() == .Some("bloodcodegraph")
+        }
+    }
+}

@@ -1,0 +1,152 @@
+namespace bloodcodegraph.install
+
+// The caller supplies environment values so detection and writes use the same roots.
+pub struct CopilotEnv {
+    pub copilot_home: str = ""
+    pub xdg_config_home: str = ""
+    pub appdata: str = ""
+    pub localappdata: str = ""
+    pub path: str = ""
+}
+
+pub struct CopilotTarget {
+    id: TargetId
+    loc: Location
+    dir: str
+    cwd: str
+    home: str
+    path: str
+}
+
+priv fn copilot_dir(value: str, fallback: str, home: str, cwd: str) -> str {
+    let v = value.trim()
+    if v.is_empty() { return fallback.clone() }
+    if v == "~" { return home.clone() }
+    if v.starts_with("~/") || v.starts_with("~\\") {
+        let i = 2u64
+        while i < v.len() && (v.byte(i) == '/' || v.byte(i) == '\\') { i += 1 }
+        return std.path.join(home, v[i..].clone())
+    }
+    if std.path.is_abs_in(std.path.host_flavor(), v) { return v.clone() }
+    std.path.join(cwd, v)
+}
+
+pub fn copilot_target(id: TargetId, loc: Location, home: str, cwd: str, env: CopilotEnv) -> CopilotTarget fails { std.sys.IoError } {
+    let dir = match id {
+        .CopilotCli => copilot_dir(env.copilot_home, std.path.join(home, ".copilot"), home, cwd),
+        .CopilotJetbrains => {
+            let fallback = if std.os.windows() {
+                copilot_dir(env.localappdata, std.path.join(home, "AppData/Local"), home, cwd)
+            } else { std.path.join(home, ".config") }
+            std.path.join(copilot_dir(env.xdg_config_home, fallback, home, cwd), "github-copilot/intellij")
+        },
+        .CopilotVscode => if loc == .Local { std.path.join(cwd, ".vscode") } else {
+            let base = if std.os.macos() { std.path.join(home, "Library/Application Support") }
+                else if std.os.windows() { copilot_dir(env.appdata, std.path.join(home, "AppData/Roaming"), home, cwd) }
+                else { copilot_dir(env.xdg_config_home, std.path.join(home, ".config"), home, cwd) }
+            std.path.join(base, "Code/User")
+        },
+        _ => fail std.sys.io(.Invalid, id.key()),
+    }
+    CopilotTarget { id, loc, dir, cwd: cwd.clone(), home: home.clone(), path: env.path.clone() }
+}
+
+pub fn CopilotTarget.describe_paths(t: CopilotTarget) -> Vec<str> {
+    if !t.id.supports_location(t.loc) { return [] }
+    [std.path.join(t.dir, if t.id == .CopilotCli { "mcp-config.json" } else { "mcp.json" })]
+}
+
+priv fn CopilotTarget.wrapper(t: CopilotTarget) -> str {
+    if t.id == .CopilotCli { "mcpServers" } else { "servers" }
+}
+
+priv fn CopilotTarget.entry(t: CopilotTarget) -> std.json.Value {
+    if t.loc == .Local {
+        let config = McpServerConfig { args: ["serve", "--mcp", "--path", t.cwd.clone()] }
+        return std.json.Value.parse(std.json.encode(config)) ?? .Null
+    }
+    let entry = mcp_server_value()
+    if t.id != .CopilotCli { return entry }
+    let out = std.json.object()
+    if entry is .Object { keys, values } {
+        for i in 0..keys.len() { out.push(keys.get(i), values.get(i)) }
+    }
+    let tools = std.buf.new<std.json.Value>()
+    tools.push(std.json.Value.Str("*"))
+    out.push("tools", .List(move tools))
+    out.push("deferTools", .Str("never"))
+    std.json.ObjectBuilder.finish(move out)
+}
+
+priv fn CopilotTarget.cli_installed(t: CopilotTarget) -> bool needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(t.dir) catch { std.sys.IoError { .. } => [] }
+    for e in entries { if e.name != "ide" { return true } }
+    let names: Vec<str> = if std.os.windows() { ["copilot.exe", "copilot.cmd", "copilot.bat", "copilot.ps1"] } else { ["copilot"] }
+    for part in std.path.split_paths(t.path) {
+        let dir = if std.path.is_abs_in(std.path.host_flavor(), part) { part.clone() } else { std.path.join(t.cwd, part) }
+        for name in names {
+            if std.sys.Fs.exists(std.path.join(dir, name)) ?? false { return true }
+        }
+    }
+    false
+}
+
+priv fn CopilotTarget.configured(t: CopilotTarget, file: str) -> bool needs { std.sys.Fs } {
+    let raw = read_config(file) catch { std.sys.IoError { .. } => return false }
+    let .Some(text) = raw else { return false }
+    // CLI discovery uses strict JSON even though edits accept JSONC.
+    let root = if t.id == .CopilotCli {
+        std.json.Value.parse(text) catch { std.json.Bad {} => return false }
+    } else { parse_jsonc(text) catch { std.sys.IoError { .. } => return false } }
+    let .Some(servers) = root.get_view(t.wrapper()) else { return false }
+    servers.get_view(SERVER_KEY).is_some()
+}
+
+pub fn CopilotTarget.detect(t: CopilotTarget) -> DetectionResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files = t.describe_paths()
+    if files.is_empty() { return DetectionResult {} }
+    let installed = if t.id == .CopilotCli { t.cli_installed() }
+        else if std.sys.Fs.exists(t.dir)? { true }
+        else if t.loc == .Local { false }
+        else {
+            let marker = if t.id == .CopilotVscode { ".vscode" } else { "Library/Application Support/JetBrains" }
+            std.sys.Fs.exists(std.path.join(t.home, marker))?
+        }
+    DetectionResult { installed, already_configured: t.configured(files[0]), config_path: .Some(files[0].clone()) }
+}
+
+priv const CLI_GLOBAL: str = "Copilot CLI target supports global configuration only; use --location=global."
+
+priv fn CopilotTarget.unsupported(t: CopilotTarget) -> WriteResult {
+    let note = if t.id == .CopilotCli { CLI_GLOBAL } else { "Use --location=global; JetBrains Copilot has no project-local MCP configuration." }
+    WriteResult { notes: .Some([note]) }
+}
+
+pub fn CopilotTarget.print_config(t: CopilotTarget) -> str fails { std.sys.IoError } {
+    let files = t.describe_paths()
+    if files.is_empty() {
+        if t.id == .CopilotCli { return "# $CLI_GLOBAL\n" }
+        return "# Use --location=global.\n"
+    }
+    let snippet = mcp_json_snippet(t.wrapper(), t.entry())
+    let pretty = std.json.format_pretty(snippet) catch { std.json.Bad {} => fail std.sys.io(.Invalid, files[0]) }
+    "# Add to ${files[0]}\n\n$pretty\n"
+}
+
+pub fn CopilotTarget.install(t: CopilotTarget, _opts: InstallOptions) -> WriteResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files = t.describe_paths()
+    if files.is_empty() { return t.unsupported() }
+    let file = upsert_mcp_server_under(files[0], t.wrapper(), t.entry(), t.id == .CopilotVscode)?
+    let notes: Option<Vec<str>> = match t.id {
+        .CopilotVscode => .Some(["Restart VS Code for MCP changes to take effect."]),
+        .CopilotJetbrains => .Some(["Restart your JetBrains IDE for MCP changes to take effect."]),
+        _ => .None,
+    }
+    WriteResult { files: [file], notes }
+}
+
+pub fn CopilotTarget.uninstall(t: CopilotTarget) -> WriteResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files = t.describe_paths()
+    if files.is_empty() { return t.unsupported() }
+    WriteResult { files: [remove_mcp_server(files[0], t.wrapper())?] }
+}
