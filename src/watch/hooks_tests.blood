@@ -1,0 +1,159 @@
+namespace bloodcodegraph.watch
+
+priv fn fixture_git(root: str, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, root)
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    let result = std.sys.Process.run_status(cmd)?
+    assert result.status is .Code { code: 0 }
+}
+
+test "default hooks round trip twice without duplicate blocks" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        fixture_git(root, ["init", "-q"])?
+        assert is_git_repo(root)
+        let names = ["post-commit", "post-merge", "post-checkout"]
+        for cycle in 0..2 {
+            assert !is_sync_hook_installed(root, .None)
+            assert remove_git_sync_hook(root, .None).installed.is_empty()
+            let installed = install_git_sync_hook(root, .None)
+            assert installed.installed == names
+            assert installed.skipped.is_none()
+            assert is_sync_hook_installed(root, .None)
+            let first = std.sys.Fs.read_text("$root/.git/hooks/post-commit")?
+            assert install_git_sync_hook(root, .None).installed == names
+            for name in names {
+                let file = "$root/.git/hooks/$name"
+                let body = std.sys.Fs.read_text(file)?
+                assert body == first
+                assert body.starts_with("#!/bin/sh\n")
+                assert body.split("# >>> bloodcodegraph sync hook >>>").len() == 2
+                assert body.contains("command -v bloodcodegraph")
+                assert body.contains("( bloodcodegraph sync >/dev/null 2>&1 & )")
+                if std.path.host_flavor() is .Posix {
+                    assert (std.sys.Fs.stat(file)?.mode & 0o777) == 0o755
+                }
+            }
+            assert remove_git_sync_hook(root, .None).installed == names
+            for name in names { assert !std.sys.Fs.exists("$root/.git/hooks/$name")? }
+        }
+    }
+}
+
+test "non repository is skipped without writes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        assert !is_git_repo(root)
+        let result = install_git_sync_hook(root, .None)
+        assert result.installed.is_empty()
+        assert result.hooks_dir.is_none()
+        assert result.skipped == .Some("not a git repository")
+        assert !is_sync_hook_installed(root, .None)
+        assert std.sys.Fs.list(root)?.is_empty()
+    }
+}
+
+test "custom hooks path and arguments with spaces preserve third party scripts" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = "${std.path.resolve(tmp.path())?}/my repo"
+        let dir = "$root/my hooks"
+        std.sys.Fs.make_dir_all(dir)?
+        fixture_git(root, ["init", "-q"])?
+        fixture_git(root, ["config", "core.hooksPath", "my hooks"])?
+        let file = "$dir/post-commit"
+        for original in ["#!/bin/sh\necho \"my custom hook\"\n", "#!/bin/sh\r\necho 'keep me'  ", "#!/bin/sh\n\n", ""] {
+            std.sys.write_text(file, original)?
+            assert remove_git_sync_hook(root, .None).installed.is_empty()
+            let result = install_git_sync_hook(root, .Some(["post-commit"]))
+            assert result.installed == ["post-commit"]
+            assert result.hooks_dir == .Some(dir.clone())
+            let body = std.sys.Fs.read_text(file)?
+            assert body.starts_with(original)
+            assert body.starts_with("#!/bin/sh")
+            assert body.contains("bloodcodegraph sync")
+            assert !std.sys.Fs.exists("$root/.git/hooks/post-commit")?
+            assert !is_sync_hook_installed(root, .Some(["post-merge"]))
+            assert install_git_sync_hook(root, .Some(["post-commit"])).installed == ["post-commit"]
+            assert std.sys.Fs.read_text(file)? == body
+            assert remove_git_sync_hook(root, .None).installed == ["post-commit"]
+            assert std.sys.Fs.read_text(file)? == original
+            if std.path.host_flavor() is .Posix {
+                assert (std.sys.Fs.stat(file)?.mode & 0o777) == 0o755
+            }
+        }
+    }
+}
+
+test "partial install recovers when a blocked hook becomes available" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        fixture_git(root, ["init", "-q"])?
+        let dir = "$root/absolute hooks"
+        fixture_git(root, ["config", "core.hooksPath", dir.clone()])?
+        std.sys.write_text(dir, "occupied")?
+        let blocked = install_git_sync_hook(root, .None)
+        assert blocked.skipped == .Some("could not access the git hooks directory")
+        assert blocked.installed.is_empty()
+        std.sys.Fs.remove(dir)?
+        std.sys.Fs.make_dir_all(dir)?
+        let file = "$dir/post-merge"
+        std.sys.Fs.symlink("$root/untouched", file)?
+        assert install_git_sync_hook(root, .None).installed == ["post-commit", "post-checkout"]
+        assert !std.sys.Fs.exists("$root/untouched")?
+        assert is_sync_hook_installed(root, .None)
+        assert !is_sync_hook_installed(root, .Some(["post-merge"]))
+        std.sys.Fs.remove(file)?
+        assert install_git_sync_hook(root, .None).installed == default_sync_hooks()
+        assert remove_git_sync_hook(root, .Some(["post-checkout"])).installed == ["post-checkout"]
+        assert remove_git_sync_hook(root, .None).installed == ["post-commit", "post-merge"]
+        assert !is_sync_hook_installed(root, .None)
+    }
+}
+
+test "only paired markers are removed and later user lines survive" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        fixture_git(root, ["init", "-q"])?
+        let dir = "$root/.git/hooks"
+        std.sys.Fs.make_dir_all(dir)?
+        let file = "$dir/post-merge"
+        let prefix = "#!/bin/sh\necho before\n"
+        let suffix = "echo after\n\n"
+        let old = "# >>> bloodcodegraph sync hook >>>\nold\n# <<< bloodcodegraph sync hook <<<\n"
+        std.sys.write_text(file, "$prefix$old$old$suffix")?
+        assert install_git_sync_hook(root, .Some(["post-merge", "../other"])).installed == ["post-merge"]
+        assert std.sys.Fs.read_text(file)?.split("# >>> bloodcodegraph sync hook >>>").len() == 2
+        assert remove_git_sync_hook(root, .None).installed == ["post-merge"]
+        assert std.sys.Fs.read_text(file)? == "$prefix$suffix"
+        let broken = "$prefix# >>> bloodcodegraph sync hook >>>\n$suffix"
+        std.sys.write_text(file, broken)?
+        assert remove_git_sync_hook(root, .None).installed.is_empty()
+        assert std.sys.Fs.read_text(file)? == broken
+    }
+}
+
+test "external hooks directory is outside the project boundary" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.path.resolve(tmp.path())?
+        let root = "$base/repo"
+        std.sys.Fs.make_dir_all(root)?
+        fixture_git(root, ["init", "-q"])?
+        fixture_git(root, ["config", "core.hooksPath", "../external"])?
+        assert install_git_sync_hook(root, .None).installed.is_empty()
+        assert !std.sys.Fs.exists("$base/external")?
+    }
+}

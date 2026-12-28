@@ -1,0 +1,164 @@
+namespace bloodcodegraph.watch
+
+pub struct GitHookResult {
+    pub installed: Vec<str>
+    pub hooks_dir: Option<str>
+    pub skipped: Option<str>
+}
+
+pub fn default_sync_hooks() -> Vec<str> {
+    ["post-commit", "post-merge", "post-checkout"]
+}
+
+priv const BEGIN: str = "# >>> bloodcodegraph sync hook >>>"
+priv const END: str = "# <<< bloodcodegraph sync hook <<<"
+priv const CREATED: str = "# bloodcodegraph added the shebang"
+priv const EMPTY_FILE: str = "# bloodcodegraph filled an empty hook"
+priv const JOINED: str = "# bloodcodegraph added the preceding newline"
+
+priv fn git_query(root: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    if root.is_empty() { return "" }
+    let cmd = std.sys.command("git")
+    cmd.cwd = root.clone()
+    std.sys.arg(mut cmd, "rev-parse")
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return "" }
+    if !(out.status is .Code { code: 0 }) { return "" }
+    if out.stdout.ends_with("\n") { return out.stdout[0..out.stdout.len()-1].clone() }
+    out.stdout.clone()
+}
+
+pub fn is_git_repo(root: str) -> bool needs { std.sys.Process } {
+    git_query(root, ["--is-inside-work-tree"]) == "true"
+}
+
+priv fn append_block(base: str, created: bool) -> str {
+    let body = base.clone()
+    let note = ""
+    if created || base.is_empty() {
+        body = "#!/bin/sh\n"
+        note = if created { "$CREATED\n" } else { "$EMPTY_FILE\n" }
+    } else if !base.ends_with("\n") {
+        body.push("\n")
+        note = "$JOINED\n"
+    }
+    body.push("$BEGIN\n$note")
+    body.push("# Managed by BloodCodeGraph. Remove with `bloodcodegraph uninit` or delete this block.\n")
+    body.push("if command -v bloodcodegraph >/dev/null 2>&1; then\n")
+    body.push("  ( bloodcodegraph sync >/dev/null 2>&1 & ) >/dev/null 2>&1\n")
+    body.push("fi\n$END\n")
+    body
+}
+
+// Keep slices including their original line endings. An unmatched marker
+// cannot safely delimit user code, so refuse to rewrite that file.
+priv fn strip_blocks(text: str) -> Option<str> {
+    let kept = ""
+    let start: u64 = 0
+    let inside = false
+    while start < text.len() {
+        let end = text.find_from("\n", start) ?? text.len()
+        let next = if end < text.len() { end + 1 } else { end }
+        let line = text[start..end].trim()
+        if line == BEGIN {
+            if inside { return .None }
+            inside = true
+            if text[next..text.len()].starts_with("$JOINED\n") && kept.ends_with("\n") {
+                kept = kept[0..kept.len()-1].clone()
+            }
+        } else if line == END {
+            if !inside { return .None }
+            inside = false
+        } else if !inside {
+            kept.push(text[start..next])
+        }
+        start = next
+    }
+    if inside { return .None }
+    if kept == "#!/bin/sh\n" && text.starts_with("#!/bin/sh\n$BEGIN\n$EMPTY_FILE\n") {
+        return .Some("")
+    }
+    .Some(kept)
+}
+
+priv fn stage_hook(staged: std.sys.AtomicFile, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.AtomicFile.write_all(staged, std.bytes.of_str(body))?
+    if std.path.host_flavor() is .Posix {
+        let fd = std.sys.Fs.open_os(staged.temp_path(), .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 0o755)?
+    }
+}
+
+priv enum HookAction { Install, Remove, Detect }
+
+priv fn change_hook(file: str, action: HookAction) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let exists = std.sys.Fs.exists(file)?
+    let original = ""
+    if exists {
+        if !(std.sys.Fs.stat(file)?.kind is .File) { return false }
+        original = std.sys.Fs.read_text(file) catch { std.Malformed { .. } => return false, e => fail e }
+    }
+    let marked = original.contains(BEGIN)
+    if action is .Detect { return marked }
+    let .Some(base) = strip_blocks(original) else { return false }
+    let created = !exists || (base == "#!/bin/sh\n" && original.starts_with("#!/bin/sh\n$BEGIN\n$CREATED\n"))
+    let body = base.clone()
+    if action is .Remove {
+        if !marked || base == original { return false }
+        if created {
+            std.sys.Fs.remove(file)?
+            return true
+        }
+    } else {
+        body = append_block(base, created)
+    }
+    let staged = std.sys.AtomicFile.create(file, 0o600)?
+    stage_hook(staged, body) catch {
+        e => {
+            std.sys.AtomicFile.abort(move staged)
+            fail e
+        }
+    }
+    std.sys.AtomicFile.commit(move staged)?
+    true
+}
+
+priv fn manage_hooks(root: str, hooks: Option<Vec<str>>, action: HookAction) -> GitHookResult
+    needs { std.sys.Fs, std.sys.Process } {
+    let path = git_query(root, ["--git-path", "hooks"])
+    let result = GitHookResult { installed: [], hooks_dir: .None, skipped: .None }
+    if path.is_empty() {
+        result.skipped = .Some("not a git repository")
+        return result
+    }
+    result.skipped = .Some("could not access the git hooks directory")
+    let .Ready(dir) = bloodcodegraph.project.within_root(root, path) else { return result }
+    result.hooks_dir = .Some(dir.clone())
+    if action is .Install {
+        std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => return result }
+    }
+    result.skipped = .None
+    let allowed = default_sync_hooks()
+    for name in (hooks ?? default_sync_hooks()) {
+        if !allowed.contains(name) { continue }
+        let changed = change_hook("$dir/$name", action) catch { std.sys.IoError { .. } => false }
+        if changed { result.installed.push(name.clone()) }
+    }
+    result
+}
+
+pub fn install_git_sync_hook(root: str, hooks: Option<Vec<str>>) -> GitHookResult
+    needs { std.sys.Fs, std.sys.Process } {
+    manage_hooks(root, hooks, .Install)
+}
+
+pub fn remove_git_sync_hook(root: str, hooks: Option<Vec<str>>) -> GitHookResult
+    needs { std.sys.Fs, std.sys.Process } {
+    manage_hooks(root, hooks, .Remove)
+}
+
+pub fn is_sync_hook_installed(root: str, hooks: Option<Vec<str>>) -> bool
+    needs { std.sys.Fs, std.sys.Process } {
+    !manage_hooks(root, hooks, .Detect).installed.is_empty()
+}
