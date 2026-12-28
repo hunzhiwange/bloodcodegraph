@@ -1,0 +1,136 @@
+namespace bloodcodegraph.graph
+
+priv fn traversal_fixture() -> bloodcodegraph.db.Connection needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let db = bloodcodegraph.db.open_sqlite(":memory:", false)?
+    errdefer db.close()
+    db.initialize_schema()?
+    db.exec(r#"WITH ids(n) AS (VALUES('a'),('b'),('x'),('c'),('end'),('alone'),('box'))
+        INSERT INTO nodes(id,kind,name,qualified_name,file_path,language,start_line,end_line,start_column,end_column,updated_at)
+        SELECT n,CASE n WHEN 'box' THEN 'class' WHEN 'b' THEN 'method' ELSE 'function' END,n,n,'a.rs','rust',1,2,0,1,1 FROM ids"#)?
+    db.insert_edges([
+        bloodcodegraph.model.Edge { source: "a", target: "b", kind: .Calls },
+        bloodcodegraph.model.Edge { source: "b", target: "x", kind: .Calls },
+        bloodcodegraph.model.Edge { source: "a", target: "x", kind: .Calls, line: .Some(3) },
+        bloodcodegraph.model.Edge { source: "a", target: "x", kind: .Calls, line: .Some(4) },
+        bloodcodegraph.model.Edge { source: "x", target: "c", kind: .Calls, line: .Some(5) },
+        bloodcodegraph.model.Edge { source: "c", target: "end", kind: .Calls },
+        bloodcodegraph.model.Edge { source: "c", target: "a", kind: .Calls },
+        bloodcodegraph.model.Edge { source: "a", target: "c", kind: .References }
+    ])?
+    move db
+}
+
+test "DFS reopens a join at shorter depth without repeating discovery edges" {
+    provide { bloodcodegraph.db.Sqlite } {
+        let db = traversal_fixture()?
+        defer db.close()
+        let opts = TraversalOptions { max_depth: 3, edge_kinds: [.Calls] }
+        let dfs = traverse_dfs(db, "a", opts)?
+        assert dfs.edges[1].source == "b" && dfs.edges[1].target == "x"
+        assert dfs.nodes.len() == 5 && dfs.edges.len() == 4
+        assert dfs.depths.lookup("x") == .Some(1) && dfs.depths.lookup("end") == .Some(3)
+        let bfs = traverse_bfs(db, "a", opts)?
+        assert bfs.edges[1].source == "a" && bfs.edges[1].line == .Some(3)
+        assert bfs.nodes.len() == 5 && bfs.depths.lookup("end") == .Some(3)
+        assert !traverse_dfs(db, "a", TraversalOptions { max_depth: 2, edge_kinds: [.Calls] })?.nodes.contains("end")
+    }
+}
+
+test "directed shortest paths retain first site per hop and handle missing or isolated endpoints" {
+    provide { bloodcodegraph.db.Sqlite } {
+        let db = traversal_fixture()?
+        defer db.close()
+        let path = find_path(db, "a", "c", [.Calls])? ?? []
+        assert path.len() == 3 && path[0].node.id == "a" && path[0].edge.is_none()
+        assert path[1].node.id == "x" && path[2].node.id == "c"
+        for i in 1..3 {
+            let .Some(edge) = path[i].edge else { fail NotFound {} }
+            assert edge.source == path[i-1].node.id && edge.target == path[i].node.id
+            assert edge.line == .Some(if i == 1 { 3 } else { 5 })
+        }
+        assert (find_path(db, "a", "c", [])? ?? []).len() == 2
+        assert (find_path(db, "a", "a", [])? ?? []).len() == 1
+        assert find_path(db, "end", "a", [])?.is_none()
+        assert find_path(db, "a", "alone", [])?.is_none()
+        assert find_path(db, "missing", "missing", [])?.is_none()
+        assert find_path(db, "a", "missing", [])?.is_none()
+    }
+}
+
+test "diamond filters prune branches and both directions retain stored orientation" {
+    provide { bloodcodegraph.db.Sqlite } {
+        let db = traversal_fixture()?
+        defer db.close()
+        db.insert_edge(bloodcodegraph.model.Edge { source: "b", target: "c", kind: .Calls })?
+        let diamond = traverse_bfs(db, "a", TraversalOptions { edge_kinds: [.Calls], max_depth: 2 })?
+        assert diamond.nodes.len() == 4 && diamond.edges.len() == 3
+        assert diamond.edges[2].source == "b" && diamond.edges[2].target == "c"
+        let incoming = traverse_dfs(db, "x", TraversalOptions { direction: .Incoming, max_depth: 1, include_start: false })?
+        assert incoming.nodes.len() == 2 && incoming.nodes.contains("a") && incoming.nodes.contains("b")
+        assert incoming.roots[0] == "x" && incoming.edges[0].target == "x"
+        let both = traverse_bfs(db, "x", TraversalOptions { direction: .Both, max_depth: 1, node_kinds: [.Function] })?
+        assert both.nodes.len() == 3 && both.nodes.contains("a") && both.nodes.contains("c")
+        assert both.edges[0].source == "x" && both.edges[1].target == "x"
+        let methods = traverse_dfs(db, "a", TraversalOptions { node_kinds: [.Method], include_start: false })?
+        assert methods.nodes.len() == 1 && methods.nodes.contains("b")
+    }
+}
+
+test "limits count unique nodes and preserve connecting edges" {
+    provide { bloodcodegraph.db.Sqlite } {
+        let db = traversal_fixture()?
+        defer db.close()
+        assert traverse_bfs(db, "missing", TraversalOptions {})?.roots.is_empty()
+        assert traverse_dfs(db, "a", TraversalOptions { max_depth: 0 })?.nodes.len() == 1
+        for limit in 0..=5 {
+            let opts = TraversalOptions { limit: limit }
+            for graph in [traverse_bfs(db, "a", opts)?, traverse_dfs(db, "a", opts)?] {
+                assert graph.nodes.len() == limit
+                assert graph.edges.len() == (if limit == 0 { 0 } else { limit - 1 })
+                assert graph.truncated == (limit < 5)
+                for e in graph.edges { assert graph.nodes.contains(e.source) && graph.nodes.contains(e.target) }
+            }
+        }
+        db.insert_edge(bloodcodegraph.model.Edge { source: "a", target: "box", kind: .Contains })?
+        let small = traverse_bfs(db, "a", TraversalOptions { limit: 1, include_start: false })?
+        assert small.nodes.contains("box") && small.truncated
+    }
+}
+
+test "impact uses incoming dependencies and zero cost container membership" {
+    provide { bloodcodegraph.db.Sqlite } {
+        let db = traversal_fixture()?
+        defer db.close()
+        db.insert_edges([
+            bloodcodegraph.model.Edge { source: "c", target: "box", kind: .Calls },
+            bloodcodegraph.model.Edge { source: "box", target: "c", kind: .Contains }
+        ])?
+        let impact = get_impact_radius(db, "box", 2)?
+        assert impact.depths.lookup("c") == .Some(0) && impact.edges[0].kind == .Contains
+        assert impact.depths.lookup("x") == .Some(1) && impact.depths.lookup("b") == .Some(2)
+        assert impact.nodes.len() == 5 && impact.edges.len() == 4
+        assert !get_impact_radius(db, "c", 1)?.nodes.contains("box")
+        assert get_impact_radius(db, "box", 0)?.nodes.len() == 1
+        assert get_impact_radius(db, "missing", 3)?.nodes.is_empty()
+    }
+}
+
+test "incoming short branch leaves one hop for the shared caller" {
+    provide { bloodcodegraph.db.Sqlite } {
+        let db = traversal_fixture()?
+        defer db.close()
+        db.insert_edge(bloodcodegraph.model.Edge { source: "alone", target: "a", kind: .Calls })?
+        let opts = TraversalOptions { direction: .Incoming, max_depth: 2, edge_kinds: [.Calls] }
+        let bfs = traverse_bfs(db, "x", opts)?
+        let dfs = traverse_dfs(db, "x", opts)?
+        let impact = get_impact_radius(db, "x", 2)?
+        assert impact.edges[1].source == "a" && impact.edges[1].target == "x"
+        for graph in [bfs, dfs, impact] {
+            assert graph.depths.lookup("a") == .Some(1)
+            assert graph.depths.lookup("alone") == .Some(2)
+            assert graph.nodes.len() == 5 && graph.edges.len() == 4
+        }
+        let both = traverse_dfs(db, "x", TraversalOptions { direction: .Both, max_depth: 1 })?
+        assert both.nodes.len() == 4 && both.nodes.contains("c") && both.nodes.contains("b")
+    }
+}

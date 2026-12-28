@@ -1,0 +1,179 @@
+namespace bloodcodegraph.graph
+
+@derive(Copy, std.Eq)
+pub enum TraversalDirection { Outgoing, Incoming, Both }
+
+pub struct TraversalOptions {
+    pub max_depth: u64 = std.u64.MAX
+    pub edge_kinds: Vec<bloodcodegraph.model.EdgeKind> = []
+    pub node_kinds: Vec<bloodcodegraph.model.NodeKind> = []
+    pub direction: TraversalDirection = .Outgoing
+    pub limit: u64 = 1000
+    pub include_start: bool = true
+}
+
+pub struct Subgraph {
+    pub nodes: Map<str, bloodcodegraph.model.Node> = Map.new()
+    // First discovery edges, in stored orientation, even when DFS later improves a depth.
+    pub edges: Vec<bloodcodegraph.model.Edge> = []
+    pub roots: Vec<str> = []
+    pub depths: Map<str, u64> = Map.new()
+    pub truncated: bool = false
+}
+
+pub struct PathStep {
+    pub node: bloodcodegraph.model.Node
+    pub edge: Option<bloodcodegraph.model.Edge> = .None
+}
+
+@derive(Copy, std.Eq)
+priv enum WalkMode { Bfs, Dfs, Impact }
+
+priv struct Visit {
+    priv node: bloodcodegraph.model.Node
+    priv edge: Option<bloodcodegraph.model.Edge> = .None
+    priv depth: u64 = 0
+}
+
+priv fn is_container(kind: bloodcodegraph.model.NodeKind) -> bool {
+    match kind {
+        .Class | .Interface | .Struct | .Trait | .Protocol | .Module | .Enum => true,
+        _ => false
+    }
+}
+
+priv fn edge_priority(kind: bloodcodegraph.model.EdgeKind) -> u64 {
+    match kind { .Contains => 0, .Calls => 1, _ => 2 }
+}
+
+priv fn adjacent(db: bloodcodegraph.db.Connection, node: bloodcodegraph.model.Node, opts: TraversalOptions, mode: WalkMode)
+    -> Vec<bloodcodegraph.model.Edge> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let edges: Vec<bloodcodegraph.model.Edge> = []
+    if mode == .Impact {
+        for e in db.get_incoming_edges(node.id, .None)? {
+            if e.kind != .Contains { edges.push(e.clone()) }
+        }
+        if is_container(node.kind) {
+            edges.append_cloned(db.get_outgoing_edges(node.id, .Some([.Contains]), .None)?)
+        }
+        return move edges
+    }
+    let kinds: Option<Vec<bloodcodegraph.model.EdgeKind>> = .Some(opts.edge_kinds.clone())
+    if opts.direction != .Incoming { edges = db.get_outgoing_edges(node.id, kinds, .None)? }
+    if opts.direction != .Outgoing { edges.append_cloned(db.get_incoming_edges(node.id, kinds)?) }
+    if mode == .Dfs {
+        edges.reverse()
+        return move edges
+    }
+    // Stable priority across both directions, including parallel call sites.
+    edges.sort_by({ a, b => edge_priority(a.kind).cmp(edge_priority(b.kind)) })
+    move edges
+}
+
+priv fn walk(db: bloodcodegraph.db.Connection, root: str, opts: TraversalOptions, mode: WalkMode)
+    -> Subgraph needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let .Some(start) = db.get_node_by_id(root)? else { return Subgraph {} }
+    if opts.limit == 0 { return Subgraph { truncated: true } }
+    let graph = Subgraph { roots: [root.clone()] }
+    // DFS and zero-cost member edges use the front stack. Unit-cost BFS
+    // edges wait in insertion order until the current layer is exhausted.
+    let front: Vec<Visit> = [Visit { node: start.clone() }]
+    let later: Vec<Visit> = []
+    let queued = Map.new<str, u64>()
+    queued.insert(root.clone(), 0)
+    while !front.is_empty() || !later.is_empty() {
+        if front.is_empty() {
+            front = std.mem.take(mut later)
+            front.reverse()
+        }
+        let step = front.pop() ?? break
+        let prior = graph.depths.lookup(step.node.id)
+        if prior is .Some(d) && d <= step.depth { continue }
+        if prior.is_none() && (step.depth > 0 || opts.include_start) {
+            if graph.nodes.len() == opts.limit {
+                graph.truncated = true
+                break
+            }
+            graph.nodes.insert(step.node.id.clone(), step.node.clone())
+            if step.edge is .Some(e) { graph.edges.push(e.clone()) }
+        }
+        graph.depths.insert(step.node.id.clone(), step.depth)
+        if step.depth >= opts.max_depth { continue }
+        let ids: Vec<str> = []
+        let edges = adjacent(db, step.node, opts, mode)?
+        let links: Vec<u64> = []
+        for index in 0..edges.len() {
+            // Reserve one extra candidate to distinguish exact fit from truncation.
+            if mode == .Bfs && opts.node_kinds.is_empty() &&
+                front.len() + later.len() + ids.len() > opts.limit - graph.nodes.len() { break }
+            let edge = edges[index]
+            let id = if edge.source == step.node.id { edge.target.clone() } else { edge.source.clone() }
+            let depth = if mode == .Impact && edge.kind == .Contains { step.depth } else { step.depth + 1 }
+            if mode == .Dfs {
+                // Only expanded visits count. A shorter revisit must expand the join again.
+                if graph.depths.lookup(id) is .Some(d) && d <= depth { continue }
+            } else {
+                if queued.lookup(id) is .Some(d) && d <= depth { continue }
+                queued.insert(id.clone(), depth)
+            }
+            ids.push(move id)
+            links.push(index)
+        }
+        let neighbors = db.get_nodes_by_ids(ids)?
+        for i in 0..ids.len() {
+            let .Some(node) = neighbors.get_view(ids[i]) else { continue }
+            if !opts.node_kinds.is_empty() && !opts.node_kinds.contains(node.kind) { continue }
+            let member = mode == .Impact && edges[links[i]].kind == .Contains
+            let next = Visit { node: node.to_owned(), edge: .Some(edges[links[i]].clone()),
+                depth: if member { step.depth } else { step.depth + 1 } }
+            if mode == .Dfs || member { front.push(move next) } else { later.push(move next) }
+        }
+    }
+    move graph
+}
+
+pub fn traverse_bfs(db: bloodcodegraph.db.Connection, root: str, opts: TraversalOptions)
+    -> Subgraph needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    walk(db, root, opts, .Bfs)?
+}
+
+pub fn traverse_dfs(db: bloodcodegraph.db.Connection, root: str, opts: TraversalOptions)
+    -> Subgraph needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    walk(db, root, opts, .Dfs)?
+}
+
+pub fn get_impact_radius(db: bloodcodegraph.db.Connection, root: str, max_depth: u64)
+    -> Subgraph needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    walk(db, root, TraversalOptions { max_depth: max_depth, limit: std.u64.MAX }, .Impact)?
+}
+
+pub fn find_path(db: bloodcodegraph.db.Connection, source: str, target: str, kinds: Vec<bloodcodegraph.model.EdgeKind>)
+    -> Option<Vec<PathStep>> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    if db.get_node_by_id(source)?.is_none() || db.get_node_by_id(target)?.is_none() { return .None }
+    let queue: Vec<str> = [source.clone()]
+    let pred = Map.new<str, bloodcodegraph.model.Edge>()
+    let head: u64 = 0
+    while head < queue.len() && source != target && !pred.contains(target) {
+        let edges = db.get_outgoing_edges(queue[head], .Some(kinds.clone()), .None)?
+        head += 1
+        for e in edges {
+            if e.target == source || pred.contains(e.target) { continue }
+            pred.insert(e.target.clone(), e.clone())
+            if e.target == target { break }
+            queue.push(e.target.clone())
+        }
+    }
+    let ids: Vec<str> = [target.clone()]
+    while ids[ids.len() - 1] != source {
+        let .Some(edge) = pred.get_view(ids[ids.len() - 1]) else { return .None }
+        ids.push(edge.source.clone())
+    }
+    ids.reverse()
+    let nodes = db.get_nodes_by_ids(ids)?
+    let path: Vec<PathStep> = []
+    for id in ids {
+        let .Some(node) = nodes.remove(id) else { return .None }
+        path.push(PathStep { node: node.clone(), edge: pred.remove(id) })
+    }
+    .Some(move path)
+}
