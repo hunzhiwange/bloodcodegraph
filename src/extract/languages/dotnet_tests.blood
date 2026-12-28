@@ -1,0 +1,106 @@
+namespace bloodcodegraph.extract
+
+priv fn cs_sample(source: str, owners: Vec<u64>) -> bloodcodegraph.model.ExtractionResult
+    needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    let r = extract_csharp("src/App.cs", source)
+    let again = extract_csharp("src/App.cs", source)
+    r.duration_ms = 0
+    again.duration_ms = 0
+    assert std.json.encode(r) == std.json.encode(again)
+    assert r.errors.is_empty() && r.nodes[0].kind == .File
+    assert r.nodes.len() == owners.len() + 1
+    let edge: u64 = 0
+    for i in 0..owners.len() {
+        let n = r.nodes[i + 1]
+        assert n.language == .CSharp
+        if n.kind == .Namespace { continue }
+        assert r.edges[edge].kind == .Contains && r.edges[edge].source == r.nodes[owners[i]].id
+        assert r.edges[edge].target == n.id
+        edge += 1
+    }
+    assert edge == r.edges.len()
+    r
+}
+
+test "C# conditional lines preserve UTF-8 offsets and both branches" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let source = "class Before {}\r\n\t#if 中文\r\n  class A {}\n#elif B\nclass B {}\n#else\nclass C {}\n#endif\nclass After {}"
+        let masked = blank_csharp_preprocessor_directives(source)
+        assert masked.len() == source.len() && (masked.find("After") ?? 0) == (source.find("After") ?? 1)
+        assert masked.starts_with("class Before {}\r\n\t           \n")
+        assert blank_csharp_preprocessor_directives("#region x\n// #if\n #endif") == "#region x\n// #if\n       "
+        let r = cs_sample(source, [0, 0, 0, 0, 0])
+        assert r.nodes[1].name == "Before" && r.nodes[1].start_line == 1
+        assert r.nodes[2].name == "A" && r.nodes[2].start_column == 2
+        assert r.nodes[3].name == "B" && r.nodes[4].name == "C"
+        assert r.nodes[5].name == "After" && r.nodes[5].end_line == 9 && r.nodes[5].end_column == 14
+        assert r.unresolved_references.is_empty()
+    }
+}
+
+test "C# file namespace owns using directives and static extension class" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = cs_sample("using System;\nusing A = Lib.Core;\nnamespace App.Core;\npublic static class Tools {\n public static async Task Save(this Box b) { b.Flush(); }\n}", [0, 1, 1, 1, 4])
+        assert r.nodes[1].kind == .Namespace && r.nodes[1].name == "App.Core"
+        assert r.nodes[2].kind == .Import && r.nodes[2].name == "System"
+        assert r.nodes[3].signature == .Some("using A = Lib.Core;") && r.nodes[3].name == "Lib.Core"
+        assert r.nodes[4].kind == .Class && r.nodes[4].is_static == .Some(true)
+        let m = r.nodes[5]
+        assert m.kind == .Method && m.qualified_name == "App.cs::App.Core::Tools::Save"
+        assert m.is_async == .Some(true) && m.is_static == .Some(true) && m.visibility == .Some(.Public)
+        assert r.unresolved_references.len() == 9
+        expect_ref(r, 1, .Imports, "System", 1, 0)
+        expect_ref(r, 1, .Imports, "Lib.Core", 2, 0)
+        expect_ref(r, 5, .TypeOf, "Box", 5, 36)
+        expect_ref(r, 5, .Calls, "b.Flush", 5, 45)
+        for ref in r.unresolved_references { assert ref.reference_name != "A" && ref.reference_name != "Flush()" }
+    }
+}
+
+test "C# factory calls retain receiver expressions without speculative targets" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = cs_sample("class Foo {\n public static Lib.Box<List<T>>? Create() => null;\n static int Count() => 0;\n Box[] Many() => null;\n void Run() { Foo.Create().Bar(); Foo.Make(cfg).Build(); }\n}", [0, 1, 1, 1, 1])
+        assert r.nodes[2].return_type == .Some("Box") && r.nodes[2].is_static == .Some(true)
+        assert r.nodes[3].return_type is .None && r.nodes[4].return_type is .None
+        expect_ref(r, 5, .References, "Foo", 5, 14)
+        expect_ref(r, 5, .References, "Foo.Create()", 5, 14)
+        expect_ref(r, 5, .Calls, "Foo.Create().Bar", 5, 14)
+        expect_ref(r, 5, .Calls, "Foo.Create", 5, 14)
+        expect_ref(r, 5, .Calls, "Foo.Make(cfg).Build", 5, 34)
+        expect_ref(r, 5, .Calls, "Foo.Make", 5, 34)
+        let calls: u64 = 0
+        for ref in r.unresolved_references {
+            assert ref.reference_kind != .Returns
+            if ref.reference_kind == .Calls { calls += 1 }
+        }
+        assert calls == 4
+    }
+}
+
+test "C# block namespace scopes records, properties, constructors and enum members" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = cs_sample("namespace Demo {\ninterface I {}\ninternal record struct Key(int Id);\nrecord Model : I {\n public Model() {}\n protected Key Value { get; set; }\n static readonly int N = 1;\n}\nenum State { On, Off }\n}", [0, 1, 1, 1, 4, 4, 4, 1, 8, 8])
+        assert r.nodes[1].kind == .Namespace && r.nodes[1].end_line == 10
+        assert r.nodes[2].kind == .Interface && r.nodes[3].kind == .Struct
+        assert r.nodes[3].visibility == .Some(.Internal) && r.nodes[4].kind == .Class
+        assert r.nodes[5].kind == .Method && r.nodes[5].name == "Model"
+        assert r.nodes[6].kind == .Property && r.nodes[6].qualified_name == "App.cs::Demo::Model::Value"
+        assert r.nodes[6].visibility == .Some(.Protected) && r.nodes[6].start_column == 1
+        assert r.nodes[7].kind == .Field && r.nodes[7].is_static == .Some(true)
+        assert r.nodes[8].kind == .Enum && r.nodes[9].kind == .EnumMember && r.nodes[10].name == "Off"
+        expect_ref(r, 4, .Extends, "I", 4, 15)
+        expect_ref(r, 6, .TypeOf, "Key", 6, 11)
+        for ref in r.unresolved_references { assert ref.reference_kind != .Calls }
+    }
+}
+
+test "C# plain structs only emit bases while record structs visit members" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = cs_sample("struct S : Lib.IFoo { void Hidden() { Ignore(); } }\nrecord struct R { void Visible() { Ping(); } }", [0, 0, 2])
+        assert r.nodes[1].kind == .Struct && r.nodes[2].kind == .Struct
+        assert r.nodes[3].qualified_name == "App.cs::R::Visible" && r.nodes[3].visibility == .Some(.Private)
+        expect_ref(r, 1, .Extends, "IFoo", 1, 11)
+        expect_ref(r, 3, .Calls, "Ping", 2, 35)
+        for ref in r.unresolved_references { assert ref.reference_name != "Ignore" }
+    }
+}

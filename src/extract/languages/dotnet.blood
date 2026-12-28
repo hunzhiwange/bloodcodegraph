@@ -1,0 +1,154 @@
+namespace bloodcodegraph.extract
+
+/// Parse all conditional branches. Keep byte offsets even for non-ASCII directives.
+pub fn blank_csharp_preprocessor_directives(source: str) -> str {
+    if !source.contains("#") { return source.clone() }
+    let lines = source.split("\n")
+    let out = ""
+    for i in 0..lines.len() {
+        if i != 0 { out.push("\n") }
+        let line = lines[i]
+        let start: u64 = 0
+        while start < line.len() && (line.byte(start) == ' ' || line.byte(start) == '\t') { start += 1 }
+        let tail = line[start..line.len()]
+        if tail.starts_with("#if") || tail.starts_with("#elif") || tail.starts_with("#else") || tail.starts_with("#endif") {
+            out.push(line[0..start])
+            out.push(std.text.repeat(" ", tail.len()))
+        } else { out.push(line) }
+    }
+    out
+}
+
+pub fn extract_csharp(path: str, source: str) -> bloodcodegraph.model.ExtractionResult
+    needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    let rules = LanguageExtractor { packages: ["namespace_declaration", "file_scoped_namespace_declaration"] }
+    extract_with_hook(path, blank_csharp_preprocessor_directives(source), .CSharp, rules) { ctx, tree, node, kind =>
+        match kind {
+            "using_directive" => {
+                cs_using(mut ctx, tree, node)
+                .Skip
+            },
+            "class_declaration" | "record_declaration" => cs_symbol(mut ctx, tree, node, .Class),
+            "struct_declaration" | "record_struct_declaration" => cs_symbol(mut ctx, tree, node, .Struct),
+            "interface_declaration" => cs_symbol(mut ctx, tree, node, .Interface),
+            "enum_declaration" => cs_symbol(mut ctx, tree, node, .Enum),
+            "enum_member_declaration" => cs_symbol(mut ctx, tree, node, .EnumMember),
+            "method_declaration" | "constructor_declaration" => cs_symbol(mut ctx, tree, node, .Method),
+            "property_declaration" => cs_symbol(mut ctx, tree, node, .Property),
+            "field_declaration" => cs_symbol(mut ctx, tree, node, .Field),
+            // Member annotations are collected once before visiting the body.
+            "identifier" | "type_identifier" => .Skip,
+            _ => .Delegate
+        }
+    }
+}
+
+priv fn cs_using(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    for kind in ["qualified_name", "identifier"] {
+        for i in 0..tree.named_child_count(node) {
+            let .Some(part) = tree.named_child(node, i) else { continue }
+            if tree.kind(part) != kind || tree.is_missing(part) { continue }
+            let name = tree.text(part)
+            let extra = NodeExtra { signature: .Some(tree.text(node).trim()), visibility: .Some(.Private) }
+            if ctx.create_node(tree, node, .Import, name, extra) is .Some(_) {
+                ctx.pending(tree, node, name, .Imports)
+            }
+            return
+        }
+    }
+}
+
+priv fn cs_return_type(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    -> Option<str> needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(ret) = tree.field(node, "returns") else { return .None }
+    if tree.kind(ret) == "predefined_type" || tree.kind(ret) == "array_type" { return .None }
+    let depth: u64 = 0
+    let text = ""
+    for c in tree.text(ret).trim().chars() {
+        if c == '<' { depth += 1 }
+        else if c == '>' { if depth > 0 { depth -= 1 } }
+        else if depth == 0 { std.text.push_scalar(mut text, c) }
+    }
+    let parts = text.split(".")
+    let last = parts[parts.len() - 1].trim()
+    let end = last.len()
+    while end > 0 && last.byte(end - 1) == '?' { end -= 1 }
+    let name = last[0..end].trim()
+    if name.is_empty() || !(name.byte(0) == '_' || std.text.is_ascii_alpha(name.byte(0))) { return .None }
+    for i in 1..name.len() {
+        if name.byte(i) != '_' && !std.text.is_ascii_alnum(name.byte(i)) { return .None }
+    }
+    .Some(name)
+}
+
+priv fn cs_symbol(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node,
+    symbol: bloodcodegraph.model.NodeKind) -> Visit needs { bloodcodegraph.syntax.TreeSitter } {
+    let name = "<anonymous>"
+    if tree.field(node, "name") is .Some(key) {
+        if tree.is_missing(key) { return .Skip }
+        name = tree.text(key)
+    } else if symbol != .Field { return .Children }
+    let target = symbol
+    let extra = NodeExtra { visibility: .Some(.Private) }
+    let first = true
+    for i in 0..tree.child_count(node) {
+        let .Some(child) = tree.child(node, i) else { continue }
+        let kind = tree.kind(child)
+        if kind == "struct" && tree.kind(node) == "record_declaration" { target = .Struct }
+        if kind != "modifier" { continue }
+        let modifier = tree.text(child)
+        if first {
+            extra.visibility = match modifier {
+                "public" => .Some(.Public),
+                "private" => .Some(.Private),
+                "protected" => .Some(.Protected),
+                "internal" => .Some(.Internal),
+                _ => .None
+            }
+            first = false
+        }
+        if modifier == "static" { extra.is_static = true }
+        if modifier == "async" { extra.asynchronous = true }
+    }
+    if target == .Method { extra.return_type = cs_return_type(tree, node) }
+    let .Some(index) = ctx.create_node(tree, node, target, name, extra) else { return .Skip }
+    ctx.push_scope(index)
+    if target == .EnumMember { return .Skip }
+    if target == .Method || target == .Property || target == .Field {
+        cs_member_refs(mut ctx, tree, node)
+        if target == .Method { return .Only("body") }
+        return .Skip
+    }
+    for i in 0..tree.named_child_count(node) {
+        let .Some(list) = tree.named_child(node, i) else { continue }
+        if tree.kind(list) != "base_list" { continue }
+        for j in 0..tree.named_child_count(list) {
+            let .Some(base) = tree.named_child(list, j) else { continue }
+            let part = base
+            if tree.kind(base) == "generic_name" { part = tree.named_child(base, 0) ?? base }
+            let base_name = ref_simple_name(tree.text(part))
+            if !base_name.is_empty() { ctx.pending(tree, part, base_name, .Extends) }
+        }
+    }
+    // Only record_declaration goes through the class visitor for a struct.
+    if symbol == .Struct { return .Skip }
+    .Only("body")
+}
+
+// The reference extractor scans all identifiers, including names inside method bodies.
+priv fn cs_member_refs(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    let stack: Vec<bloodcodegraph.syntax.Node> = [node]
+    while !stack.is_empty() {
+        let part = stack.pop() catch { std.NotFound {} => break }
+        if tree.kind(part) == "identifier" && !tree.is_missing(part) {
+            ctx.pending(tree, part, tree.text(part), .TypeOf)
+        }
+        let i = tree.named_child_count(part)
+        while i > 0 {
+            i -= 1
+            if tree.named_child(part, i) is .Some(child) { stack.push(child) }
+        }
+    }
+}
