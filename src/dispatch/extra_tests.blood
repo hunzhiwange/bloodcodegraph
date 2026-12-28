@@ -1,0 +1,152 @@
+namespace bloodcodegraph.dispatch
+
+priv fn extra_fixture(db: bloodcodegraph.db.Connection, root: str, path: str, source: str)
+    needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { std.sys.IoError, bloodcodegraph.db.SqlError } {
+    std.sys.Fs.make_dir_all("$root/${std.path.parent(path) ?? ""}")?
+    std.sys.write_text("$root/$path", source)?
+    let lang = bloodcodegraph.extract.detect_language(path, .None)
+    let result = match lang {
+        .Arkts => bloodcodegraph.extract.extract_arkts(path, source),
+        .Erlang => bloodcodegraph.extract.extract_erlang(path, source),
+        .Terraform => bloodcodegraph.extract.extract_terraform(path, source),
+        .Xml => bloodcodegraph.extract.extract_mybatis(path, source),
+        _ => bloodcodegraph.extract.extract_jvm(path, source, lang)
+    }
+    assert result.errors.is_empty()
+    db.replace_file_nodes(bloodcodegraph.model.FileRecord { path: path.clone(), content_hash: source.clone(),
+        language: lang, size: source.len(), modified_at: 1, indexed_at: 1, node_count: result.nodes.len() }, .None, result.nodes)?
+    db.insert_edges(result.edges)?
+}
+
+test "ArkUI direct writes exclude nested functions and near names" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root,
+            bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let body = "\n inc() { this.count++; }\n other() { this.counter++; }\n later() { const f = () => this.count++; }\n build() { Text('x') }\n}"
+        extra_fixture(db, root, "Home.ets", "@Component\nstruct Home {\n @State count: number = 0;$body")?
+        let calls = state_build_edges(db, mut ctx)?
+        assert calls.len() == 1 && calls[0].line == .Some(4)
+        assert calls[0].source == ctx.get_nodes_by_name("inc")?[0].id && calls[0].target == ctx.get_nodes_by_name("build")?[0].id
+        assert calls[0].kind == .Calls && calls[0].provenance == .Some(.Heuristic)
+        assert calls[0].metadata_key() == .Some(r#"{"registeredAt":"Home.ets:7","synthesizedBy":"arkui-state","via":"state assignment"}"#)
+        extra_fixture(db, root, "Home.ets", "@Component\nstruct Home {\n @State total: number = 0;$body")?
+        ctx.clear_caches()
+        assert state_build_edges(db, mut ctx)?.is_empty()
+        extra_fixture(db, root, "Home.ets", "@Component\nexport struct Home {\n @Link items: number[];\n add() { this.items.push(1); }\n read() { this.items.slice(); }\n build() { Text('x') }\n}")?
+        ctx.clear_caches()
+        let array_calls = state_build_edges(db, mut ctx)?
+        assert array_calls.len() == 1 && array_calls[0].source == ctx.get_nodes_by_name("add")?[0].id
+        assert array_calls[0].target == ctx.get_nodes_by_name("build")?[0].id
+    }
+}
+
+test "Erlang variable module calls require unique contract and exported implementing arity" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root,
+            bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        extra_fixture(db, root, "contract.erl", "-module(contract).\n-callback decode(binary(), list()) -> term().\n")?
+        extra_fixture(db, root, "runner.erl", "-module(runner).\nrun(M) -> M:decode(ok, []).\nwrong(M) -> M:decode(ok).\nfixed() -> impl:decode(ok, []).\n")?
+        extra_fixture(db, root, "impl.erl", "-module(impl).\n-behaviour(contract).\n-export([decode/2]).\ndecode(X, _) -> X.\n")?
+        assert behaviour_edges(db, mut ctx)?.is_empty()
+        db.insert_edge(static_edge(ctx.get_nodes_by_qualified_name("impl")?[0].id,
+            ctx.get_nodes_by_qualified_name("contract")?[0].id, .Implements, .Some(2)))?
+        let calls = behaviour_edges(db, mut ctx)?
+        assert calls.len() == 1 && calls[0].line == .Some(2)
+        assert calls[0].source == ctx.get_nodes_by_name("run")?[0].id && calls[0].target == ctx.get_nodes_by_qualified_name("impl::decode/2")?[0].id
+        assert calls[0].kind == .Calls && calls[0].provenance == .Some(.Heuristic)
+        assert calls[0].metadata_key() == .Some(r#"{"registeredAt":"runner.erl:2","synthesizedBy":"erlang-behaviour","via":"contract:decode/2"}"#)
+        extra_fixture(db, root, "other.erl", "-module(other).\n-callback decode(binary(), list()) -> term().\n")?
+        ctx.clear_caches()
+        assert behaviour_edges(db, mut ctx)?.is_empty()
+        db.delete_file("other.erl")?
+        extra_fixture(db, root, "impl.erl", "-module(impl).\n-behaviour(contract).\ndecode(X, _) -> X.\n")?
+        ctx.clear_caches()
+        db.insert_edge(static_edge(ctx.get_nodes_by_qualified_name("impl")?[0].id,
+            ctx.get_nodes_by_qualified_name("contract")?[0].id, .Implements, .Some(2)))?
+        assert behaviour_edges(db, mut ctx)?.is_empty()
+        extra_fixture(db, root, "impl.erl", "-module(impl).\n-behaviour(contract).\n-export([decode/2]).\ndecode(X, _) -> X.\n")?
+        ctx.clear_caches()
+        db.insert_edge(static_edge(ctx.get_nodes_by_qualified_name("impl")?[0].id,
+            ctx.get_nodes_by_qualified_name("contract")?[0].id, .Implements, .Some(2)))?
+        assert behaviour_edges(db, mut ctx)?.len() == 1
+        extra_fixture(db, root, "runner.erl", "-module(runner).\nrun(M) -> M:decode(ok).\n")?
+        ctx.clear_caches()
+        assert behaviour_edges(db, mut ctx)?.is_empty()
+    }
+}
+
+test "Terraform remote state resolves sibling default with component path boundary" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root,
+            bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        extra_fixture(db, root, "app/main.tf", "module \"net\" {\n source = \"cloudposse/stack-config/yaml//modules/remote-state\"\n component = var.stack\n}\n")?
+        extra_fixture(db, root, "app/use.tf", "variable \"stack\" { default = \"net\" }\nlocals {\n picked = module.net.outputs.id\n near = module.net.outputs.ids\n}\n")?
+        extra_fixture(db, root, "infra/net/out.tf", "output \"id\" { value = 1 }\n")?
+        extra_fixture(db, root, "infra/subnet/out.tf", "output \"id\" { value = 2 }\n")?
+        let refs = terraform_remote_state_edges(mut ctx)?
+        assert refs.len() == 1 && refs[0].line == .Some(3)
+        assert refs[0].source == ctx.get_nodes_by_qualified_name("local.picked")?[0].id
+        assert ctx.get_node_by_id(refs[0].target)? is .Some(dest) && dest.file_path == "infra/net/out.tf" && dest.qualified_name == "output.id"
+        assert refs[0].kind == .References && refs[0].provenance == .Some(.Heuristic)
+        assert refs[0].metadata_key() == .Some(r#"{"registeredAt":"app/main.tf:1","synthesizedBy":"terraform-remote-state"}"#)
+        extra_fixture(db, root, "second/net/out.tf", "output \"id\" { value = 3 }\n")?
+        ctx.clear_caches()
+        assert terraform_remote_state_edges(mut ctx)?.is_empty()
+        extra_fixture(db, root, "app/main.tf", "module \"net\" {\n source = \"cloudposse/stack-config/yaml//modules/remote-state\"\n component = \"infra/net\"\n}\n")?
+        ctx.clear_caches()
+        let direct = terraform_remote_state_edges(mut ctx)?
+        assert direct.len() == 1 && direct[0].target == refs[0].target
+        db.delete_file("infra/net/out.tf")?
+        ctx.clear_caches()
+        assert terraform_remote_state_edges(mut ctx)?.is_empty()
+    }
+}
+
+test "MyBatis mapper requires a unique JVM class and method pair" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root,
+            bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        extra_fixture(db, root, "User.java", "package a;\ninterface User {\n int find();\n}")?
+        extra_fixture(db, root, "m.xml", "<mapper namespace=\"a.User\">\n<select id=\"find\">SELECT 1</select>\n<select id=\"findAll\">SELECT 2</select></mapper>")?
+        let calls = mybatis_java_xml_edges(mut ctx)?
+        assert calls.len() == 1 && calls[0].line == .Some(3)
+        assert ctx.get_node_by_id(calls[0].source)? is .Some(src) && src.file_path == "User.java" && src.name == "find"
+        assert calls[0].target == ctx.get_nodes_by_qualified_name("a.User::find")?[0].id
+        assert calls[0].kind == .Calls && calls[0].provenance == .Some(.Heuristic)
+        assert calls[0].metadata_key() == .Some(r#"{"registeredAt":"m.xml:2","synthesizedBy":"mybatis-java-xml","via":"User.find"}"#)
+        extra_fixture(db, root, "User.kt", "interface User {\n fun find(): Int\n}\n")?
+        ctx.clear_caches()
+        assert mybatis_java_xml_edges(mut ctx)?.is_empty()
+        db.delete_file("User.java")?
+        ctx.clear_caches()
+        assert mybatis_java_xml_edges(mut ctx)?.len() == 1
+        extra_fixture(db, root, "m.xml", "<mapper namespace=\"a.Users\"><select id=\"find\">SELECT 1</select></mapper>")?
+        ctx.clear_caches()
+        assert mybatis_java_xml_edges(mut ctx)?.is_empty()
+    }
+}

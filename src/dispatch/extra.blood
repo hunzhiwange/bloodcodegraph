@@ -1,0 +1,406 @@
+namespace bloodcodegraph.dispatch
+
+priv fn extra_children(t: bloodcodegraph.syntax.Tree, n: bloodcodegraph.syntax.Node, kind: str)
+    -> Vec<bloodcodegraph.syntax.Node> needs { bloodcodegraph.syntax.TreeSitter } {
+    let out: Vec<bloodcodegraph.syntax.Node> = []
+    for i in 0..t.named_child_count(n) {
+        if t.named_child(n, i) is .Some(child) && (kind.is_empty() || t.kind(child) == kind) {
+            out.push(child)
+        }
+    }
+    move out
+}
+
+priv fn extra_position(t: bloodcodegraph.syntax.Tree, n: bloodcodegraph.syntax.Node, symbol: bloodcodegraph.model.Node)
+    -> bool needs { bloodcodegraph.syntax.TreeSitter } {
+    let pos = t.range(n)
+    pos.start_row.to_u64() + 1 == symbol.start_line && pos.start_column.to_u64() == symbol.start_column
+}
+
+priv fn extra_call(mut out: Vec<bloodcodegraph.model.Edge>, src: str, dst: str, line: u64,
+    stage: str, via: str, site: Option<Registration>) {
+    let meta: Map<str, std.json.Value> = Map.new()
+    meta.insert("via", .Str(via.clone()))
+    if edge(src, dst, .Calls, .Some(line), stage, site, meta) is .Some(call) { out.push(move call) }
+}
+
+// Empty IDs mark ambiguous keys, including collisions across Java and Kotlin.
+priv fn extra_index(mut index: Map<str, str>, key: str, id: str) {
+    let old = index.get(key) ?? id.clone()
+    if old == id { index.insert(key.clone(), id.clone()) }
+    else { index.insert(key.clone(), "") }
+}
+
+pub fn mybatis_java_xml_edges(mut ctx: bloodcodegraph.resolve.ResolutionContext)
+    -> Vec<bloodcodegraph.model.Edge> needs { std.sys.Fs, bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let methods = ctx.get_nodes_by_kind(.Method)?
+    let index: Map<str, str> = Map.new()
+    for m in methods {
+        if m.language != .Java && m.language != .Kotlin { continue }
+        let parts = m.qualified_name.split("::")
+        let size = parts.len()
+        if size >= 2 { extra_index(mut index, "${parts[size - 2]}::${parts[size - 1]}", m.id) }
+    }
+    let out: Vec<bloodcodegraph.model.Edge> = []
+    let lines = SourceLines.new()
+    for xml in methods {
+        if xml.language != .Xml { continue }
+        let q = xml.qualified_name.clone()
+        let sep = std.text.rfind(q, "::") ?? continue
+        let parts = q[0..sep].clone().split(".")
+        let owner = parts[parts.len() - 1]
+        let name = q[sep + 2..q.len()].clone()
+        let id = index.get("${owner}::$name") ?? continue
+        if id.is_empty() { continue }
+        let .Some(src) = ctx.get_node_by_id(id)? else { continue }
+        if !lines.load(mut ctx, xml.file_path) { continue }
+        extra_call(mut out, id, xml.id, src.start_line, "mybatis-java-xml", "$owner.$name", lines.registration(xml.start_line))
+    }
+    move out
+}
+
+priv fn ark_decorator(t: bloodcodegraph.syntax.Tree, n: bloodcodegraph.syntax.Node, names: Vec<str>)
+    -> bool needs { bloodcodegraph.syntax.TreeSitter } {
+    for child in extra_children(t, n, "") {
+        let ident = child
+        if t.kind(child) == "call_expression" {
+            let .Some(f) = t.field(child, "function") else { continue }
+            ident = f
+        }
+        if t.kind(ident) == "identifier" && names.contains(t.text(ident)) { return true }
+    }
+    false
+}
+
+priv fn ark_has(t: bloodcodegraph.syntax.Tree, n: bloodcodegraph.syntax.Node, names: Vec<str>)
+    -> bool needs { bloodcodegraph.syntax.TreeSitter } {
+    for d in extra_children(t, n, "decorator") {
+        if ark_decorator(t, d, names) { return true }
+    }
+    if t.parent(n) is .Some(p) && t.kind(p) == "export_statement" {
+        for d in extra_children(t, p, "decorator") {
+            if ark_decorator(t, d, names) { return true }
+        }
+    }
+    let prev = t.prev_named_sibling(n)
+    while prev is .Some(d) && t.kind(d) == "decorator" {
+        if ark_decorator(t, d, names) { return true }
+        prev = t.prev_named_sibling(d)
+    }
+    false
+}
+
+priv fn ark_property(t: bloodcodegraph.syntax.Tree, candidate: Option<bloodcodegraph.syntax.Node>, fields: Set<str>)
+    -> bool needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(n) = candidate else { return false }
+    if t.kind(n) != "member_expression" { return false }
+    let .Some(obj) = t.field(n, "object") else { return false }
+    let .Some(prop) = t.field(n, "property") else { return false }
+    t.kind(obj) == "this" && fields.contains(t.text(prop))
+}
+
+priv fn ark_writes(t: bloodcodegraph.syntax.Tree, body: bloodcodegraph.syntax.Node, fields: Set<str>)
+    -> bool needs { bloodcodegraph.syntax.TreeSitter } {
+    let todo: Vec<bloodcodegraph.syntax.Node> = [body]
+    while !todo.is_empty() {
+        let n = todo.pop() ?? break
+        match t.kind(n) {
+            "function_expression" | "function_declaration" | "arrow_function" | "class_declaration" |
+            "method_definition" | "generator_function" | "generator_function_declaration" => continue,
+            "assignment_expression" | "augmented_assignment_expression" => {
+                if ark_property(t, t.field(n, "left"), fields) { return true }
+            },
+            "update_expression" => {
+                if ark_property(t, t.field(n, "argument"), fields) { return true }
+            },
+            "call_expression" => {
+                if t.field(n, "function") is .Some(f) && t.kind(f) == "member_expression" &&
+                    ark_property(t, t.field(f, "object"), fields) && t.field(f, "property") is .Some(p) {
+                    match t.text(p) {
+                        "push" | "pop" | "shift" | "unshift" | "splice" | "sort" | "reverse" | "fill" => return true,
+                        _ => ()
+                    }
+                }
+            },
+            _ => ()
+        }
+        for child in extra_children(t, n, "") { todo.push(child) }
+    }
+    false
+}
+
+pub fn state_build_edges(db: bloodcodegraph.db.Connection, mut ctx: bloodcodegraph.resolve.ResolutionContext)
+    -> Vec<bloodcodegraph.model.Edge> needs { std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } fails { bloodcodegraph.db.SqlError } {
+    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return [] }
+    defer parser.close()
+    let out: Vec<bloodcodegraph.model.Edge> = []
+    let files: Set<str> = Set.new()
+    let lines = SourceLines.new()
+    for owner in db.get_nodes_by_kind_and_language(.Struct, .Arkts)? {
+        let file = owner.file_path
+        if files.contains(file) { continue }
+        files.insert(file.clone())
+        let .Some(source) = ctx.read_file(file) else { continue }
+        if !lines.load(mut ctx, file) { continue }
+        let t = parser.parse("arkts", source, 0) catch { _ => continue }
+        defer t.close()
+        let nodes = ctx.get_nodes_in_file(file)?
+        let todo: Vec<bloodcodegraph.syntax.Node> = [t.root()]
+        while !todo.is_empty() {
+            let n = todo.pop() ?? break
+            for child in extra_children(t, n, "") { todo.push(child) }
+            if t.kind(n) != "struct_declaration" || !ark_has(t, n, ["Component"]) { continue }
+            let .Some(body) = t.field(n, "body") else { continue }
+            let fields: Set<str> = Set.new()
+            for field in extra_children(t, body, "public_field_definition") {
+                if ark_has(t, field, ["State", "Link", "Prop", "StorageLink", "StorageProp",
+                    "LocalStorageLink", "LocalStorageProp", "ObjectLink"]) && t.field(field, "name") is .Some(name) {
+                    fields.insert(t.text(name))
+                }
+            }
+            if fields.is_empty() { continue }
+            for symbol in nodes {
+                if symbol.kind != .Struct || !extra_position(t, n, symbol) { continue }
+                let methods = children_of_kind(db, symbol.id, .Method)?
+                let builds: Vec<bloodcodegraph.model.Node> = []
+                for m in methods { if m.name == "build" { builds.push(m.clone()) } }
+                if builds.len() != 1 { continue }
+                let build = builds[0]
+                let ast = extra_children(t, body, "method_definition")
+                let added: u64 = 0
+                for m in methods {
+                    if m.id == build.id || added >= MAX_CALLBACKS_PER_CHANNEL { continue }
+                    let matches: Vec<bloodcodegraph.syntax.Node> = []
+                    for a in ast { if extra_position(t, a, m) { matches.push(a) } }
+                    if matches.len() != 1 { continue }
+                    let .Some(code) = t.field(matches[0], "body") else { continue }
+                    if !ark_writes(t, code, fields) { continue }
+                    extra_call(mut out, m.id, build.id, m.start_line, "arkui-state", "state assignment", lines.registration(build.start_line))
+                    added += 1
+                }
+            }
+        }
+    }
+    move out
+}
+
+priv struct BehaviourSite {
+    key: str
+    owner: str
+    line: u64
+    registration: Option<Registration>
+}
+
+priv fn behaviour_key(t: bloodcodegraph.syntax.Tree, name: bloodcodegraph.syntax.Node, args: bloodcodegraph.syntax.Node)
+    -> str needs { bloodcodegraph.syntax.TreeSitter } {
+    let atom = t.text(name)
+    let count: u64 = 0
+    for child in extra_children(t, args, "") {
+        if t.kind(child) != "comment" { count += 1 }
+    }
+    let lo: u64 = 0
+    let hi = atom.len()
+    while lo < hi && atom.byte(lo) == 39 { lo += 1 }
+    while hi > lo && atom.byte(hi - 1) == 39 { hi -= 1 }
+    "${atom[lo..hi]}/$count"
+}
+
+priv fn behaviour_sites(t: bloodcodegraph.syntax.Tree, nodes: Vec<bloodcodegraph.model.Node>, lines: SourceLines,
+    mut sites: Vec<BehaviourSite>) needs { bloodcodegraph.syntax.TreeSitter } {
+    let todo: Vec<bloodcodegraph.syntax.Node> = [t.root()]
+    while !todo.is_empty() {
+        let n = todo.pop() ?? break
+        match t.kind(n) {
+            "spec" | "callback" | "type_alias" | "opaque" | "pp_define" | "record_decl" => continue,
+            _ => ()
+        }
+        for child in extra_children(t, n, "") { todo.push(child) }
+        if t.kind(n) != "remote" || t.has_error(n) { continue }
+        let .Some(prefix) = t.field(n, "module") else { continue }
+        let .Some(receiver) = t.field(prefix, "module") else { continue }
+        if t.kind(receiver) != "var" || t.text(receiver) == "_" { continue }
+        let .Some(call) = t.field(n, "fun") else { continue }
+        if t.kind(call) != "call" { continue }
+        let .Some(name) = t.field(call, "expr") else { continue }
+        if t.kind(name) != "atom" { continue }
+        let .Some(args) = t.field(call, "args") else { continue }
+        let line = t.range(n).start_row.to_u64() + 1
+        let best: Option<bloodcodegraph.model.Node> = .None
+        for f in nodes {
+            if f.kind != .Function || f.start_line > line || f.end_line < line { continue }
+            if best is .Some(old) && old.end_line - old.start_line <= f.end_line - f.start_line { continue }
+            best = .Some(f.clone())
+        }
+        let .Some(owner) = best else { continue }
+        sites.push(BehaviourSite { key: behaviour_key(t, name, args), owner: owner.id.clone(),
+            line, registration: lines.registration_at(t.range(n)) })
+    }
+}
+
+pub fn behaviour_edges(db: bloodcodegraph.db.Connection, mut ctx: bloodcodegraph.resolve.ResolutionContext)
+    -> Vec<bloodcodegraph.model.Edge> needs { std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } fails { bloodcodegraph.db.SqlError } {
+    let modules = db.get_nodes_by_kind_and_language(.Namespace, .Erlang)?
+    let unique: Map<str, str> = Map.new()
+    let contracts: Map<str, str> = Map.new()
+    let sites: Vec<BehaviourSite> = []
+    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return [] }
+    defer parser.close()
+    let lines = SourceLines.new()
+    let seen: Set<str> = Set.new()
+    for m in modules {
+        extra_index(mut unique, m.name, m.id)
+        let .Some(source) = ctx.read_file(m.file_path) else { continue }
+        let t = parser.parse("erlang", source, 0) catch { _ => continue }
+        defer t.close()
+        for form in extra_children(t, t.root(), "callback") {
+            if t.has_error(form) { continue }
+            let .Some(name) = t.field(form, "fun") else { continue }
+            if t.kind(name) != "atom" { continue }
+            for sig in extra_children(t, form, "type_sig") {
+                if t.field(sig, "args") is .Some(args) {
+                    extra_index(mut contracts, behaviour_key(t, name, args), m.id)
+                }
+            }
+        }
+        if seen.contains(m.file_path) || !lines.load(mut ctx, m.file_path) { continue }
+        seen.insert(m.file_path.clone())
+        behaviour_sites(t, ctx.get_nodes_in_file(m.file_path)?, lines, mut sites)
+    }
+    let out: Vec<bloodcodegraph.model.Edge> = []
+    for site in sites {
+        let id = contracts.get(site.key) ?? continue
+        if id.is_empty() { continue }
+        let .Some(contract) = ctx.get_node_by_id(id)? else { continue }
+        if (unique.get(contract.name) ?? "") != id { continue }
+        let targets: Vec<str> = []
+        for link in db.get_incoming_edges(id, .Some([.Implements]))? {
+            let .Some(m) = ctx.get_node_by_id(link.source)? else { continue }
+            if (unique.get(m.name) ?? "") != m.id { continue }
+            let matching: Vec<str> = []
+            for f in ctx.get_nodes_in_file(m.file_path)? {
+                if f.kind == .Function && f.is_exported == .Some(true) && f.qualified_name == "${m.name}::${site.key}" {
+                    matching.push(f.id.clone())
+                }
+            }
+            if matching.len() == 1 && !targets.contains(matching[0]) { targets.push(matching[0].clone()) }
+        }
+        if targets.len() > 24 { continue }
+        targets.sort()
+        for dst in targets {
+            if dst == site.owner { continue }
+            extra_call(mut out, site.owner, dst, site.line, "erlang-behaviour", "${contract.name}:${site.key}", site.registration.clone())
+        }
+    }
+    move out
+}
+
+priv fn remote_attributes(t: bloodcodegraph.syntax.Tree, nodes: Vec<bloodcodegraph.model.Node>,
+    mut attrs: Map<str, Map<str, str>>) needs { bloodcodegraph.syntax.TreeSitter } {
+    for root in extra_children(t, t.root(), "body") {
+        for block in extra_children(t, root, "block") {
+            let .Some(body) = extra_children(t, block, "body").get_cloned(0) else { continue }
+            for n in nodes {
+                if n.kind == .File || !extra_position(t, block, n) { continue }
+                let values: Map<str, str> = Map.new()
+                let valid = true
+                for attr in extra_children(t, body, "attribute") {
+                    let .Some(key) = extra_children(t, attr, "identifier").get_cloned(0) else { continue }
+                    let .Some(expr) = extra_children(t, attr, "expression").get_cloned(0) else { continue }
+                    let name = t.text(key)
+                    if values.get_cloned(name).is_some() { valid = false; break }
+                    values.insert(move name, t.text(expr))
+                }
+                if valid { attrs.insert(n.id.clone(), move values) }
+                break
+            }
+        }
+    }
+}
+
+priv fn remote_literal(expr: str) -> Option<str> {
+    let value = std.json.decode<str>(expr.trim()) catch { _ => return .None }
+    if value.contains(r#"${"#) || value.contains("%{") { return .None }
+    .Some(move value)
+}
+
+priv fn remote_component(decl: bloodcodegraph.model.Node, nodes: Vec<bloodcodegraph.model.Node>,
+    attrs: Map<str, Map<str, str>>) -> Option<str> {
+    let values = attrs.get(decl.id) ?? return .None
+    let source = values.get("source") ?? return .None
+    if remote_literal(source) != .Some("cloudposse/stack-config/yaml//modules/remote-state") { return .None }
+    let expr = values.get("component") ?? return .None
+    if remote_literal(expr) is .Some(value) { return .Some(move value) }
+    let address = expr.trim()
+    if !address.starts_with("var.") || address.len() == 4 { return .None }
+    for c in address[4..address.len()].chars() {
+        if !std.text.is_alphanumeric(c) && c != '_' && c != '-' { return .None }
+    }
+    let vars: Vec<str> = []
+    for n in nodes {
+        if n.qualified_name == address && (std.path.parent(n.file_path) ?? "") == (std.path.parent(decl.file_path) ?? "") {
+            vars.push(n.id.clone())
+        }
+    }
+    if vars.len() != 1 { return .None }
+    let variable = attrs.get(vars[0]) ?? return .None
+    remote_literal(variable.get("default") ?? return .None)
+}
+
+priv fn remote_target(component: str, output: str, nodes: Vec<bloodcodegraph.model.Node>) -> Option<str> {
+    if component.is_empty() || component.starts_with("/") { return .None }
+    for part in component.split("/") {
+        if part.is_empty() || part == "." || part == ".." { return .None }
+    }
+    let result: Option<str> = .None
+    for n in nodes {
+        if n.qualified_name != "output.$output" { continue }
+        let dir = std.path.parent(n.file_path) ?? ""
+        if dir != component && !dir.ends_with("/$component") { continue }
+        if result.is_some() { return .None }
+        result = .Some(n.id.clone())
+    }
+    move result
+}
+
+pub fn terraform_remote_state_edges(mut ctx: bloodcodegraph.resolve.ResolutionContext)
+    -> Vec<bloodcodegraph.model.Edge> needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } fails { bloodcodegraph.db.SqlError } {
+    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return [] }
+    defer parser.close()
+    let nodes: Vec<bloodcodegraph.model.Node> = []
+    let attrs: Map<str, Map<str, str>> = Map.new()
+    let refs: Vec<bloodcodegraph.model.UnresolvedReference> = []
+    for file in ctx.get_all_files()? {
+        if !file.ends_with(".tf") && !file.ends_with(".tofu") { continue }
+        let .Some(source) = ctx.read_file(file) else { continue }
+        let t = parser.parse("terraform", source, 0) catch { _ => continue }
+        defer t.close()
+        let symbols = ctx.get_nodes_in_file(file)?
+        remote_attributes(t, symbols, mut attrs)
+        for n in symbols { if n.language == .Terraform { nodes.push(n.clone()) } }
+        let result = bloodcodegraph.extract.extract_terraform(file, source)
+        for r in result.unresolved_references {
+            if r.reference_name.contains(":remote-output.") { refs.push(r.clone()) }
+        }
+    }
+    let lines = SourceLines.new()
+    let out: Vec<bloodcodegraph.model.Edge> = []
+    for r in refs {
+        let .Some(owner) = ctx.get_node_by_id(r.from_node_id)? else { continue }
+        let parts = r.reference_name.split(":remote-output.")
+        if parts.len() != 2 { continue }
+        let declarations: Vec<bloodcodegraph.model.Node> = []
+        for n in nodes {
+            if n.kind == .Module && n.qualified_name == parts[0] && (std.path.parent(n.file_path) ?? "") == (std.path.parent(owner.file_path) ?? "") {
+                declarations.push(n.clone())
+            }
+        }
+        if declarations.len() != 1 { continue }
+        let decl = declarations[0]
+        let .Some(component) = remote_component(decl, nodes, attrs) else { continue }
+        let .Some(target) = remote_target(component, parts[1], nodes) else { continue }
+        if !lines.load(mut ctx, decl.file_path) { continue }
+        if edge(owner.id, target, .References, .Some(r.line), "terraform-remote-state",
+            lines.registration(decl.start_line), Map.new()) is .Some(link) { out.push(move link) }
+    }
+    move out
+}
