@@ -162,7 +162,7 @@ pub fn command_names() -> Vec<str> {
 priv fn usage(cmd: CliCommand) -> str {
     let text = cmd.name.clone()
     if !cmd.options.is_empty() { text.push(" [options]") }
-    if !cmd.operands.is_empty() { text.push(" ${cmd.operands}") }
+    if cmd.name != "serve" && !cmd.operands.is_empty() { text.push(" ${cmd.operands}") }
     text
 }
 
@@ -205,7 +205,9 @@ pub fn render_help(enabled: Vec<str>) -> str {
 pub fn render_command_help(cmd: CliCommand) -> str {
     let out = "Usage: bloodcodegraph ${usage(cmd)}\n\n${cmd.description}\n\nOptions:\n"
     for option in cmd.options {
-        // Some accepted query aliases and JSON modes are absent from the reference help.
+        // Keep accepted but undocumented flags out of the reference command synopsis.
+        if cmd.name == "init" && option.name == "--quiet" { continue }
+        if (cmd.name == "sync" || cmd.name == "watch") && option.name == "--force" { continue }
         if cmd.name == "explore" && (option.name == "--limit" || option.name == "--json") { continue }
         if cmd.name == "node" && option.name == "--json" { continue }
         if cmd.name == "impact" && option.name == "--limit" { continue }

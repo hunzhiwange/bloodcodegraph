@@ -1,0 +1,42 @@
+namespace bloodcodegraph.cli
+
+priv fn emit_command(code: u8, stdout: str, stderr: str) -> u8 needs { std.sys.Stdio } {
+    if !stdout.is_empty() {
+        std.sys.Stdio.write_out(stdout) catch { std.sys.IoError { .. } => return 1 }
+    }
+    if !stderr.is_empty() {
+        std.sys.Stdio.write_err_bytes_no_sigpipe(stderr) catch { std.sys.IoError { .. } => return 1 }
+    }
+    code
+}
+
+pub fn run_delegated(argv: Vec<str>) -> u8
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+    if argv[0] == "add-lang" {
+        let out = command_add_lang(argv)
+        // The help route maps usage errors through run_cli and prints reports as success.
+        if argv.contains("-h") || argv.contains("--help") {
+            if !out.stderr.is_empty() { return emit_command(1, "", "error: ${out.stderr}") }
+            return emit_command(0, out.stdout, "")
+        }
+        return emit_command(out.code, out.stdout, out.stderr)
+    }
+    let out = command_agent_eval(argv)
+    if out.code != 0 { return emit_command(out.code, out.stdout, "error: ${out.stderr}") }
+    emit_command(out.code, out.stdout, out.stderr)
+}
+
+pub fn run_maintenance(cmd: CliArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if cmd.command == "upgrade" {
+        let cwd = std.path.resolve(".") catch { _ => return cli_error("failed to resolve current directory") }
+        let .Some(raw) = std.os.argv0_bytes() else { return cli_error("missing executable path") }
+        let name = raw.to_str() catch { _ => return cli_error("invalid executable path") }
+        let executable = std.sys.which(name, .BinaryOnly) ?? name.clone()
+        let reply = upgrade_command(cmd, executable, cwd)
+        if reply.code != 0 { return emit_command(reply.code, "", "${reply.message}\n") }
+        return emit_command(0, reply.message, "")
+    }
+    let reply = release_command(".", cmd)
+    if reply.code != 0 { return cli_error(reply.message) }
+    emit_command(0, reply.message, "")
+}

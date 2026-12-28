@@ -5,27 +5,30 @@ pub const VERSION: str = "0.1.0"
 pub struct Reply {
     pub code: u8
     pub message: str
+    pub delegated: Option<Vec<str>> = .None
     pub command: Option<bloodcodegraph.cli.CliArgs> = .None
 }
 
 pub fn dispatch(args: Vec<str>) -> Reply {
-    let enabled: Vec<str> = ["version", "serve", "install", "uninstall", "init", "index", "sync", "watch", "status", "unlock", "uninit"]
-    for name in bloodcodegraph.cli.query_commands() { enabled.push(name.clone()) }
-    match bloodcodegraph.cli.parse_cli(args, enabled) {
+    match bloodcodegraph.cli.parse_cli(args, bloodcodegraph.cli.command_names()) {
         .Help(text) => Reply { code: 0, message: text.clone() },
         .Error(message) => Reply { code: 1, message: "error: $message" },
         .Run(cmd) => {
             if cmd.command == "version" { return Reply { code: 0, message: "$VERSION\n" } }
             Reply { code: 0, message: "", command: .Some(cmd.clone()) }
         },
-        .Delegate(_) => Reply { code: 1, message: "error: unsupported command" }
+        .Delegate(argv) => Reply { code: 0, message: "", delegated: .Some(argv.clone()) }
     }
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, bloodcodegraph.daemon.ProxyPipe, std.sys.ProcSys, std.os.Libc, std.sys.Threads.Live, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
         let reply = dispatch(std.os.args())
+        if reply.delegated is .Some(argv) { return bloodcodegraph.cli.run_delegated(argv) }
         if reply.command is .Some(cmd) {
+            if cmd.command == "upgrade" || cmd.command == "prepare-release" || cmd.command == "extract-release-notes" {
+                return bloodcodegraph.cli.run_maintenance(cmd)
+            }
             if cmd.command == "install" || cmd.command == "uninstall" { return bloodcodegraph.cli.command_install(cmd) }
             if cmd.command == "serve" { return bloodcodegraph.cli.command_serve(cmd) }
             if bloodcodegraph.cli.query_commands().contains(cmd.command) { return bloodcodegraph.cli.command_query(cmd) }

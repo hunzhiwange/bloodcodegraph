@@ -1,0 +1,141 @@
+namespace bloodcodegraph.cli
+
+priv fn run_binary(root: str, args: Vec<str>) -> std.sys.Output
+    needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let cmd = std.sys.command(std.sys.Env.var("BCG_BIN") ?? "")
+    cmd.cwd = root.clone()
+    cmd.args = args.clone()
+    cmd.env = .Some(["HOME=$root/../home", "PATH=/usr/bin:/bin", "BLOODCODEGRAPH_NO_DAEMON=1"])
+    cmd.timeout_ns = 15000000000
+    std.sys.Process.run_status(cmd)?
+}
+
+test "all run_cli branches have help and only public commands appear at top level" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = "${tmp.path()}/project"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text("$root/CHANGELOG.md", "## [Unreleased]\n- keep\n")?
+        let top = run_binary(root, [])?
+        assert top.status is .Code(0) && top.stderr == "" && top.stdout.starts_with("Usage: bloodcodegraph [options]")
+        for flag in ["help", "-h", "--help"] {
+            assert run_binary(root, [flag.clone()])?.stdout == top.stdout
+        }
+        let hidden: Vec<str> = ["serve", "prepare-release", "extract-release-notes", "agent-eval", "add-lang"]
+        for name in ["init", "index", "sync", "watch", "status", "files", "query", "node", "explore", "uninit",
+            "unlock", "callers", "callees", "impact", "affected", "serve", "install", "uninstall", "upgrade",
+            "version", "prepare-release", "extract-release-notes", "agent-eval", "add-lang"] {
+            assert top.stdout.contains("\n  $name ") == !hidden.contains(name)
+            let generic = run_binary(root, ["help", name.clone()])?
+            assert generic.status is .Code(0) && generic.stderr == ""
+            assert generic.stdout.starts_with("Usage: bloodcodegraph $name")
+            if name == "init" { assert !generic.stdout.contains("--quiet") }
+            if name == "watch" || name == "sync" { assert !generic.stdout.contains("--force") }
+            if name == "serve" { assert generic.stdout.starts_with("Usage: bloodcodegraph serve [options]\n") }
+            let direct = run_binary(root, [name.clone(), "-h"])?
+            assert direct.status is .Code(0) && direct.stderr == ""
+            if name == "add-lang" { assert direct.stdout == add_lang_help() }
+            else if name == "agent-eval" { assert direct.stdout == agent_eval_help() }
+            else { assert direct.stdout == generic.stdout }
+        }
+        assert std.sys.Fs.read_text("$root/CHANGELOG.md")? == "## [Unreleased]\n- keep\n"
+        assert !std.sys.Fs.exists("$root/.bloodcodegraph")? && !std.sys.Fs.exists("${tmp.path()}/home")?
+    }
+}
+
+test "compiled version aliases and unknown command precedence" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = "${tmp.path()}/project"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text("$root/package.json", r#"{"version":"9.9.9"}"#)?
+        for flag in ["version", "--version", "-version", "-v", "-V"] {
+            let out = run_binary(root, [flag.clone()])?
+            assert out.status is .Code(0) && out.stdout == "${bloodcodegraph.VERSION}\n" && out.stderr == ""
+        }
+        let cases: Vec<Vec<str>> = [["bogus", "-v"], ["help", "bogus"]]
+        for args in cases {
+            let out = run_binary(root, args)?
+            assert out.status is .Code(1) && out.stdout == "" && out.stderr == "error: unknown command 'bogus'\n"
+        }
+        assert run_binary(root, ["bogus", "--help"])?.stdout == run_binary(root, [])?.stdout
+    }
+}
+
+test "delegated commands preserve diagnostic streams and exit codes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = "${tmp.path()}/project"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text("$root/sample.rs", "fn broken( {")?
+        let bad = run_binary(root, ["add-lang", "check-grammar", "rust", "sample.rs", "1"])?
+        assert bad.status is .Code(1) && bad.stderr == "" && bad.stdout.contains("0 clean / 1 with errors")
+        let usage = run_binary(root, ["add-lang", "check-grammar"])?
+        assert usage.status is .Code(2) && usage.stdout == "" && usage.stderr.starts_with("usage: bloodcodegraph add-lang")
+        let nested = run_binary(root, ["add-lang", "check-grammar", "--help"])?
+        assert nested.status is .Code(1) && nested.stdout == "" && nested.stderr == "error: ${usage.stderr}"
+        let unknown = run_binary(root, ["agent-eval", "bad"])?
+        assert unknown.status is .Code(1) && unknown.stdout == "" && unknown.stderr == "error: unknown agent-eval command 'bad'\n"
+        std.sys.write_text("$root/run.jsonl", r#"{"type":"result","subtype":"success","num_turns":7,"duration_ms":25000}"#)?
+        let report = run_binary(root, ["agent-eval", "parse-run", "run.jsonl"])?
+        assert report.status is .Code(0) && report.stdout.contains("Result: success | duration 25s | turns 7") && report.stderr == ""
+    }
+}
+
+test "release helpers operate on local changelog and upgrade stays offline" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = "${tmp.path()}/project"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text("$root/CHANGELOG.md", "# Log\n\n## [Unreleased]\n\n- one\n  continued\n")?
+        let prep = run_binary(root, ["prepare-release", "1.2.3"])?
+        assert prep.status is .Code(0) && prep.stderr == "" && prep.stdout.starts_with("prepare-release: 1.2.3")
+        let notes = run_binary(root, ["extract-release-notes", "1.2.3"])?
+        assert notes.status is .Code(0) && notes.stderr == "" && notes.stdout.contains("- one continued\n")
+        let missing = run_binary(root, ["extract-release-notes"])?
+        assert missing.status is .Code(1) && missing.stdout == "" && missing.stderr.starts_with("error: usage:")
+        let pinned = run_binary(root, ["upgrade", "--check", "1.2.3"])?
+        assert pinned.status is .Code(0) && pinned.stderr == "" && pinned.stdout.contains("target v1.2.3")
+        let offline = run_binary(root, ["upgrade", "--check"])?
+        assert offline.status is .Code(1) && offline.stdout == "" && offline.stderr == "Error: No verified BloodCodeGraph release source available.\n"
+    }
+}
+
+test "project query transport and installer routes reach their handlers without a live daemon" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = "${tmp.path()}/project"
+        std.sys.Fs.make_dir_all(root)?
+        for name in ["index", "sync", "watch", "status", "affected"] {
+            let args: Vec<str> = [name.clone()]
+            if name == "index" { args.push("-v") }
+            let out = run_binary(root, args)?
+            assert out.status is .Code(1) && out.stdout == "" && out.stderr.contains("not initialized")
+        }
+        for name in ["query", "node", "explore", "callers", "callees", "impact"] {
+            let out = run_binary(root, [name.clone()])?
+            let operand = match name { "query" => "search", "node" => "name", "explore" => "query", _ => "symbol" }
+            assert out.status is .Code(1) && out.stderr == "error: missing required <$operand> argument\n"
+        }
+        let files = run_binary(root, ["files"])?
+        assert files.status is .Code(0) && files.stdout.contains("isn't indexed")
+        let unlock = run_binary(root, ["unlock"])?
+        assert unlock.status is .Code(0) && unlock.stdout.contains("No lock file found")
+        let uninit = run_binary(root, ["uninit"])?
+        assert uninit.status is .Code(1) && uninit.stderr.contains("requires -f/--force")
+        let serve = run_binary(root, ["serve", "--mcp", "--no-watch"])?
+        assert serve.status is .Code(0) && serve.stdout == "" && serve.stderr == ""
+        for name in ["install", "uninstall"] {
+            let preview = run_binary(root, [name.clone()])?
+            assert preview.status is .Code(0) && preview.stdout.contains("Blood ${name}er is non-interactive")
+        }
+        assert !std.sys.Fs.exists("$root/.bloodcodegraph")?
+        assert run_binary(root, ["init"])?.status is .Code(0)
+        assert std.sys.Fs.exists("$root/.bloodcodegraph/bloodcodegraph.db")?
+    }
+}
