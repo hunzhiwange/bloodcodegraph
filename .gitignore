@@ -1,16 +1,45 @@
+# macOS
+.DS_Store
+._*
+.AppleDouble
+.LSOverride
+.localized
+__MACOSX/
+.Spotlight-V100/
+.Trashes/
+.fseventsd/
+.TemporaryItems/
+
+# Blood workspace and build outputs
 .blood/
+.blood-db/
+/.toolchain/
+/target/
+/bloodcodegraph
+/bcgprep
+
+# Native libraries, objects and debug symbols
+*.o
+*.obj
+*.a
+*.dylib
+*.so
+*.so.*
+*.dSYM/
 *.exe
 *.dll
 *.pdb
 *.lib
 *.exp
-*.o
-*.obj
-/bloodcodegraph
-/bcgprep
-/target/
+
+# LLVM profiling data
+*.profraw
+*.profdata
+
+# Restored packages and generated grammars
 /pkg/
-/.toolchain/
+/src/native/grammars/
+
+# Local indexes
 .bloodcodegraph/
 .rustcodegraph/
-/src/native/grammars/
