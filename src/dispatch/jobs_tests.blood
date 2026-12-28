@@ -1,0 +1,196 @@
+namespace bloodcodegraph.dispatch
+
+priv fn job_fixture(db: bloodcodegraph.db.Connection, root: str, path: str, source: str)
+    needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { std.sys.IoError, bloodcodegraph.db.SqlError } {
+    std.sys.Fs.make_dir_all("$root/${std.path.parent(path) ?? ""}")?
+    std.sys.write_text("$root/$path", source)?
+    let result = if path.ends_with(".py") { bloodcodegraph.extract.extract_python(path, source) }
+        else { bloodcodegraph.extract.extract_ruby(path, source) }
+    assert result.errors.is_empty()
+    db.replace_file_nodes(bloodcodegraph.model.FileRecord { path: path.clone(), content_hash: source.clone(),
+        language: result.nodes[0].language, size: source.len(), modified_at: 1, indexed_at: 1,
+        node_count: result.nodes.len() }, .None, result.nodes)?
+}
+
+test "Celery resolves relative and namespace aliases once per caller and drops removed decorators" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let db = bloodcodegraph.db.open_graph(tmp.path(), "")?
+        defer db.close()
+        job_fixture(db, tmp.path(), "pkg/tasks.py", "@app.shared_task(\n bind=True)\ndef work(): pass\ndef plain(): pass")?
+        job_fixture(db, tmp.path(), "pkg/send.py", r#"from .tasks import (
+ work as selected, plain,
+)
+import pkg.tasks as jobs
+def send():
+ selected.delay()
+ selected.apply_async()
+def later(): jobs.work.apply_async()
+def shadow(selected): selected.delay()
+def other(): plain.delay()
+def text(): return "selected.delay()"
+"#)?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(tmp.path(),
+            bloodcodegraph.db.open_sqlite("${tmp.path()}/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let calls = celery_dispatch_edges(mut ctx)?
+        assert calls.len() == 2
+        for call in calls {
+            assert call.target == ctx.get_nodes_by_name("work")?[0].id
+            assert call.kind == .Calls && call.provenance == .Some(.Heuristic) && call.column.is_none()
+        }
+        assert calls[0].source == ctx.get_nodes_by_name("send")?[0].id && calls[0].line == .Some(6)
+        assert calls[0].metadata_key() == .Some(r#"{"registeredAt":"pkg/send.py:6","synthesizedBy":"celery-dispatch","via":"selected"}"#)
+        assert calls[1].source == ctx.get_nodes_by_name("later")?[0].id && calls[1].line == .Some(8)
+        assert calls[1].metadata_key() == .Some(r#"{"registeredAt":"pkg/send.py:8","synthesizedBy":"celery-dispatch","via":"jobs.work"}"#)
+        job_fixture(db, tmp.path(), "pkg/tasks.py", "# @task\n\ndef work(): pass\ndef plain(): pass")?
+        ctx.clear_caches()
+        assert celery_dispatch_edges(mut ctx)?.is_empty()
+    }
+}
+
+test "Celery requires unambiguous lexical bindings and excludes dynamic decorators" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let db = bloodcodegraph.db.open_graph(tmp.path(), "")?
+        defer db.close()
+        job_fixture(db, tmp.path(), "tasks.py", "@task\ndef work(): work.delay()\n@factory().task\ndef fake(): pass\ndef local():\n fake.delay()\n work.delay()")?
+        job_fixture(db, tmp.path(), "foreign.py", "def foreign(): work.delay()")?
+        job_fixture(db, tmp.path(), "assigned.py", "from tasks import work\nwork = obj()\ndef assigned(): work.delay()")?
+        job_fixture(db, tmp.path(), "nested.py", "from tasks import work\ndef nested():\n def work(): pass\n work.delay()")?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(tmp.path(),
+            bloodcodegraph.db.open_sqlite("${tmp.path()}/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let calls = celery_dispatch_edges(mut ctx)?
+        assert calls.len() == 1 && calls[0].source == ctx.get_nodes_by_name("local")?[0].id
+        assert calls[0].target == ctx.get_nodes_by_qualified_name("tasks.py::work")?[0].id
+    }
+}
+
+test "Sidekiq binds instance perform by application and constant, withdrawing registration on edit" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let db = bloodcodegraph.db.open_graph(tmp.path(), "")?
+        defer db.close()
+        let worker = "module Mail\n class Notify\n  include Sidekiq::Job\n  def perform(id)\n  end\n end\nend\n"
+        job_fixture(db, tmp.path(), "a/app/jobs/mail.rb", worker)?
+        job_fixture(db, tmp.path(), "b/app/jobs/mail.rb", worker)?
+        job_fixture(db, tmp.path(), "a/app/jobs/other.rb", worker.replace("Mail", "Other").replace("::Job", "::Worker"))?
+        job_fixture(db, tmp.path(), "a/app/send.rb", r#"def enqueue
+ Mail::Notify.perform_async(1)
+ Mail::Notify.perform_in(60)
+ Notify.perform_async
+end
+module Local
+ def relative
+  Mail::Notify.perform_at(123)
+ end
+ def absolute
+  ::Mail::Notify.perform_in(60)
+ end
+end
+def later
+ Mail::Notify.perform_at(123)
+end"#)?
+        job_fixture(db, tmp.path(), "c/app/send.rb", "def foreign\n Mail::Notify.perform_async\nend")?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(tmp.path(),
+            bloodcodegraph.db.open_sqlite("${tmp.path()}/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let calls = sidekiq_dispatch_edges(mut ctx)?
+        assert calls.len() == 3
+        for call in calls {
+            assert ctx.get_node_by_id(call.target)? is .Some(target) && target.file_path == "a/app/jobs/mail.rb" &&
+                target.qualified_name == "mail.rb::Mail::Notify::perform"
+            assert call.kind == .Calls && call.provenance == .Some(.Heuristic)
+        }
+        assert calls[0].source == ctx.get_nodes_by_name("enqueue")?[0].id
+        assert calls[0].line == .Some(2) && calls[0].column == .Some(1)
+        assert calls[0].metadata_key() == .Some(r#"{"registeredAt":"a/app/send.rb:2","synthesizedBy":"sidekiq-dispatch","via":"Mail::Notify"}"#)
+        assert calls[1].source == ctx.get_nodes_by_name("absolute")?[0].id && calls[1].column == .Some(2)
+        assert calls[2].source == ctx.get_nodes_by_name("later")?[0].id
+        job_fixture(db, tmp.path(), "a/app/jobs/mail.rb", worker.replace("include", "# include"))?
+        ctx.clear_caches()
+        let remaining = sidekiq_dispatch_edges(mut ctx)?
+        assert remaining.len() == 1 && remaining[0].line == .Some(4)
+        assert remaining[0].target == ctx.get_nodes_by_qualified_name("other.rb::Other::Notify::perform")?[0].id
+        db.delete_file("a/app/jobs/other.rb")?
+        ctx.clear_caches()
+        assert sidekiq_dispatch_edges(mut ctx)?.is_empty()
+    }
+}
+
+test "Sidekiq ignores nested or singleton perform, dynamic receivers, assignments and text" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let db = bloodcodegraph.db.open_graph(tmp.path(), "")?
+        defer db.close()
+        job_fixture(db, tmp.path(), "workers.rb", r#"class Plain
+ # include Sidekiq::Job
+ def perform
+ end
+end
+class Outer
+ include Sidekiq::Job
+ class Inner
+  def perform
+  end
+ end
+end
+class Singleton
+ include Sidekiq::Worker
+ def self.perform
+ end
+end
+class Valid
+ include ::Sidekiq::Worker
+ def perform
+ end
+end"#)?
+        job_fixture(db, tmp.path(), "send.rb", r#"def send(worker)
+ Plain.perform_async
+ Outer.perform_async
+ Singleton.perform_async
+ worker.perform_async
+ Object.const_get('Valid').perform_async
+ # Valid.perform_async
+ 'Valid.perform_async'
+end"#)?
+        job_fixture(db, tmp.path(), "shadow.rb", "Valid = factory\ndef hidden\n Valid.perform_async\nend")?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(tmp.path(),
+            bloodcodegraph.db.open_sqlite("${tmp.path()}/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        assert sidekiq_dispatch_edges(mut ctx)?.is_empty()
+        job_fixture(db, tmp.path(), "shadow.rb", "def visible\n Valid.perform_async\nend")?
+        ctx.clear_caches()
+        let calls = sidekiq_dispatch_edges(mut ctx)?
+        assert calls.len() == 1 && calls[0].source == ctx.get_nodes_by_name("visible")?[0].id
+        assert calls[0].target == ctx.get_nodes_by_qualified_name("workers.rb::Valid::perform")?[0].id
+    }
+}
+
+test "Celery caps unique pairs per file and rejects ambiguous module paths" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let db = bloodcodegraph.db.open_graph(tmp.path(), "")?
+        defer db.close()
+        job_fixture(db, tmp.path(), "tasks.py", "@shared_task\ndef work(): pass")?
+        let source = "from tasks import work\n"
+        for i in 0..81 { source.push("def send$i(): work.delay(); work.delay()\n") }
+        job_fixture(db, tmp.path(), "send.py", source)?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(tmp.path(),
+            bloodcodegraph.db.open_sqlite("${tmp.path()}/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let calls = celery_dispatch_edges(mut ctx)?
+        assert calls.len() == 80
+        assert calls[79].source == ctx.get_nodes_by_name("send79")?[0].id && calls[79].line == .Some(81)
+        job_fixture(db, tmp.path(), "tasks/__init__.py", "def work(): pass")?
+        ctx.clear_caches()
+        assert celery_dispatch_edges(mut ctx)?.is_empty()
+    }
+}

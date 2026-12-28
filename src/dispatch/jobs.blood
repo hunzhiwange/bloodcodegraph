@@ -1,0 +1,350 @@
+namespace bloodcodegraph.dispatch
+
+priv fn job_field(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node, key: str)
+    -> str needs { bloodcodegraph.syntax.TreeSitter } {
+    let child = tree.field(node, key) ?? return ""
+    tree.text(child)
+}
+
+priv fn job_nodes(tree: bloodcodegraph.syntax.Tree, root: bloodcodegraph.syntax.Node, kinds: Vec<str>)
+    -> Vec<bloodcodegraph.syntax.Node> needs { bloodcodegraph.syntax.TreeSitter } {
+    let stack: Vec<bloodcodegraph.syntax.Node> = [root]
+    let out: Vec<bloodcodegraph.syntax.Node> = []
+    while !stack.is_empty() {
+        let node = stack.pop() ?? break
+        if kinds.contains(tree.kind(node)) { out.push(node) }
+        let i = tree.named_child_count(node)
+        while i > 0 {
+            i -= 1
+            if tree.named_child(node, i) is .Some(child) { stack.push(child) }
+        }
+    }
+    move out
+}
+
+priv fn job_symbol(nodes: Vec<bloodcodegraph.model.Node>, file: str, pos: bloodcodegraph.syntax.NodeRange,
+    kind: bloodcodegraph.model.NodeKind, name: str) -> Option<bloodcodegraph.model.Node> {
+    let found: Option<bloodcodegraph.model.Node> = .None
+    let lang: bloodcodegraph.model.Language = if kind == .Function { .Python } else { .Ruby }
+    for n in nodes {
+        if n.file_path != file || n.language != lang || n.kind != kind || n.start_line != pos.start_row.to_u64() + 1 { continue }
+        if !name.is_empty() && n.name != name { continue }
+        if lang == .Ruby && n.start_column != pos.start_column.to_u64() { continue }
+        if found.is_some() { return .None }
+        found = .Some(n.clone())
+    }
+    move found
+}
+
+// A second registration permanently marks this lookup ambiguous for this scan.
+priv fn job_register(mut registry: Map<str, str>, key: str, id: str) {
+    if (try registry.get(key)) is .Ok(_) { registry.insert(key.clone(), "") }
+    else { registry.insert(key.clone(), id.clone()) }
+}
+
+priv fn celery_decorated(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    -> bool needs { bloodcodegraph.syntax.TreeSitter } {
+    for i in 0..tree.named_child_count(node) {
+        let decorator = tree.named_child(node, i) ?? continue
+        if tree.kind(decorator) != "decorator" { continue }
+        let expr = tree.named_child(decorator, 0) ?? continue
+        if tree.kind(expr) == "call" { expr = tree.field(expr, "function") ?? continue }
+        let name = if tree.kind(expr) == "identifier" { tree.text(expr) } else { job_field(tree, expr, "attribute") }
+        if name != "task" && name != "shared_task" { continue }
+        while tree.kind(expr) == "attribute" { expr = tree.field(expr, "object") ?? return false }
+        if tree.kind(expr) == "identifier" { return true }
+    }
+    false
+}
+
+priv fn celery_register(tree: bloodcodegraph.syntax.Tree, file: str, nodes: Vec<bloodcodegraph.model.Node>,
+    mut registry: Map<str, str>) needs { bloodcodegraph.syntax.TreeSitter } {
+    for node in job_nodes(tree, tree.root(), ["decorated_definition"]) {
+        if tree.has_error(node) || !celery_decorated(tree, node) { continue }
+        let def = tree.field(node, "definition") ?? continue
+        if tree.kind(def) != "function_definition" { continue }
+        let name = job_field(tree, def, "name")
+        let task = job_symbol(nodes, file, tree.range(def), .Function, name) ?? continue
+        if task.start_column == 0 { job_register(mut registry, "$file:$name", task.id) }
+    }
+}
+
+priv fn sidekiq_root(file: str) -> str {
+    if file.starts_with("app/") { return "" }
+    let cut = file.find("/app/") ?? std.text.rfind(file, "/") ?? 0
+    file[0..cut].clone()
+}
+
+priv fn sidekiq_include(tree: bloodcodegraph.syntax.Tree, call: bloodcodegraph.syntax.Node)
+    -> bool needs { bloodcodegraph.syntax.TreeSitter } {
+    if tree.field(call, "receiver").is_some() || job_field(tree, call, "method") != "include" { return false }
+    let args = tree.field(call, "arguments") ?? return false
+    for i in 0..tree.named_child_count(args) {
+        let arg = tree.named_child(args, i) ?? continue
+        if tree.kind(arg) != "scope_resolution" { continue }
+        match tree.text(arg).replace(" ", "") {
+            "Sidekiq::Job" | "Sidekiq::Worker" | "::Sidekiq::Job" | "::Sidekiq::Worker" => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn sidekiq_register(tree: bloodcodegraph.syntax.Tree, file: str, nodes: Vec<bloodcodegraph.model.Node>,
+    mut registry: Map<str, str>) needs { bloodcodegraph.syntax.TreeSitter } {
+    let app = sidekiq_root(file)
+    for cls in job_nodes(tree, tree.root(), ["class"]) {
+        if tree.has_error(cls) { continue }
+        let body = tree.field(cls, "body") ?? continue
+        let included = false
+        let methods: Vec<bloodcodegraph.syntax.Node> = []
+        for i in 0..tree.named_child_count(body) {
+            let child = tree.named_child(body, i) ?? continue
+            let kind = tree.kind(child)
+            if kind == "call" && sidekiq_include(tree, child) { included = true }
+            if kind == "method" && job_field(tree, child, "name") == "perform" { methods.push(child) }
+        }
+        if !included || methods.len() != 1 { continue }
+        let worker = job_symbol(nodes, file, tree.range(cls), .Class, "") ?? continue
+        let target = job_symbol(nodes, file, tree.range(methods[0]), .Method, "perform") ?? continue
+        let full = worker.qualified_name
+        let start = full.find("::") ?? continue
+        job_register(mut registry, "$app:short:${worker.name}", target.id)
+        job_register(mut registry, "$app:full:${full[start + 2..full.len()]}", target.id)
+    }
+}
+
+priv struct JobBinding { priv local: str, priv module: str, priv exported: str, priv whole: bool }
+
+priv fn celery_imports(tree: bloodcodegraph.syntax.Tree) -> Vec<JobBinding> needs { bloodcodegraph.syntax.TreeSitter } {
+    let root = tree.root()
+    let out: Vec<JobBinding> = []
+    for i in 0..tree.named_child_count(root) {
+        let stmt = tree.named_child(root, i) ?? continue
+        let whole = tree.kind(stmt) == "import_statement"
+        if (!whole && tree.kind(stmt) != "import_from_statement") || tree.has_error(stmt) { continue }
+        let module = tree.field(stmt, "module_name")
+        for j in 0..tree.named_child_count(stmt) {
+            let item = tree.named_child(stmt, j) ?? continue
+            if module is .Some(m) && tree.range(m).start_byte == tree.range(item).start_byte { continue }
+            let kind = tree.kind(item)
+            if kind != "aliased_import" && kind != "dotted_name" && kind != "identifier" { continue }
+            let name = if kind == "aliased_import" { job_field(tree, item, "name") } else { tree.text(item) }
+            let alias = job_field(tree, item, "alias")
+            if whole && alias.is_empty() && name.contains(".") { continue }
+            out.push(JobBinding { local: if alias.is_empty() { name.clone() } else { alias.clone() },
+                module: if whole { name.clone() } else { job_field(tree, stmt, "module_name") },
+                exported: name.clone(), whole })
+        }
+    }
+    move out
+}
+
+priv fn celery_module(file: str, module: str, files: Set<str>) -> Option<str> {
+    let base = ""
+    let dots: u64 = 0
+    if module.starts_with(".") {
+        base = file.clone()
+        while dots < module.len() && module.byte(dots) == '.' {
+            if base.is_empty() { return .None }
+            let cut = std.text.rfind(base, "/") ?? 0
+            base = base[0..cut].clone()
+            dots += 1
+        }
+        if !base.is_empty() && dots < module.len() { base.push("/") }
+    }
+    base.push(module[dots..module.len()].clone().replace(".", "/"))
+    let direct = "$base.py"
+    let package = "$base/__init__.py"
+    if files.contains(direct) == files.contains(package) { return .None }
+    if files.contains(direct) { .Some(move direct) } else { .Some(move package) }
+}
+
+priv fn job_names(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node, mut names: Set<str>)
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    for id in job_nodes(tree, node, ["identifier"]) { names.insert(tree.text(id)) }
+}
+
+// As upstream, assignments and nested imports invalidate a binding file-wide.
+// Parameters only shadow calls inside the function or lambda.
+priv fn job_shadows(tree: bloodcodegraph.syntax.Tree, python: bool, imports: Vec<JobBinding>)
+    -> Set<str> needs { bloodcodegraph.syntax.TreeSitter } {
+    let names: Set<str> = Set.new()
+    let definitions: Set<str> = Set.new()
+    for binding in imports { definitions.insert(binding.local.clone()) }
+    for node in job_nodes(tree, tree.root(), ["assignment", "augmented_assignment", "named_expression",
+        "for_statement", "for_in_clause", "function_definition", "class_definition", "import_statement", "import_from_statement"]) {
+        let kind = tree.kind(node)
+        if !python {
+            if kind == "assignment" { names.insert(job_field(tree, node, "left")) }
+            continue
+        }
+        if kind == "import_statement" || kind == "import_from_statement" {
+            let parent = tree.parent(node) ?? continue
+            if tree.kind(parent) != "module" { job_names(tree, node, mut names) }
+        } else if kind == "function_definition" || kind == "class_definition" {
+            let name = job_field(tree, node, "name")
+            if definitions.contains(name) || kind == "class_definition" || tree.range(node).start_column != 0 { names.insert(name.clone()) }
+            definitions.insert(name.clone())
+        } else {
+            let left = tree.field(node, "left") ?? tree.field(node, "name") ?? continue
+            job_names(tree, left, mut names)
+        }
+    }
+    move names
+}
+
+priv fn job_scoped(tree: bloodcodegraph.syntax.Tree, call: bloodcodegraph.syntax.Node, base: str, python: bool)
+    -> bool needs { bloodcodegraph.syntax.TreeSitter } {
+    let node = call
+    loop {
+        node = tree.parent(node) ?? return false
+        let kind = tree.kind(node)
+        if !python && (kind == "module" || kind == "class") { return true }
+        if python && (kind == "function_definition" || kind == "lambda") {
+            let params = tree.field(node, "parameters") ?? continue
+            for id in job_nodes(tree, params, ["identifier"]) {
+                if tree.text(id) == base { return true }
+            }
+        }
+    }
+}
+
+priv struct JobLookup { priv key: str, priv via: str }
+
+priv fn celery_lookup(tree: bloodcodegraph.syntax.Tree, call: bloodcodegraph.syntax.Node, file: str,
+    files: Set<str>, imports: Vec<JobBinding>, shadows: Set<str>) -> Option<JobLookup> needs { bloodcodegraph.syntax.TreeSitter } {
+    let callee = tree.field(call, "function") ?? return .None
+    if tree.kind(callee) != "attribute" { return .None }
+    let method = job_field(tree, callee, "attribute")
+    if method != "delay" && method != "apply_async" { return .None }
+    let receiver = tree.field(callee, "object") ?? return .None
+    let member = tree.kind(receiver) == "attribute"
+    let obj = receiver
+    if member { obj = tree.field(receiver, "object") ?? return .None }
+    if tree.kind(obj) != "identifier" { return .None }
+    let base = tree.text(obj)
+    if shadows.contains(base) || job_scoped(tree, call, base, true) { return .None }
+    let key = ""
+    for binding in imports {
+        if binding.local != base { continue }
+        if !key.is_empty() || binding.whole != member { return .None }
+        let path = celery_module(file, binding.module, files) ?? return .None
+        let name = if member { job_field(tree, receiver, "attribute") } else { binding.exported.clone() }
+        key = "$path:$name"
+    }
+    if key.is_empty() {
+        if member { return .None }
+        key = "$file:$base"
+    }
+    .Some(JobLookup { key: move key, via: tree.text(receiver) })
+}
+
+priv fn sidekiq_lookup(tree: bloodcodegraph.syntax.Tree, call: bloodcodegraph.syntax.Node, file: str, shadows: Set<str>)
+    -> Option<JobLookup> needs { bloodcodegraph.syntax.TreeSitter } {
+    let method = job_field(tree, call, "method")
+    if method != "perform_async" && method != "perform_in" && method != "perform_at" { return .None }
+    let receiver = tree.field(call, "receiver") ?? return .None
+    let stack: Vec<bloodcodegraph.syntax.Node> = [receiver]
+    while !stack.is_empty() {
+        let part = stack.pop() ?? break
+        if tree.kind(part) == "constant" { continue }
+        if tree.kind(part) != "scope_resolution" { return .None }
+        for i in 0..tree.named_child_count(part) {
+            if tree.named_child(part, i) is .Some(child) { stack.push(child) }
+        }
+    }
+    let via = tree.text(receiver).replace(" ", "")
+    if shadows.contains(via) || (!via.starts_with("::") && job_scoped(tree, call, via, false)) { return .None }
+    let app = sidekiq_root(file)
+    let start: u64 = if via.starts_with("::") { 2 } else { 0 }
+    let key = if via.contains("::") { "$app:full:${via[start..via.len()]}" } else { "$app:short:$via" }
+    .Some(JobLookup { key: move key, via: move via })
+}
+
+priv fn job_caller(nodes: Vec<bloodcodegraph.model.Node>, line: u64, python: bool) -> Option<str> {
+    let best: Option<bloodcodegraph.model.Node> = .None
+    for n in nodes {
+        if (n.kind != .Function && n.kind != .Method) || n.start_line > line || n.end_line < line { continue }
+        if best is .Some(prev) && (prev.start_line > n.start_line ||
+            (!python && prev.start_line == n.start_line && prev.start_column > n.start_column)) { continue }
+        best = .Some(n.clone())
+    }
+    let .Some(caller) = best else { return .None }
+    .Some(caller.id.clone())
+}
+
+priv fn job_edges(mut ctx: bloodcodegraph.resolve.ResolutionContext, python: bool)
+    -> Vec<bloodcodegraph.model.Edge> needs { std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { bloodcodegraph.db.SqlError } {
+    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return [] }
+    defer parser.close()
+    let grammar = if python { "python" } else { "ruby" }
+    let suffix = if python { ".py" } else { ".rb" }
+    let stage = if python { "celery-dispatch" } else { "sidekiq-dispatch" }
+    let registry: Map<str, str> = Map.new()
+    let files: Set<str> = Set.new()
+    let dispatch: Vec<str> = []
+    for file in ctx.get_all_files()? {
+        if !file.ends_with(suffix) { continue }
+        let source = ctx.read_file(file) ?? continue
+        files.insert(file.clone())
+        if python {
+            if source.contains("delay") || source.contains("apply_async") { dispatch.push(file.clone()) }
+            if !source.contains("@") || !source.contains("task") { continue }
+        } else {
+            if source.contains("perform_") { dispatch.push(file.clone()) }
+            if !source.contains("Sidekiq") { continue }
+        }
+        let tree = parser.parse(grammar, source, 0) catch { _ => continue }
+        defer tree.close()
+        let nodes = ctx.get_nodes_in_file(file)?
+        if python { celery_register(tree, file, nodes, mut registry) }
+        else { sidekiq_register(tree, file, nodes, mut registry) }
+    }
+    let out: Vec<bloodcodegraph.model.Edge> = []
+    let lines = SourceLines.new()
+    for file in dispatch {
+        let source = ctx.read_file(file) ?? continue
+        if !lines.load(mut ctx, file) { continue }
+        let tree = parser.parse(grammar, source, 0) catch { _ => continue }
+        defer tree.close()
+        let nodes = ctx.get_nodes_in_file(file)?
+        let imports: Vec<JobBinding> = if python { celery_imports(tree) } else { [] }
+        let shadows = job_shadows(tree, python, imports)
+        let seen: Set<str> = Set.new()
+        for call in job_nodes(tree, tree.root(), ["call"]) {
+            if seen.len() >= 80 { break }
+            if tree.has_error(call) { continue }
+            let lookup = if python { celery_lookup(tree, call, file, files, imports, shadows) }
+                else { sidekiq_lookup(tree, call, file, shadows) }
+            let .Some(hit) = lookup else { continue }
+            let target = registry.get(hit.key) ?? continue
+            if target.is_empty() { continue }
+            let pos = tree.range(call)
+            let line = pos.start_row.to_u64() + 1
+            let caller = job_caller(nodes, line, python) ?? continue
+            let pair = "${caller.len()}:$caller$target"
+            if caller == target || seen.contains(pair) { continue }
+            let meta: Map<str, std.json.Value> = Map.new()
+            meta.insert("via", .Str(hit.via.clone()))
+            let link = edge(caller, target, .Calls, .Some(line), stage, lines.registration_at(pos), meta) ?? continue
+            if !python { link.column = .Some(pos.start_column.to_u64()) }
+            seen.insert(move pair)
+            out.push(move link)
+        }
+    }
+    move out
+}
+
+pub fn celery_dispatch_edges(mut ctx: bloodcodegraph.resolve.ResolutionContext)
+    -> Vec<bloodcodegraph.model.Edge> needs { std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { bloodcodegraph.db.SqlError } {
+    job_edges(mut ctx, true)?
+}
+
+pub fn sidekiq_dispatch_edges(mut ctx: bloodcodegraph.resolve.ResolutionContext)
+    -> Vec<bloodcodegraph.model.Edge> needs { std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { bloodcodegraph.db.SqlError } {
+    job_edges(mut ctx, false)?
+}
