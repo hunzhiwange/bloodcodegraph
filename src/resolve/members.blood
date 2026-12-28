@@ -1,0 +1,236 @@
+namespace bloodcodegraph.resolve
+
+priv fn facade_type(k: bloodcodegraph.model.NodeKind) -> bool {
+    match k {
+        .Class | .Struct | .Enum | .Interface | .Trait | .Protocol | .TypeAlias => true,
+        _ => false,
+    }
+}
+
+priv fn facade_word_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b >= 128
+}
+
+priv fn facade_words(s: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let i: u64 = 0
+    while i < s.len() {
+        if !facade_word_byte(s.byte(i)) { i += 1; continue }
+        let start = i
+        while i < s.len() && facade_word_byte(s.byte(i)) { i += 1 }
+        words.push(s[start..i].clone())
+    }
+    move words
+}
+
+priv fn facade_owner(n: bloodcodegraph.model.Node) -> str {
+    let q = n.qualified_name.replace("::", ".")
+    if facade_type(n.kind) { return q }
+    if !q.ends_with(".${n.name}") { return "" }
+    q[0..q.len() - n.name.len() - 1].clone()
+}
+
+priv fn facade_matches(q: str, suffix: str) -> bool {
+    q == suffix || !suffix.is_empty() && q.ends_with(".$suffix")
+}
+
+priv fn facade_parameter(n: bloodcodegraph.model.Node, code: Vec<str>, name: str) -> bool {
+    if n.kind != .Method && n.kind != .Function { return false }
+    if n.start_line == 0 || n.start_line > code.len() { return false }
+    let header = n.signature ?? code[n.start_line - 1].clone()
+    let open = header.find("(") catch { std.NotFound {} => return false }
+    let end = header.find(")") ?? header.len()
+    if end <= open { return false }
+    for part in header[open + 1..end].clone().split(",") {
+        let lhs = part.split("=")[0].clone().split(":")[0].clone()
+        let words = facade_words(lhs)
+        if !words.is_empty() && words[words.len() - 1] == name { return true }
+    }
+    false
+}
+
+priv fn facade_property_types(mut graph: bloodcodegraph.model.ExtractionResult, mut ix: FacadeIndex, i: u64) {
+    let n = graph.nodes[i].clone()
+    if n.kind != .Field && n.kind != .Property { return }
+    for name in facade_words(n.signature ?? "") {
+        if name == n.name || name.byte(0) < 'A' || name.byte(0) > 'Z' { continue }
+        let targets = ix.names.get(name) ?? continue
+        for j in targets {
+            let t = graph.nodes[j]
+            if facade_type(t.kind) && same_language_family(t.language, n.language) {
+                add_facade(mut graph, mut ix, i, j, .References, n.start_line, n.start_column, "")
+            }
+        }
+    }
+}
+
+priv fn facade_receiver(nodes: Vec<bloodcodegraph.model.Node>, ix: FacadeIndex,
+    n: bloodcodegraph.model.Node, receiver: str) -> str {
+    let owner = facade_owner(n)
+    if receiver == "this" || receiver == "self" || receiver == "Self" { return owner }
+    let field = if receiver.starts_with("this.") { receiver[5..receiver.len()].clone() } else { receiver.clone() }
+    let candidates = ix.names.get(field) ?? return receiver.clone()
+    for i in candidates {
+        let f = nodes[i]
+        if (f.kind == .Property || f.kind == .Field) && facade_owner(f) == owner && f.file_path == n.file_path {
+            for word in facade_words(f.return_type ?? (f.signature ?? "")) {
+                if word != f.name && word.byte(0) >= 'A' && word.byte(0) <= 'Z' { return word.clone() }
+            }
+        }
+    }
+    receiver.clone()
+}
+
+priv fn facade_pick(nodes: Vec<bloodcodegraph.model.Node>, ix: FacadeIndex, from: u64,
+    receiver: str, name: str, kind: bloodcodegraph.model.ReferenceKind) -> Option<u64> {
+    let n = nodes[from]
+    let candidates = ix.names.get(name) ?? return .None
+    let scope = facade_receiver(nodes, ix, n, receiver)
+    let frontier: Vec<str> = [scope.clone()]
+    let visited = Set.new<str>()
+    for depth in 0..6 {
+        let best: Option<u64> = .None
+        let score: u64 = 0
+        let tied = false
+        for i in candidates {
+            let t = nodes[i]
+            if i == from || !same_language_family(n.language, t.language) { continue }
+            let owner = facade_owner(t)
+            if facade_type(t.kind) && owner.ends_with(".${t.name}") {
+                owner = owner[0..owner.len() - t.name.len() - 1].clone()
+            }
+            if !receiver.is_empty() {
+                let matched = false
+                for prefix in frontier {
+                    if !prefix.is_empty() && facade_matches(owner, prefix) { matched = true }
+                }
+                if !matched { continue }
+            }
+            match kind {
+                .Extends | .Implements | .Instantiates | .TypeOf | .Returns => { if !facade_type(t.kind) { continue } },
+                .Calls | .FunctionRef => {
+                    if t.kind != .Function && t.kind != .Method { continue }
+                    if receiver.is_empty() && t.kind == .Method && owner != facade_owner(n) { continue }
+                },
+                .References => {
+                    if !facade_type(t.kind) && t.kind != .Property && t.kind != .Field && t.kind != .Constant { continue }
+                    if receiver.is_empty() && !facade_type(t.kind) && owner != facade_owner(n) { continue }
+                },
+                _ => continue,
+            }
+            let rank: u64 = if n.file_path == t.file_path { 100 } else { 1 + compute_path_proximity(n.file_path, t.file_path) }
+            if rank > score { score = rank; best = .Some(i); tied = false }
+            else if rank == score { tied = true }
+        }
+        if tied { return .None }
+        if best is .Some(_) { return best }
+        if receiver.is_empty() { break }
+        let next: Vec<str> = []
+        for prefix in frontier {
+            let parts = prefix.split(".")
+            let types = ix.names.get(parts[parts.len() - 1]) ?? continue
+            for j in types {
+                let base = nodes[j]
+                if !facade_type(base.kind) || !facade_matches(facade_owner(base), prefix) || visited.contains(base.id) { continue }
+                visited.insert(base.id.clone())
+                let parents = ix.parents.get(base.id) ?? continue
+                for p in parents { next.push(facade_owner(nodes[p])) }
+            }
+        }
+        if next.is_empty() { break }
+        frontier = move next
+    }
+    .None
+}
+
+// Keep byte offsets in the original line. Normalizing :: and -> before
+// calculating the column would shift the fallback copy of a native call.
+priv fn facade_receiver_start(line: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && (line.byte(i - 1) == ' ' || line.byte(i - 1) == 9) { i -= 1 }
+    let end = i
+    while i > 0 {
+        if line.byte(i - 1) == '.' { i -= 1 }
+        else if i >= 2 && (line.byte(i - 2) == 58 && line.byte(i - 1) == 58 || line.byte(i - 2) == 45 && line.byte(i - 1) == 62) { i -= 2 }
+        else { break }
+        while i > 0 && facade_word_byte(line.byte(i - 1)) { i -= 1 }
+    }
+    if i == end { at } else { i }
+}
+
+priv fn facade_before(line: str, at: u64) -> str {
+    let start = facade_receiver_start(line, at)
+    if start == at { return "" }
+    let head = line[start..at].trim().replace("->", ".").replace("::", ".")
+    if head.len() <= 1 { return "?" }
+    head[0..head.len() - 1].clone()
+}
+
+priv fn facade_pending_edge(mut graph: bloodcodegraph.model.ExtractionResult, mut ix: FacadeIndex,
+    from: u64, r: bloodcodegraph.model.UnresolvedReference, code: Vec<str>) {
+    let n = graph.nodes[from].clone()
+    let k = r.reference_kind
+    match n.language {
+        .Arkts | .Terraform | .Solidity | .Vbnet | .Cobol | .Cfml => return,
+        _ => {},
+    }
+    let q = r.reference_name.replace("::", ".").replace("\\", ".").replace("->", ".")
+    if q.starts_with(".") { q = q[1..q.len()].clone() }
+    let parts = q.split(".")
+    let name = parts[parts.len() - 1].clone()
+    if name.is_empty() { return }
+    let receiver = if q == name { "" } else { q[0..q.len() - name.len() - 1].clone() }
+    let line = code[r.line - 1]
+    let col = r.column
+    if n.language == .Php && k == .FunctionRef &&
+        !ix.php_callbacks.contains("${n.file_path}:${r.line}:${r.column}:${r.reference_name}") { return }
+    if k == .Extends || k == .Implements {
+        if !facade_type(n.kind) || !facade_words(line).contains(name) { return }
+    }
+    if k == .Calls || k == .FunctionRef || k == .References {
+        if line.trim().is_empty() || col > line.len() { return }
+        let pos = col
+        let found = false
+        while pos < line.len() {
+            let offset = line[pos..line.len()].clone().find(name) catch { std.NotFound {} => break }
+            pos += offset
+            let end = pos + name.len()
+            if (pos == 0 || !facade_word_byte(line.byte(pos - 1))) &&
+                (end == line.len() || !facade_word_byte(line.byte(end))) &&
+                (k != .Calls || line[end..line.len()].trim().starts_with("(")) {
+                found = true
+                break
+            }
+            pos = end
+        }
+        if !found {
+            if n.language != .Php || k != .FunctionRef { return }
+        } else {
+            if k == .FunctionRef && line[pos + name.len()..line.len()].trim().starts_with("(") { return }
+            if receiver.is_empty() { receiver = facade_before(line, pos) }
+            if k == .Calls {
+                col = if q != name { r.column } else { facade_receiver_start(line, pos) }
+            } else if k != .FunctionRef || col == 0 { col = pos }
+        }
+        if receiver.is_empty() {
+            if k == .Calls && same_language_family(n.language, .JavaScript) { return }
+            if facade_parameter(n, code, name) { return }
+        } else if facade_parameter(n, code, receiver) { return }
+    }
+    let target = facade_pick(graph.nodes, ix, from, receiver, name, k) ?? return
+    if k == .FunctionRef && graph.nodes[target].start_line == r.line &&
+        graph.nodes[target].file_path == n.file_path && n.kind == .File { return }
+    if k == .Calls && n.language == .Rust {
+        let sig = graph.nodes[target].signature ?? ""
+        let params = sig.split(")")[0].trim()
+        if params == "(&self" || params == "(&mut self" || params == "(self" || params == "(mut self" {
+            let tail = line[col..line.len()].clone()
+            let open = tail.find("(") ?? return
+            if !tail[open + 1..tail.len()].trim().starts_with(")") { return }
+        }
+    }
+    let tag = if k == .FunctionRef { "fnRef" } else { "" }
+    let kind: bloodcodegraph.model.EdgeKind = if k == .FunctionRef { .References }
+        else { bloodcodegraph.model.EdgeKind.from_storage(k.key()) }
+    add_facade(mut graph, mut ix, from, target, kind, r.line, col, tag)
+}

@@ -1,0 +1,108 @@
+namespace bloodcodegraph.resolve
+
+priv fn facade_values(nodes: Vec<bloodcodegraph.model.Node>, file: Vec<u64>, code: Vec<str>) -> Map<str, u64> {
+    let targets = Map.new<str, u64>()
+    let ambiguous = Set.new<str>()
+    for i in file {
+        let n = nodes[i]
+        if n.kind != .Constant && n.kind != .Variable || n.name.len() < 3 { continue }
+        let distinctive = false
+        for b in std.bytes.of_str(n.name) {
+            if b == '_' || b >= 'A' && b <= 'Z' { distinctive = true }
+        }
+        if !distinctive || n.start_line == 0 || n.start_line > code.len() { continue }
+        if targets.contains(n.name) { ambiguous.insert(n.name.clone()) }
+        for j in file {
+            let owner = nodes[j]
+            if owner.start_line == 0 || owner.start_line > n.start_line || owner.end_line < n.start_line { continue }
+            if owner.kind == .Function || owner.kind == .Method { ambiguous.insert(n.name.clone()) }
+            if facade_type(owner.kind) && (n.language == .Swift || n.language == .Kotlin || n.language == .Scala) &&
+                n.is_static != .Some(true) && !code[owner.start_line - 1].contains("object ") &&
+                !code[n.start_line - 1].contains("static ") { ambiguous.insert(n.name.clone()) }
+        }
+        targets.insert(n.name.clone(), i)
+    }
+    // A local declaration may have been omitted by the native extractor.
+    for row in 0..code.len() {
+        let words = facade_words(code[row])
+        for j in 1..words.len() {
+            let name = words[j]
+            let i = targets.get(name) ?? continue
+            if nodes[i].start_line == row + 1 { continue }
+            match words[j - 1] {
+                "const" | "let" | "var" | "val" | "static" | "final" | "int" | "long" | "string" | "String" =>
+                    { ambiguous.insert(name.clone()) },
+                _ => {},
+            }
+        }
+        if code[row].contains(":=") {
+            let lhs = facade_words(code[row].split(":=")[0])
+            if !lhs.is_empty() { ambiguous.insert(lhs[lhs.len() - 1].clone()) }
+        }
+    }
+    for name in ambiguous.items_view() { let _ = targets.remove(name) }
+    move targets
+}
+
+priv fn facade_reads(mut graph: bloodcodegraph.model.ExtractionResult, mut ix: FacadeIndex,
+    file: Vec<u64>, code: Vec<str>, value_refs: bool) {
+    let values = if value_refs { facade_values(graph.nodes, file, code) } else { Map.new<str, u64>() }
+    // One physical line can cross several lexical scopes. Resolve ownership
+    // at the token column, preferring the innermost enclosing callable.
+    let readers = Map.new<str, Vec<u64>>()
+    for i in file {
+        let n = graph.nodes[i]
+        if n.kind != .Method && n.kind != .Function || n.start_line == 0 || n.start_line > code.len() { continue }
+        for row in n.start_line..=std.num.min(n.end_line, code.len()) {
+            facade_bucket(mut readers, "$row", i)
+        }
+    }
+    for i in file {
+        let reader = graph.nodes[i].clone()
+        if reader.kind != .Method && reader.kind != .Function { continue }
+        let seen = Set.new<str>()
+        if reader.start_line == 0 || reader.start_line > code.len() { continue }
+        for row in reader.start_line..=std.num.min(reader.end_line, code.len()) {
+            let s = code[row - 1]
+            let owners = readers.get("$row") ?? continue
+            let pos: u64 = 0
+            while pos < s.len() {
+                if !facade_word_byte(s.byte(pos)) { pos += 1; continue }
+                let start = pos
+                while pos < s.len() && facade_word_byte(s.byte(pos)) { pos += 1 }
+                let name = s[start..pos].clone()
+                if !ix.names.contains(name) || s[pos..s.len()].trim().starts_with("(") { continue }
+                if row == reader.start_line && start < reader.start_column ||
+                    row == reader.end_line && reader.end_column > 0 && start >= reader.end_column { continue }
+                let nested = false
+                for j in owners {
+                    let child = graph.nodes[j]
+                    if child.start_line < reader.start_line || child.end_line > reader.end_line ||
+                        row == child.start_line && start < child.start_column ||
+                        row == child.end_line && child.end_column > 0 && start >= child.end_column { continue }
+                    if child.start_line > reader.start_line || child.end_line < reader.end_line ||
+                        child.start_column > reader.start_column { nested = true; break }
+                }
+                if nested { continue }
+                let receiver = facade_before(s, start)
+                if receiver.is_empty() {
+                    let target = values.get(name) ?? continue
+                    if facade_parameter(reader, code, name) || seen.contains(name) { continue }
+                    seen.insert(name.clone())
+                    add_facade(mut graph, mut ix, i, target, .References, row, start, "valueRef")
+                    continue
+                }
+                if facade_parameter(reader, code, receiver) { continue }
+                let field = facade_pick(graph.nodes, ix, i, receiver, name, .References)
+                if field is .Some(j) {
+                    if !facade_type(graph.nodes[j].kind) {
+                        add_facade(mut graph, mut ix, i, j, .References, row, start, "")
+                    }
+                } else {
+                    let method = facade_pick(graph.nodes, ix, i, receiver, name, .FunctionRef) ?? continue
+                    add_facade(mut graph, mut ix, i, method, .References, row, start, "fnRef")
+                }
+            }
+        }
+    }
+}

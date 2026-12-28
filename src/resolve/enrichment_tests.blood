@@ -1,0 +1,153 @@
+namespace bloodcodegraph.resolve
+
+priv fn enrich_sample(mut r: bloodcodegraph.model.ExtractionResult, code: str) {
+    let sources: Map<str, str> = Map.new()
+    sources.insert(r.nodes[0].file_path.clone(), code.clone())
+    enrich_facade(mut r, sources, true)
+}
+
+test "static property type and callback retain native identities and byte positions" {
+    let code = "class Item {}\nclass Box {\n static current: Item;\n static fire() {}\n}\nfunction useIt() {\n consume(Box.current);\n register(Box.fire);\n other.fire(); // Box.fire()\n}"
+    let r = bloodcodegraph.extract.extract_fallback("a.ts", code, .TypeScript, 1)
+    assert r.nodes.len() == 6 && r.edges.len() == 5
+    r.nodes[5].id = "native-use"
+    r.edges[4].target = "native-use"
+    r.unresolved_references = []
+    r.edges.push(bloodcodegraph.model.Edge {source: "native-use", target: r.nodes[3].id.clone(),
+        kind: .References, line: .Some(7), column: .Some(13), provenance: .Some(.TreeSitter)})
+    let before = std.json.encode(r.edges[5])
+    for i in 0..2 { enrich_sample(mut r, code) }
+    assert std.json.encode(r.edges[5]) == before && r.edges.len() == 8
+    assert r.edges[6].source == r.nodes[3].id && r.edges[6].target == r.nodes[1].id
+    assert r.edges[6].kind == .References && r.edges[6].line == .Some(3)
+    assert r.edges[7].source == "native-use" && r.edges[7].target == r.nodes[4].id
+    assert r.edges[7].line == .Some(8) && r.edges[7].column == .Some(14)
+    assert std.json.encode(r.edges[7]).contains("\"fnRef\":true")
+}
+
+test "inherited Ruby hook uses the actual superclass even across files" {
+    let code = "class Child < Parent\n before_action :check\n # before_action :unused\nend"
+    let r = bloodcodegraph.extract.extract_fallback("child.rb", code, .Ruby, 0)
+    let parent = bloodcodegraph.extract.extract_fallback("parent.rb", "class Parent\n def check\n end\nend\nclass Other\n def check\n end\nend", .Ruby, 0)
+    for n in parent.nodes { r.nodes.push(n.clone()) }
+    enrich_sample(mut r, code)
+    assert r.edges.len() == 3 && r.edges[1].kind == .Extends
+    assert r.edges[1].target == parent.nodes[1].id && r.edges[1].line == .Some(1)
+    assert r.edges[2].source == r.nodes[1].id && r.edges[2].target == parent.nodes[2].id
+    assert r.edges[2].line == .Some(2) && std.json.encode(r.edges[2]).contains("\"fnRef\":true")
+}
+
+test "PHP callback strings require callable context" {
+    let code = "function apply_it() {}\nfunction run() {\n array_map('apply_it', $$xs);\n echo 'apply_it';\n // array_map('apply_it', $$xs);\n}"
+    let r = bloodcodegraph.extract.extract_fallback("a.php", code, .Php, 0)
+    enrich_sample(mut r, code)
+    assert r.edges.len() == 3 && r.edges[2].source == r.nodes[2].id
+    assert r.edges[2].target == r.nodes[1].id && r.edges[2].line == .Some(3)
+    assert std.json.encode(r.edges[2]).contains("\"fnRef\":true")
+}
+
+test "typed field calls ignore unrelated receivers and parameters" {
+    let code = "class Worker {\n run() {}\n}\nclass Controller {\n worker: Worker;\n start() {\n  this.worker.run();\n  other.run();\n }\n stop(worker: Other) {\n  worker.run();\n }\n}"
+    let r = bloodcodegraph.extract.extract_fallback("c.ts", code, .TypeScript, 0)
+    enrich_sample(mut r, code)
+    assert r.edges.len() == 9
+    assert r.edges[7].kind == .Calls && r.edges[7].line == .Some(7) && r.edges[7].column == .Some(2)
+    assert r.edges[7].source == r.nodes[5].id && r.edges[7].target == r.nodes[2].id
+    assert r.edges[8].source == r.nodes[5].id && r.edges[8].target == r.nodes[4].id
+    assert r.edges[8].kind == .References && r.edges[8].line == .Some(7) && r.edges[8].column == .Some(7)
+}
+
+test "distinctive values and callbacks respect shadowing and masked text" {
+    let code = "const MAX_RETRIES = 3;\nfunction done() {}\nfunction retry() {\n register(done);\n return MAX_RETRIES;\n}\nfunction skip(done, MAX_RETRIES) {\n register(done);\n return MAX_RETRIES;\n}\nfunction noise() {\n // register(done);\n return 'MAX_RETRIES';\n}"
+    let r = bloodcodegraph.extract.extract_fallback("c.ts", code, .TypeScript, 0)
+    enrich_sample(mut r, code)
+    assert r.edges.len() == 7
+    assert r.edges[5].source == r.nodes[3].id && r.edges[5].target == r.nodes[2].id
+    assert r.edges[5].line == .Some(4) && std.json.encode(r.edges[5]).contains("\"fnRef\":true")
+    assert r.edges[6].source == r.nodes[3].id && r.edges[6].target == r.nodes[1].id
+    assert r.edges[6].line == .Some(5) && std.json.encode(r.edges[6]).contains("\"valueRef\":true")
+    let shadow = "$code\nfunction local() { const MAX_RETRIES = 2; }"
+    let other = bloodcodegraph.extract.extract_fallback("c.ts", shadow, .TypeScript, 0)
+    enrich_sample(mut other, shadow)
+    for e in other.edges { assert !std.json.encode(e).contains("valueRef") }
+}
+
+test "native queue survives enrichment and two calls on one line stay distinct" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let code = "class Service {\n static run() {}\n}\nfunction call() {\n Service.run(); Service.run();\n}"
+        let r = bloodcodegraph.extract.extract_native("n.ts", code, .TypeScript)
+        let queue = std.json.encode(r.unresolved_references)
+        let before = r.edges.len()
+        enrich_sample(mut r, code)
+        assert std.json.encode(r.unresolved_references) == queue
+        assert r.edges.len() == before + 2
+        assert r.edges[before].kind == .Calls && r.edges[before].column == .Some(1)
+        assert r.edges[before + 1].kind == .Calls && r.edges[before + 1].column == .Some(16)
+        assert r.edges[before].source == r.nodes[3].id && r.edges[before + 1].target == r.nodes[2].id
+    }
+}
+
+test "static reads are qualified and disabled value references stay disabled" {
+    let code = "const LIMIT = 4;\nclass Settings {\n static current: number;\n}\nfunction useIt() {\n consume(Settings.current);\n consume(Unrelated.current);\n return LIMIT;\n}"
+    let r = bloodcodegraph.extract.extract_fallback("s.ts", code, .TypeScript, 0)
+    let sources = Map.new<str, str>()
+    sources.insert("s.ts", code.clone())
+    enrich_facade(mut r, sources, false)
+    assert r.edges.len() == 5
+    assert r.edges[4].source == r.nodes[4].id && r.edges[4].target == r.nodes[3].id
+    assert r.edges[4].kind == .References && r.edges[4].line == .Some(6) && r.edges[4].column == .Some(18)
+}
+
+test "queued callback in a comment or declaration cannot create an edge" {
+    let code = "function cb() {}\nfunction useIt(cb) {\n // register(cb);\n}\nfunction plain() {\n /* register(cb); */\n}"
+    let r = bloodcodegraph.extract.extract_fallback("s.ts", code, .TypeScript, 0)
+    for row in [2u64, 3u64, 6u64] {
+        let index: u64 = if row == 6 { 3 } else { 2 }
+        r.unresolved_references.push(bloodcodegraph.model.UnresolvedReference {
+            from_node_id: r.nodes[index].id.clone(), reference_name: "cb", reference_kind: .FunctionRef, line: row, column: 0
+        })
+    }
+    enrich_sample(mut r, code)
+    assert r.edges.len() == 3
+}
+
+test "nested function owns its reads and the original native edge wins" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let code = "const MAX_RETRIES = 4;\nfunction outer() {\n function inner() {\n  return MAX_RETRIES;\n }\n}"
+        let r = bloodcodegraph.extract.extract_native("nested.ts", code, .TypeScript)
+        let native = std.json.encode(r.edges)
+        assert native.contains("\"valueRef\":true")
+        enrich_sample(mut r, code)
+        assert std.json.encode(r.edges) == native
+    }
+}
+
+test "PHP class callable selects the named owner and rejects unrelated string arguments" {
+    let code = "class Loader {\n public static function load() {}\n}\nclass Other {\n public static function load() {}\n}\nfunction run() {\n call_user_func([Loader::class, 'load']);\n print('load');\n}"
+    let r = bloodcodegraph.extract.extract_fallback("a.php", code, .Php, 0)
+    let before = r.edges.len()
+    enrich_sample(mut r, code)
+    assert r.edges.len() == before + 1
+    assert r.edges[before].source == r.nodes[5].id && r.edges[before].target == r.nodes[2].id
+    assert r.edges[before].line == .Some(8) && std.json.encode(r.edges[before]).contains("\"fnRef\":true")
+}
+
+test "receiver only Rust methods reject extra arguments at the call site" {
+    let code = "struct Item;\nimpl Item {\n fn save(&self) {}\n}\nfn run() {\n Item::save(123);\n Item::save();\n}"
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = bloodcodegraph.extract.extract_native("lib.rs", code, .Rust)
+        let before = r.edges.len()
+        for i in 0..r.nodes.len() {
+            if r.nodes[i].name == "save" {
+                r.nodes[i].qualified_name = "Item::save"
+                r.nodes[i].signature = .Some("(&self)")
+            }
+        }
+        enrich_sample(mut r, code)
+        assert r.edges.len() == before + 3
+        assert r.edges[before].kind == .TypeOf && r.edges[before].line == .Some(6)
+        assert r.edges[before + 1].kind == .TypeOf && r.edges[before + 1].line == .Some(7)
+        let call = r.edges[before + 2]
+        assert call.kind == .Calls && call.line == .Some(7) && call.column == .Some(1)
+    }
+}

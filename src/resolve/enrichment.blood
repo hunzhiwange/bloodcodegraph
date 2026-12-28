@@ -1,0 +1,123 @@
+namespace bloodcodegraph.resolve
+
+priv struct FacadeIndex {
+    priv ids: Map<str, u64> = Map.new()
+    priv names: Map<str, Vec<u64>> = Map.new()
+    priv files: Map<str, Vec<u64>> = Map.new()
+    priv parents: Map<str, Vec<u64>> = Map.new()
+    priv php_callbacks: Set<str> = Set.new()
+    priv seen: Set<str> = Set.new()
+}
+
+priv fn facade_bucket(mut table: Map<str, Vec<u64>>, key: str, index: u64) {
+    let items = table.remove(key).unwrap_or([])
+    items.push(index)
+    table.insert(key.clone(), move items)
+}
+
+priv fn facade_key(e: bloodcodegraph.model.Edge) -> str {
+    let pos = if e.kind == .Calls { e.column ?? 0 } else { 0 }
+    "$pos:${e.source.len()}:${e.source}:${e.target}:${e.kind.key()}:${e.line ?? 0}"
+}
+
+priv fn remember_facade(mut ix: FacadeIndex, e: bloodcodegraph.model.Edge) {
+    ix.seen.insert(facade_key(e))
+    if e.kind == .Extends || e.kind == .Implements {
+        let target = ix.ids.get(e.target) ?? return
+        facade_bucket(mut ix.parents, e.source, target)
+    }
+}
+
+priv fn add_facade(mut graph: bloodcodegraph.model.ExtractionResult, mut ix: FacadeIndex,
+    from: u64, to: u64, kind: bloodcodegraph.model.EdgeKind, line: u64, column: u64, tag: str) {
+    if from == to { return }
+    let edge = bloodcodegraph.model.Edge { source: graph.nodes[from].id.clone(), target: graph.nodes[to].id.clone(),
+        kind, line: .Some(line), column: .Some(column) }
+    if ix.seen.contains(facade_key(edge)) { return }
+    if !tag.is_empty() {
+        let metadata = Map.new<str, std.json.Value>()
+        metadata.insert(tag.clone(), .Bool(true))
+        edge.metadata = .Some(move metadata)
+    }
+    remember_facade(mut ix, edge)
+    graph.edges.push(move edge)
+}
+
+// Replay only relations whose declaration maps back to an existing node.
+// Never introduce fallback IDs into the native graph or consume the queue.
+priv fn facade_replay(graph: bloodcodegraph.model.ExtractionResult, file: Vec<u64>, source: str,
+    mut pending: Vec<bloodcodegraph.model.UnresolvedReference>) {
+    let n = graph.nodes[file[0]]
+    let extra = bloodcodegraph.extract.extract_fallback(n.file_path, source, n.language, 0)
+    let mapped = Map.new<str, str>()
+    let declarations = Map.new<str, str>()
+    for i in file {
+        let actual = graph.nodes[i]
+        let key = "${actual.start_line}:${actual.kind.key()}:${actual.name}"
+        if declarations.contains(key) { declarations.insert(key.clone(), "") }
+        else { declarations.insert(key.clone(), actual.id.clone()) }
+    }
+    for decl in extra.nodes {
+        let key = "${decl.start_line}:${decl.kind.key()}:${decl.name}"
+        let id = declarations.get(key) ?? continue
+        if !id.is_empty() { mapped.insert(decl.id.clone(), move id) }
+    }
+    for r in extra.unresolved_references {
+        if r.reference_kind != .Extends && r.reference_kind != .Implements &&
+            r.reference_kind != .Calls && r.reference_kind != .FunctionRef { continue }
+        let id = mapped.get(r.from_node_id) ?? continue
+        let copy = r.clone()
+        copy.from_node_id = move id
+        pending.push(move copy)
+    }
+}
+
+/// Append high-confidence edges to a combined extraction snapshot. The caller
+/// supplies the value-reference setting and retains ownership of all queue rows.
+pub fn enrich_facade(mut graph: bloodcodegraph.model.ExtractionResult, sources: Map<str, str>, value_refs: bool) {
+    let ix = FacadeIndex {}
+    let files: Vec<str> = []
+    for i in 0..graph.nodes.len() {
+        let n = graph.nodes[i]
+        ix.ids.insert(n.id.clone(), i)
+        facade_bucket(mut ix.names, n.name, i)
+        if !ix.files.contains(n.file_path) { files.push(n.file_path.clone()) }
+        facade_bucket(mut ix.files, n.file_path, i)
+    }
+    for e in graph.edges { remember_facade(mut ix, e) }
+    let pending = graph.unresolved_references.clone()
+    let lines = Map.new<str, Vec<str>>()
+    for path in files {
+        let source = sources.get(path) ?? continue
+        let file = ix.files.get(path) ?? continue
+        let lang = graph.nodes[file[0]].language
+        if lang == .Php {
+            for c in bloodcodegraph.extract.scan_function_refs(source, lang) {
+                ix.php_callbacks.insert("$path:${c.line}:${c.column}:${c.name}")
+            }
+        }
+        facade_replay(graph, file, source, mut pending)
+        lines.insert(path.clone(), bloodcodegraph.extract.mask_non_code(source, lang).split("\n"))
+    }
+    // Build the complete inheritance graph before resolving this/self callbacks.
+    for hierarchy in [true, false] {
+        for r in pending {
+            if hierarchy != (r.reference_kind == .Extends || r.reference_kind == .Implements) { continue }
+            let from = ix.ids.get(r.from_node_id) ?? continue
+            let n = graph.nodes[from]
+            if (r.file_path ?? n.file_path.clone()) != n.file_path || r.line == 0 { continue }
+            if n.kind != .File && (r.line < n.start_line || r.line > n.end_line) { continue }
+            let .Some(code) = lines.get_view(n.file_path) else { continue }
+            if r.line > code.len() { continue }
+            facade_pending_edge(mut graph, mut ix, from, r, code)
+        }
+        if hierarchy {
+            for i in 0..graph.nodes.len() { facade_property_types(mut graph, mut ix, i) }
+        }
+    }
+    for path in files {
+        let code = lines.get(path) ?? continue
+        let file = ix.files.get(path) ?? continue
+        facade_reads(mut graph, mut ix, file, code, value_refs)
+    }
+}
