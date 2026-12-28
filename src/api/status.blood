@@ -1,0 +1,100 @@
+namespace bloodcodegraph.api
+
+pub const EXTRACTION_VERSION: u64 = 29
+
+pub struct GraphStats {
+    pub node_count: u64 = 0
+    pub edge_count: u64 = 0
+    pub file_count: u64 = 0
+    pub nodes_by_kind: Map<bloodcodegraph.model.NodeKind, u64> = Map.new()
+    pub edges_by_kind: Map<bloodcodegraph.model.EdgeKind, u64> = Map.new()
+    pub files_by_language: Map<bloodcodegraph.model.Language, u64> = Map.new()
+    pub db_size_bytes: u64 = 0
+    pub last_updated: i64 = 0
+}
+
+pub struct ProjectStatus {
+    pub initialized: bool = false
+    pub index_path: str
+    pub version: str = bloodcodegraph.VERSION
+    pub schema_version: Option<i64> = .None
+    pub journal_mode: str = ""
+    pub indexed_with_version: Option<str> = .None
+    pub extraction_version: Option<u64> = .None
+    pub last_indexed_at: Option<i64> = .None
+    pub stale: bool = false
+    pub stats: GraphStats = GraphStats {}
+}
+
+pub fn project_status(root: str, raw: str) -> ProjectStatus
+    needs { std.sys.Fs, bloodcodegraph.db.Sqlite }
+    fails { ProjectError, std.sys.IoError, bloodcodegraph.db.SqlError } {
+    let path = checked_path(root, raw)?
+    if !database_exists(path)? { return ProjectStatus { index_path: std.path.parent_in(std.path.host_flavor(), path) ?? "" } }
+    let g = CodeGraph.open_read_only(root, raw)?
+    defer g.destroy()
+    g.status()?
+}
+
+pub fn is_outdated(version: Option<u64>) -> bool {
+    version is .Some(v) && v < EXTRACTION_VERSION
+}
+
+pub fn CodeGraph.status(g: CodeGraph) -> ProjectStatus
+    needs { std.sys.Fs, bloodcodegraph.db.Sqlite }
+    fails { ProjectError, std.sys.IoError, bloodcodegraph.db.SqlError } {
+    let db = g.connection()?
+    let path = checked_path(g.project_root, g.directory)?
+    let result = ProjectStatus { index_path: std.path.join(g.project_root, g.directory), initialized: true }
+    let st = std.sys.Fs.stat(path)?
+    if st.file_id() != g.identity { fail ProjectError { code: "PROJECT_CHANGED" } }
+    result.stats.db_size_bytes = st.len
+    // Keep this cursor alive so all group counts share the metadata read snapshot.
+    let s = db.prepare(r#"
+        SELECT (SELECT MAX(version) FROM schema_versions),
+               (SELECT MAX(indexed_at) FROM files),
+               (SELECT value FROM project_metadata WHERE key='indexed_with_version'),
+               (SELECT value FROM project_metadata WHERE key='indexed_with_extraction_version'),
+               (SELECT journal_mode FROM pragma_journal_mode)
+    "#)?
+    defer s.finalize()
+    if !s.step()? { fail ProjectError { code: "INVALID_DIRECTORY" } }
+    if s.column(0)? is .Integer(n) { result.schema_version = .Some(n) }
+    if s.column(1)? is .Integer(ms) {
+        result.last_indexed_at = .Some(ms)
+        result.stats.last_updated = ms
+    }
+    if s.column(2)? is .Text(v) { result.indexed_with_version = .Some(v.clone()) }
+    if s.column(3)? is .Text(v) { result.extraction_version = (try std.num.parse_u64(v)).ok() }
+    if s.column(4)? is .Text(mode) { result.journal_mode = mode.clone() }
+    result.stale = result.last_indexed_at.is_some() && is_outdated(result.extraction_version)
+    let rows = db.prepare(r#"
+        SELECT 0, kind, COUNT(*) FROM nodes GROUP BY kind
+        UNION ALL SELECT 1, kind, COUNT(*) FROM edges GROUP BY kind
+        UNION ALL SELECT 2, language, COUNT(*) FROM files GROUP BY language
+    "#)?
+    defer rows.finalize()
+    while rows.step()? {
+        let .Integer(group) = rows.column(0)? else { fail ProjectError { code: "INVALID_DIRECTORY" } }
+        let .Text(key) = rows.column(1)? else { fail ProjectError { code: "INVALID_DIRECTORY" } }
+        let .Integer(count) = rows.column(2)? else { fail ProjectError { code: "INVALID_DIRECTORY" } }
+        let n = count.to_u64()
+        if group == 0 {
+            result.stats.node_count += n
+            let kind = bloodcodegraph.model.NodeKind.from_storage(key)
+            let total = (result.stats.nodes_by_kind.get(kind) ?? 0) + n
+            result.stats.nodes_by_kind.insert(kind, total)
+        } else if group == 1 {
+            result.stats.edge_count += n
+            let kind = bloodcodegraph.model.EdgeKind.from_storage(key)
+            let total = (result.stats.edges_by_kind.get(kind) ?? 0) + n
+            result.stats.edges_by_kind.insert(kind, total)
+        } else {
+            result.stats.file_count += n
+            let language = bloodcodegraph.model.Language.from_storage(key)
+            let total = (result.stats.files_by_language.get(language) ?? 0) + n
+            result.stats.files_by_language.insert(language, total)
+        }
+    }
+    result
+}

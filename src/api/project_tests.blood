@@ -1,0 +1,150 @@
+namespace bloodcodegraph.api
+
+test "status distinguishes absent and empty without creating a database" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let absent = project_status(root, "")?
+        assert !absent.initialized && absent.last_indexed_at.is_none()
+        assert (try std.sys.Fs.stat("$root/.bloodcodegraph")).is_err()
+        assert !CodeGraph.is_initialized(root, "")
+        let relative = std.path.relative(std.path.resolve(".")?, std.path.resolve(root)?)
+        let graph = CodeGraph.init_sync(relative, "")?
+        defer graph.destroy()
+        let empty = project_status(root, "")?
+        assert CodeGraph.is_initialized(root, "")
+        assert empty.index_path == absent.index_path && empty.index_path.ends_with("/.bloodcodegraph")
+        assert empty.initialized && empty.stats.file_count == 0
+        assert empty.journal_mode == "wal" && empty.schema_version == .Some(6)
+        assert empty.last_indexed_at.is_none() && !empty.stale
+        graph.close()
+        graph.close()
+        let again = CodeGraph.open_sync(root, "")?
+        defer again.destroy()
+        assert again.get_project_root() == graph.get_project_root() && !again.is_read_only()
+    }
+}
+
+test "counts, metadata and stale checks follow committed files and known versions" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let g = CodeGraph.init_sync(tmp.path(), ".custom")?
+        defer g.destroy()
+        g.connection()?.exec(r#"
+            INSERT INTO files VALUES('a.rs','abc','rust',1,10,NULL,42,1,NULL),('b.rs','def','rust',2,11,NULL,32,0,NULL);
+            INSERT INTO nodes(id,kind,name,qualified_name,file_path,language,start_line,end_line,start_column,end_column,updated_at)
+                VALUES('n','function','alpha','mod.fn','a.rs','rust',1,2,0,1,1);
+            INSERT INTO edges(source,target,kind) VALUES('n','n','calls');
+            INSERT INTO project_metadata VALUES('indexed_with_version','0.0.1',5);
+        "#)?
+        let info = project_status(tmp.path(), ".custom")?
+        assert info.stats.db_size_bytes > 0 && info.stats.last_updated == 42
+        assert info.stats.file_count == 2 && info.stats.files_by_language.get(.Rust)? == 2
+        assert info.stats.node_count == 1 && info.stats.nodes_by_kind.get(.Function)? == 1
+        assert info.stats.edge_count == 1 && info.stats.edges_by_kind.get(.Calls)? == 1
+        assert info.indexed_with_version == .Some("0.0.1") && info.last_indexed_at == .Some(42)
+        assert info.extraction_version.is_none() && !info.stale
+        for v in ["bad", "29", "30", "28"] {
+            g.connection()?.exec("INSERT OR REPLACE INTO project_metadata VALUES('indexed_with_extraction_version','$v',1)")?
+            assert g.status()?.stale == (v == "28")
+        }
+        g.optimize()?
+        g.clear()?
+        let empty = g.status()?
+        assert empty.stats.node_count == 0 && empty.stats.edge_count == 0 && empty.stats.file_count == 0
+        assert !empty.stale && empty.extraction_version == .Some(28)
+    }
+}
+
+priv fn writer_rejected(root: str, create: bool, expected: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, bloodcodegraph.db.Sqlite }
+    fails { std.sys.IoError, bloodcodegraph.db.SqlError } {
+    let g = try {
+        if create { CodeGraph.init_sync(root, "")? } else { CodeGraph.open_sync(root, "")? }
+    } catch {
+        ProjectError { code } => return code == expected,
+        e => fail e
+    }
+    g.destroy()
+    false
+}
+
+test "busy writer never creates or repairs a database and readers cannot mutate it" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        {
+            let .Held(owner) = bloodcodegraph.project.acquire_project_lock(root, "") else { assert false; return }
+            defer bloodcodegraph.project.release_project_lock(owner)
+            assert writer_rejected(root, true, "LOCKED")?
+            assert !project_status(root, "")?.initialized
+        }
+        let g = CodeGraph.init_sync(root, "")?
+        defer g.destroy()
+        g.connection()?.exec("DROP TRIGGER nodes_ai")?
+        {
+            let .Held(owner) = bloodcodegraph.project.acquire_project_lock(root, "") else { assert false; return }
+            defer bloodcodegraph.project.release_project_lock(owner)
+            assert writer_rejected(root, false, "LOCKED")?
+            let locked: Option<()> = try g.clear()
+            assert locked.is_none()
+            assert (try g.uninitialize(true)) is .Err(ProjectError { code: "LOCKED" })
+            let reader = CodeGraph.open_read_only(root, "")?
+            defer reader.destroy()
+            assert (try reader.connection()?.exec("DELETE FROM files")).is_err()
+            let denied: Option<()> = try reader.optimize()
+            assert denied.is_none()
+            assert reader.uninitialize(true)? is .Denied
+            let s = reader.connection()?.prepare("SELECT 1 FROM sqlite_schema WHERE name='nodes_ai'")?
+            defer s.finalize()
+            assert !s.step()?
+        }
+        assert g.uninitialize(false)? is .Denied
+        assert g.uninitialize(true)? is .Removed
+        assert !project_status(root, "")?.initialized
+    }
+}
+
+test "replaced project cannot be removed by a stale handle" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let old = CodeGraph.init_sync(root, "")?
+        defer old.destroy()
+        std.sys.Fs.rename("$root/.bloodcodegraph", "$root/previous")?
+        let current = CodeGraph.init_sync(root, "")?
+        defer current.destroy()
+        assert (try old.uninitialize(true)) is .Err(ProjectError { code: "PROJECT_CHANGED" })
+        assert project_status(root, "")?.initialized
+    }
+}
+
+test "missing open, duplicate init and repeated closes leave the same database usable" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        assert writer_rejected(root, false, "NOT_INITIALIZED")?
+        assert !std.sys.Fs.exists("$root/.bloodcodegraph")?
+        let g = CodeGraph.init_sync(root, "")?
+        defer g.destroy()
+        g.connection()?.exec("INSERT INTO project_metadata VALUES('indexed_with_version','keep',1)")?
+        g.close()
+        assert writer_rejected(root, true, "ALREADY_INITIALIZED")?
+        for _ in 0..32 {
+            let reader = CodeGraph.open_read_only(root, "")?
+            defer reader.destroy()
+            assert reader.status()?.indexed_with_version == .Some("keep")
+            reader.close()
+            reader.close()
+            assert (try reader.connection()) is .Err(ProjectError { code: "CLOSED" })
+        }
+        let writer = CodeGraph.open_sync(root, "")?
+        defer writer.destroy()
+        assert writer.uninitialize(true)? is .Removed
+    }
+}

@@ -1,0 +1,156 @@
+namespace bloodcodegraph.api
+
+// Automatic indexing and sync belong to the high-level indexing entry points.
+pub struct InitOptions { pub index: bool = false }
+pub struct OpenOptions {
+    pub sync: bool = false
+    pub read_only: bool = false
+}
+
+pub struct ProjectError { pub code: str }
+
+pub linear struct CodeGraph {
+    priv project_root: str
+    priv directory: str
+    priv read_only: bool
+    priv identity: Option<std.sys.FileId>
+    priv handle: Option<bloodcodegraph.db.Connection>
+}
+
+priv fn checked_path(root: str, raw: str) -> str needs { std.sys.Fs } fails { ProjectError } {
+    if root.is_empty() { fail ProjectError { code: "INVALID_DIRECTORY" } }
+    let .Ready(path) = bloodcodegraph.project.database_path(root, raw) else {
+        fail ProjectError { code: "INVALID_DIRECTORY" }
+    }
+    path.clone()
+}
+
+priv fn database_exists(path: str) -> bool needs { std.sys.Fs } fails { ProjectError, std.sys.IoError } {
+    let st = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return false,
+        e => fail e
+    }
+    if !(st.kind is .File) || st.nlink != 1 { fail ProjectError { code: "INVALID_DIRECTORY" } }
+    true
+}
+
+pub fn CodeGraph.is_initialized(root: str, raw: str) -> bool needs { std.sys.Fs } {
+    let path = checked_path(root, raw) ?? return false
+    database_exists(path) ?? false
+}
+
+pub fn CodeGraph.get_project_root(g: CodeGraph) -> str { g.project_root.clone() }
+pub fn CodeGraph.is_read_only(g: CodeGraph) -> bool { g.read_only }
+
+priv fn writer_lock(root: str, raw: str) -> bloodcodegraph.project.ProjectLock
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { ProjectError } {
+    match bloodcodegraph.project.acquire_project_lock(root, raw) {
+        .Held(owner) => owner.clone(),
+        .Busy => fail ProjectError { code: "LOCKED" },
+        .Unsafe => fail ProjectError { code: "INVALID_DIRECTORY" },
+        .Failed => fail ProjectError { code: "LOCK_FAILED" },
+    }
+}
+
+priv fn writer(root: str, raw: str, create: bool) -> CodeGraph
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, bloodcodegraph.db.Sqlite }
+    fails { ProjectError, std.sys.IoError, bloodcodegraph.db.SqlError } {
+    let path = checked_path(root, raw)?
+    let base = std.path.resolve(bloodcodegraph.project.normalize_path(root))?
+    let directory = bloodcodegraph.project.data_dir_name(raw)
+    if !create && !database_exists(path)? { fail ProjectError { code: "NOT_INITIALIZED" } }
+    let owner = writer_lock(base, directory)?
+    defer bloodcodegraph.project.release_project_lock(owner)
+    if database_exists(checked_path(base, directory)?)? {
+        if create { fail ProjectError { code: "ALREADY_INITIALIZED" } }
+    } else if !create { fail ProjectError { code: "NOT_INITIALIZED" } }
+    let db = bloodcodegraph.db.open_graph(base, directory)?
+    errdefer db.close()
+    let identity = std.sys.Fs.stat(path)?.file_id()
+    CodeGraph { identity, project_root: base, directory, read_only: false, handle: .Some(move db) }
+}
+
+pub fn CodeGraph.init_sync(root: str, raw: str) -> CodeGraph
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, bloodcodegraph.db.Sqlite }
+    fails { ProjectError, std.sys.IoError, bloodcodegraph.db.SqlError } {
+    writer(root, raw, true)?
+}
+
+pub fn CodeGraph.open_sync(root: str, raw: str) -> CodeGraph
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, bloodcodegraph.db.Sqlite }
+    fails { ProjectError, std.sys.IoError, bloodcodegraph.db.SqlError } {
+    writer(root, raw, false)?
+}
+
+pub fn CodeGraph.open_read_only(root: str, raw: str) -> CodeGraph
+    needs { std.sys.Fs, bloodcodegraph.db.Sqlite }
+    fails { ProjectError, std.sys.IoError, bloodcodegraph.db.SqlError } {
+    let path = checked_path(root, raw)?
+    if !database_exists(path)? { fail ProjectError { code: "NOT_INITIALIZED" } }
+    let base = std.path.resolve(bloodcodegraph.project.normalize_path(root))?
+    let db = bloodcodegraph.db.open_sqlite(path, true)?
+    errdefer db.close()
+    let identity = std.sys.Fs.stat(path)?.file_id()
+    CodeGraph { identity, project_root: base, directory: bloodcodegraph.project.data_dir_name(raw), read_only: true, handle: .Some(move db) }
+}
+
+pub fn CodeGraph.connection(g: CodeGraph) -> view bloodcodegraph.db.Connection from { g } fails { ProjectError } {
+    let .Some(db) = g.handle else { fail ProjectError { code: "CLOSED" } }
+    db
+}
+
+pub fn CodeGraph.close(mut g: CodeGraph) needs { bloodcodegraph.db.Sqlite } {
+    match move std.mem.replace(mut g.handle, .None) {
+        .Some(db) => db.close(),
+        .None => (),
+    }
+}
+
+pub fn CodeGraph.destroy(move g: CodeGraph) needs { bloodcodegraph.db.Sqlite } {
+    let CodeGraph { handle, .. } = move g
+    match move handle {
+        .Some(db) => db.close(),
+        .None => (),
+    }
+}
+
+priv fn maintenance_lock(g: CodeGraph) -> bloodcodegraph.project.ProjectLock
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { ProjectError } {
+    if g.read_only { fail ProjectError { code: "READ_ONLY" } }
+    let _ = g.connection()?
+    let path = checked_path(g.project_root, g.directory)?
+    let owner = writer_lock(g.project_root, g.directory)?
+    errdefer bloodcodegraph.project.release_project_lock(owner)
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => fail ProjectError { code: "PROJECT_CHANGED" } }
+    if g.identity.is_none() || st.file_id() != g.identity || st.nlink != 1 {
+        fail ProjectError { code: "PROJECT_CHANGED" }
+    }
+    owner
+}
+
+pub fn CodeGraph.clear(g: CodeGraph)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, bloodcodegraph.db.Sqlite }
+    fails { ProjectError, bloodcodegraph.db.SqlError } {
+    let owner = maintenance_lock(g)?
+    defer bloodcodegraph.project.release_project_lock(owner)
+    g.connection()?.transaction { db =>
+        db.exec("DELETE FROM pending_incoming; DELETE FROM unresolved_refs; DELETE FROM edges; DELETE FROM nodes; DELETE FROM files")?
+    }?
+}
+
+pub fn CodeGraph.optimize(g: CodeGraph)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, bloodcodegraph.db.Sqlite }
+    fails { ProjectError, bloodcodegraph.db.SqlError } {
+    let owner = maintenance_lock(g)?
+    defer bloodcodegraph.project.release_project_lock(owner)
+    g.connection()?.exec("INSERT INTO nodes_fts(nodes_fts) VALUES('optimize'); PRAGMA optimize")?
+}
+
+pub fn CodeGraph.uninitialize(mut g: CodeGraph, force: bool) -> bloodcodegraph.project.CleanupResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, bloodcodegraph.db.Sqlite } fails { ProjectError } {
+    if !force || g.read_only { return .Denied }
+    let owner = maintenance_lock(g)?
+    defer bloodcodegraph.project.release_project_lock(owner)
+    g.close()
+    bloodcodegraph.project.uninit_project(g.project_root, g.directory, force)
+}
