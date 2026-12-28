@@ -1,0 +1,67 @@
+namespace bloodcodegraph.api
+
+pub fn CodeGraph.index_file(g: CodeGraph, path: str) -> bloodcodegraph.model.ExtractionResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { ProjectError, bloodcodegraph.db.SqlError } {
+    let owner = maintenance_lock(g)?
+    defer bloodcodegraph.project.release_project_lock(owner)
+    bloodcodegraph.index.store_file(g.connection()?, g.project_root, index_path(g.project_root, path)?)?
+}
+
+pub fn CodeGraph.index_file_with_content(g: CodeGraph, path: str, content: str) -> bloodcodegraph.model.ExtractionResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { ProjectError, bloodcodegraph.db.SqlError } {
+    let owner = maintenance_lock(g)?
+    defer bloodcodegraph.project.release_project_lock(owner)
+    bloodcodegraph.index.store_content(g.connection()?, index_path(g.project_root, path)?, content)?
+}
+
+priv fn index_path(root: str, raw: str) -> str fails { ProjectError } {
+    let path = bloodcodegraph.project.normalize_path(raw)
+    if path.contains("\x00") || path.split("/").contains("..") {
+        fail ProjectError { code: "INVALID_PATH" }
+    }
+    let prefix = if root.ends_with("/") { root.clone() } else { "$root/" }
+    let local = if path.starts_with(prefix) { path[prefix.len()..path.len()].clone() } else { path.clone() }
+    let relative = std.path.normalize_in(.Posix, local)
+    if relative.is_empty() || relative == "." || relative.starts_with("/") || std.path.has_win_prefix(relative) {
+        fail ProjectError { code: "INVALID_PATH" }
+    }
+    relative
+}
+
+pub fn CodeGraph.index_all(g: CodeGraph) -> bloodcodegraph.model.IndexResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { ProjectError, std.sys.IoError, bloodcodegraph.db.SqlError, regex.Refused } {
+    g.index_all_with_progress { _ => }?
+}
+
+pub fn CodeGraph.index_all_with_progress(g: CodeGraph,
+    progress: |bloodcodegraph.model.IndexProgress| -> () from { progress }) -> bloodcodegraph.model.IndexResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { ProjectError, std.sys.IoError, bloodcodegraph.db.SqlError, regex.Refused } {
+    g.build_index(.None, progress)?
+}
+
+pub fn CodeGraph.index_files(g: CodeGraph, paths: Vec<str>) -> bloodcodegraph.model.IndexResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { ProjectError, std.sys.IoError, bloodcodegraph.db.SqlError, regex.Refused } {
+    let selected = Set.new<str>()
+    for path in paths {
+        if path.is_empty() || path == "." { continue }
+        let _ = selected.insert(index_path(g.project_root, path)?)
+    }
+    g.build_index(.Some(selected.items_view().to_vec())) { _ => }?
+}
+
+priv fn CodeGraph.build_index(g: CodeGraph, selection: Option<Vec<str>>,
+    progress: |bloodcodegraph.model.IndexProgress| -> () from { progress }) -> bloodcodegraph.model.IndexResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { ProjectError, std.sys.IoError, bloodcodegraph.db.SqlError, regex.Refused } {
+    let owner = maintenance_lock(g)?
+    defer bloodcodegraph.project.release_project_lock(owner)
+    let path = checked_path(g.project_root, g.directory)?
+    let ctx = bloodcodegraph.resolve.ResolutionContext.new(g.project_root, bloodcodegraph.db.open_sqlite(path, false)?)
+    defer ctx.close()
+    bloodcodegraph.index.build_index(g.connection()?, mut ctx, selection, progress)?
+}

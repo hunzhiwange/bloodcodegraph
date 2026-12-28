@@ -3,6 +3,7 @@ namespace bloodcodegraph.resolve
 // Move the project's open connection into one resolution pass. After a
 // graph or source change clear the entire pass, including negative entries.
 pub linear struct ResolutionContext {
+    priv manifest: Option<Vec<str>> = .None
     priv root: str
     priv db: bloodcodegraph.db.Connection
     priv contents: LruCache<Option<str>>
@@ -108,7 +109,13 @@ pub fn ResolutionContext.get_nodes_by_qualified_name(mut ctx: ResolutionContext,
     move nodes
 }
 
+// Initial framework probes run before the new files are committed.
+pub fn ResolutionContext.set_manifest(mut ctx: ResolutionContext, manifest: Option<Vec<str>>) {
+    ctx.manifest = manifest.clone()
+}
+
 pub fn ResolutionContext.get_all_files(ctx: ResolutionContext) -> Vec<str> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    if ctx.manifest is .Some(paths) { return paths.clone() }
     ctx.db.get_all_file_paths()?
 }
 

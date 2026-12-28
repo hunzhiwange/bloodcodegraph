@@ -1,0 +1,134 @@
+namespace bloodcodegraph.index
+
+priv fn append_framework(active: bloodcodegraph.framework.DetectedFrameworks, file: FileSnapshot,
+    mut result: bloodcodegraph.model.ExtractionResult) needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite } {
+    let lang = bloodcodegraph.extract.detect_language(file.path, .Some(file.content.clone()))
+    let pending = provide { bloodcodegraph.framework.DefaultHooks } {
+        active.append_file(file.path, file.content, lang, bloodcodegraph.model.file_node_id(file.path),
+            mut result.nodes, mut result.edges)
+    }
+    for r in pending {
+        result.unresolved_references.push(bloodcodegraph.model.UnresolvedReference {
+            from_node_id: r.from_node_id.clone(), reference_name: r.reference_name.clone(),
+            reference_kind: r.reference_kind, line: r.line, column: r.column,
+            file_path: .Some(r.file_path.clone()), language: .Some(r.language), candidates: r.candidates.clone()
+        })
+    }
+}
+
+priv fn build_error(path: str, message: str) -> bloodcodegraph.db.SqlError {
+    bloodcodegraph.db.SqlError { code: 10, message: "$path: $message" }
+}
+
+// Partial builds need declarations from unchanged files for the same
+// callback and member enrichment that the full snapshot receives.
+priv fn add_candidates(db: bloodcodegraph.db.Connection, mut graph: bloodcodegraph.model.ExtractionResult,
+    sources: Map<str,str>) needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let names = Set.new<str>()
+    for ref in graph.unresolved_references {
+        let parts = ref.reference_name.replace("::", ".").replace("->", ".").replace("\\", ".").split(".")
+        for part in parts {
+            if part.is_empty() || !names.insert(part.clone()) { continue }
+            for node in db.get_nodes_by_name(part)? {
+                if !sources.contains(node.file_path) { graph.nodes.push(node.clone()) }
+            }
+        }
+    }
+}
+
+// The caller holds the project lock. The resolver uses a second connection
+// so every pass starts from the committed output of the preceding pass.
+pub fn build_index(db: bloodcodegraph.db.Connection, mut ctx: bloodcodegraph.resolve.ResolutionContext,
+    selection: Option<Vec<str>>, progress: |bloodcodegraph.model.IndexProgress| -> () from { progress })
+    -> bloodcodegraph.model.IndexResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { std.sys.IoError, bloodcodegraph.db.SqlError, regex.Refused } {
+    let start = std.sys.Clock.now()
+    let root = ctx.get_project_root()
+    let batch = bloodcodegraph.model.IndexResult { success: true, files_indexed: 0, files_skipped: 0,
+        files_errored: 0, nodes_created: 0, edges_created: 0, errors: [], duration_ms: 0 }
+    if selection is .Some(paths) && paths.is_empty() { return batch }
+    progress(bloodcodegraph.model.IndexProgress { phase: "Scanning files", step: .Some("Finding source files"), current: 0, total: 0 })
+    let manifest = bloodcodegraph.project.try_scan_directory(root)?.files
+    let selected = Set.new<str>()
+    if selection is .Some(paths) { for path in paths { let _ = selected.insert(path.clone()) } }
+    let files: Vec<str> = []
+    for path in manifest {
+        if selection.is_none() || selected.contains(path) { files.push(path.clone()) }
+    }
+    ctx.set_manifest(.Some(manifest))
+    let active = bloodcodegraph.framework.detect_frameworks(mut ctx)
+    ctx.set_manifest(.None)
+    let now = std.sys.Clock.wall().ns / 1000000
+    let event = bloodcodegraph.model.IndexProgress { phase: "Parsing code", current: 0, total: files.len() }
+    progress(event)
+    let before = edge_stat(db, "SELECT COALESCE(MAX(id),0) FROM edges")?
+    db.transaction { tx =>
+        tx.exec(r#"
+            INSERT OR IGNORE INTO project_metadata(key,value,updated_at)
+            SELECT 'pending_previous_index', COALESCE(MAX(indexed_at),''), 0 FROM files
+        "#)?
+        if selection is .Some(paths) {
+            save_incoming_edges(tx, paths)?
+            for path in paths { tx.delete_file(path)? }
+        } else {
+            tx.exec("DELETE FROM project_metadata WHERE key='deduplicated_edge_id'; DELETE FROM pending_incoming; DELETE FROM unresolved_refs; DELETE FROM edges; DELETE FROM nodes; DELETE FROM files")?
+        }
+        let stamp = tx.graph_strings("SELECT path FROM files LIMIT 1")?.is_empty()
+        let sources = Map.new<str,str>()
+        let graph = bloodcodegraph.model.ExtractionResult { nodes: [], edges: [], unresolved_references: [], errors: [], duration_ms: 0 }
+        for path in files {
+            event.current += 1
+            event.current_file = .Some(path.clone())
+            progress(event)
+            let snapshot = read_snapshot(root, path)
+            if snapshot is .Invalid || snapshot is .Missing { batch.files_skipped += 1; continue }
+            let .Ready(file) = snapshot else { fail build_error(path, "Unable to read stable file snapshot") }
+            let r = bloodcodegraph.extract.extract_facade(path, file.content, now)
+            for error in r.errors {
+                if error.severity == .Error { fail build_error(path, error.message) }
+                batch.errors.push(error.clone())
+            }
+            append_framework(active, file, mut r)
+            if !snapshot_current(root, file) { fail build_error(path, "File changed during extraction") }
+            let .Some(saved) = store_extraction(tx, file, r, now)? else { fail build_error(path, "Extraction failed") }
+            batch.files_indexed += 1
+            batch.nodes_created += saved.nodes
+            sources.insert(path.clone(), file.content.clone())
+            for n in r.nodes { graph.nodes.push(n.clone()) }
+            for e in r.edges { graph.edges.push(e.clone()) }
+            for ref in r.unresolved_references { graph.unresolved_references.push(ref.clone()) }
+        }
+        progress(bloodcodegraph.model.IndexProgress { phase: "Resolving references", step: .Some("Test links"),
+            current: 0, total: files.len() })
+        let direct = graph.edges.len()
+        let local = Set.new<str>()
+        if selection.is_some() {
+            for n in graph.nodes { let _ = local.insert(n.id.clone()) }
+            add_candidates(tx, mut graph, sources)?
+        }
+        bloodcodegraph.resolve.enrich_facade(mut graph, sources, true)
+        test_links(mut graph, sources)
+        for i in direct..graph.edges.len() {
+            let edge = graph.edges[i]
+            if selection.is_none() || local.contains(edge.source) { tx.insert_edge(edge)? }
+        }
+        if selection.is_some() { restore_incoming_edges(tx)? }
+        progress(bloodcodegraph.model.IndexProgress { phase: "Writing index", step: .Some("Recording pending graph work"),
+            current: files.len(), total: files.len() })
+        tx.graph_change("INSERT OR REPLACE INTO project_metadata VALUES('detected_frameworks',?,?)",
+            [.Text(std.json.encode(active.names())), .Integer(now)])?
+        if stamp {
+            tx.exec("DELETE FROM project_metadata WHERE key='pending_index_version'")?
+            if batch.files_indexed > 0 {
+                tx.graph_change("INSERT INTO project_metadata VALUES('pending_index_version',?,?)",
+                    [.Text("${bloodcodegraph.api.EXTRACTION_VERSION}"), .Integer(now)])?
+            }
+        }
+        tx.graph_change("INSERT OR REPLACE INTO project_metadata VALUES('pending_graph_finalization',hex(randomblob(16)),?)",
+            [.Integer(now)])?
+    }?
+    batch.edges_created = finish_batch(db, mut ctx, before, progress)?
+    batch.duration_ms = (std.sys.Clock.now() - start) / 1000000
+    batch
+}

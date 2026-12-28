@@ -1,0 +1,100 @@
+namespace bloodcodegraph.index
+
+priv fn test_links(mut graph: bloodcodegraph.model.ExtractionResult, sources: Map<str,str>) {
+    let targets = Map.new<str,str>()
+    let callable = Set.new<str>()
+    for n in graph.nodes {
+        if n.kind != .Function && n.kind != .Method { continue }
+        let _ = callable.insert(n.file_path.clone())
+        if !targets.contains(n.name) { targets.insert(n.name.clone(), n.id.clone()) }
+    }
+    if targets.is_empty() { return }
+    let keywords: Vec<str> = ["if","for","while","switch","catch","function","return","typeof","sizeof","new"]
+    for n in graph.nodes {
+        if n.kind != .File || callable.contains(n.file_path) || !bloodcodegraph.graph.facade_is_test_file(n.file_path) { continue }
+        let source = sources.get(n.file_path) ?? continue
+        let lines = source.split("\n")
+        for i in 0..lines.len() {
+            let line = lines[i].trim()
+            if line.starts_with("//") || line.starts_with("#") { continue }
+            let seen = Set.new<str>()
+            for j in 0..line.len() {
+                if line.byte(j) != 40 { continue }
+                let end = line[0..j].trim().len()
+                let start = end
+                while start > 0 {
+                    let b = line.byte(start - 1)
+                    if !std.text.is_ascii_alpha(b) && !std.text.is_ascii_digit(b) && b != 95 && b != 36 { break }
+                    start -= 1
+                }
+                let name = line[start..end]
+                if name.is_empty() || keywords.contains(name) { continue }
+                let target = targets.get(name) ?? continue
+                if seen.insert(target.clone()) {
+                    graph.edges.push(bloodcodegraph.model.Edge { source: n.id.clone(), target, kind: .Calls,
+                        line: .Some(i + 1), column: .Some(0) })
+                }
+            }
+        }
+    }
+}
+
+priv fn edge_stat(db: bloodcodegraph.db.Connection, sql: str) -> u64
+    needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let s = db.prepare(sql)?
+    defer s.finalize()
+    let _ = s.step()?
+    s.graph_uint(0)?
+}
+
+// A crash after the last queue acknowledgement must still retry synthesis.
+// Only the pass owning the original marker may publish the completed index.
+pub fn finalize_index(db: bloodcodegraph.db.Connection, mut ctx: bloodcodegraph.resolve.ResolutionContext,
+    progress: |bloodcodegraph.model.IndexProgress| -> () from { progress })
+    needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { bloodcodegraph.db.SqlError, regex.Refused } {
+    let _ = finish_batch(db, mut ctx, 0, progress)?
+}
+
+priv fn finish_batch(db: bloodcodegraph.db.Connection, mut ctx: bloodcodegraph.resolve.ResolutionContext, before: u64,
+    progress: |bloodcodegraph.model.IndexProgress| -> () from { progress }) -> u64
+    needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { bloodcodegraph.db.SqlError, regex.Refused } {
+    let marker = db.graph_strings("SELECT value FROM project_metadata WHERE key='pending_graph_finalization'")?
+    ctx.clear_caches()
+    let active = bloodcodegraph.framework.detect_frameworks(mut ctx)
+    let updates = provide { bloodcodegraph.framework.DefaultHooks } { active.post_extract(mut ctx)? }
+    db.transaction { tx => for node in updates { tx.update_node(node)? } }?
+    ctx.clear_caches()
+    let _ = bloodcodegraph.resolve.resolve_batches(mut ctx, 1000, progress)?
+    let _ = bloodcodegraph.dispatch.rebuild_dispatch(db, mut ctx) { step, current, total =>
+        progress(bloodcodegraph.model.IndexProgress { phase: "Synthesizing graph", step: .Some(step.clone()), current, total })
+    }?
+    progress(bloodcodegraph.model.IndexProgress { phase: "Finalizing index", step: .Some("Deduplicating edges"), current: 0, total: 0 })
+    let created: u64 = 0
+    db.transaction { tx =>
+        if marker != tx.graph_strings("SELECT value FROM project_metadata WHERE key='pending_graph_finalization'")? ||
+            tx.get_unresolved_references_count()? != 0 { fail build_error("index", "Graph work changed during finalization") }
+        tx.exec(r#"
+            WITH watermark AS (
+                SELECT COALESCE(MAX(CAST(value AS INTEGER)),0) AS last_id
+                FROM project_metadata WHERE key='deduplicated_edge_id'
+            )
+            DELETE FROM edges WHERE id > (SELECT last_id FROM watermark) AND id NOT IN (
+                SELECT MIN(id) FROM edges
+                WHERE source IN (SELECT source FROM edges WHERE id > (SELECT last_id FROM watermark))
+                GROUP BY source,target,kind,COALESCE(provenance,''),
+                    CASE WHEN kind='calls' THEN '' ELSE COALESCE(metadata,'') END
+            );
+            INSERT OR REPLACE INTO project_metadata
+                SELECT 'indexed_with_extraction_version',value,updated_at FROM project_metadata WHERE key='pending_index_version';
+        "#)?
+        tx.graph_change("INSERT OR REPLACE INTO project_metadata SELECT 'indexed_with_version',?,updated_at FROM project_metadata WHERE key='pending_index_version'",
+            [.Text(bloodcodegraph.VERSION)])?
+        tx.graph_change("INSERT OR REPLACE INTO project_metadata SELECT 'deduplicated_edge_id',COALESCE(MAX(id),0),? FROM edges",
+            [.Integer(std.sys.Clock.wall().ns / 1000000)])?
+        created = edge_stat(tx, "SELECT COUNT(*) FROM edges WHERE id > $before")?
+        tx.exec("DELETE FROM project_metadata WHERE key IN ('pending_previous_index','pending_index_version','pending_graph_finalization')")?
+    }?
+    created
+}

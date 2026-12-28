@@ -87,9 +87,13 @@ pub fn Connection.get_all_files(db: Connection) -> Vec<bloodcodegraph.model.File
 }
 
 pub fn Connection.get_last_indexed_at(db: Connection) -> Option<i64> needs { Sqlite } fails { SqlError } {
-    let s = db.prepare("SELECT indexed_at FROM files ORDER BY indexed_at DESC LIMIT 1")?
+    // File replacement commits before the resolver and synthesis passes.
+    let s = db.prepare(r#"
+        SELECT CAST(NULLIF(value,'') AS INTEGER) FROM project_metadata WHERE key='pending_previous_index'
+        UNION ALL SELECT MAX(indexed_at) FROM files LIMIT 1
+    "#)?
     defer s.finalize()
-    if s.step()? { return .Some(s.graph_int(0)?) }
+    if s.step()? && s.column(0)? is .Integer(ms) { return .Some(ms) }
     .None
 }
 

@@ -1,0 +1,181 @@
+namespace bloodcodegraph.index
+
+test "full build persists mixed sources, framework routes and callers without duplicate edges" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.write_text("$root/routes.js", "function auth() {}\napp.get('/private', auth)")?
+        std.sys.write_text("$root/core.py", "def compute(): return 7\ndef run():\n    compute()\n    compute()\n")?
+        std.sys.write_text("$root/check_test.py", "# compute()\ncompute()\n")?
+        std.sys.write_text("$root/empty.rs", "")?
+        let g = bloodcodegraph.api.CodeGraph.init_sync(root, "")?
+        defer g.destroy()
+        let phases: Vec<str> = []
+        let first = g.index_all_with_progress { p => phases.push(p.phase.clone()) }?
+        assert first.success && first.files_indexed == 4
+        assert phases.contains("Parsing code") && phases.contains("Synthesizing graph")
+        let again = g.index_all()?
+        assert again.edges_created == first.edges_created && again.nodes_created == first.nodes_created
+        let selected = g.index_files(["check_test.py"])?
+        assert selected.files_indexed == 1
+        g.close()
+        let graph = bloodcodegraph.api.CodeGraph.open_read_only(root, "")?
+        defer graph.destroy()
+        let status = graph.status()?
+        assert status.extraction_version == .Some(29) && status.stats.edge_count == first.edges_created
+        assert graph.get_detected_frameworks().contains("express")
+        assert graph.get_nodes_by_kind(.Route).len() == 1
+        assert graph.get_nodes_in_file("empty.rs").len() == 1
+        assert graph.search_nodes("compute", .None).len() == 1
+        let id = graph.get_nodes_by_name("compute")[0].id.clone()
+        assert graph.get_callers(id, 1).len() == 2
+        assert graph.connection()?.graph_strings("SELECT source FROM edges WHERE source='file:check_test.py' AND kind='calls' AND line=2 AND col=0")? == ["file:check_test.py"]
+        let denied: Option<bloodcodegraph.model.IndexResult> = try graph.index_all()
+        assert denied.is_none()
+    }
+}
+
+test "selected replacement preserves other files and restores static callers after removal" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.write_text("$root/lib.py", "def calculate(): return 1\n")?
+        std.sys.write_text("$root/main.py", "from lib import calculate\ndef entry(): return calculate()\n")?
+        let g = bloodcodegraph.api.CodeGraph.init_sync(root, "")?
+        defer g.destroy()
+        let _ = g.index_all()?
+        let db = g.connection()?
+        let .Some(old) = db.get_file_by_path("main.py")? else { assert false; return }
+        let original = g.get_nodes_by_name("calculate")[0].id.clone()
+        let callers: Vec<str> = []
+        for c in g.get_callers(original, 1) {
+            if c.edge.kind == .Calls { callers.push(c.node.name.clone()) }
+        }
+        assert callers == ["entry"]
+        db.exec("UPDATE project_metadata SET value='28' WHERE key='indexed_with_extraction_version'")?
+        std.sys.write_text("$root/main.py", "")?
+        std.sys.Fs.remove("$root/lib.py")?
+        assert g.index_files(["lib.py"])?.files_indexed == 0
+        assert g.get_nodes_by_name("calculate").is_empty()
+        assert !db.get_pending_incoming("lib.py")?.is_empty()
+        std.sys.write_text("$root/lib.py", "\ndef calculate(): return 2\n")?
+        let result = g.index_files(["./lib.py","$root/lib.py"])?
+        assert result.files_indexed == 1 && result.edges_created > 0
+        let target = g.get_nodes_by_name("calculate")[0].id.clone()
+        let restored: Vec<str> = []
+        for c in g.get_callers(target, 1) {
+            if c.edge.kind == .Calls { restored.push(c.node.name.clone()) }
+        }
+        assert restored == ["entry"]
+        assert g.status()?.stale && g.status()?.extraction_version == .Some(28)
+        assert db.get_pending_incoming("lib.py")?.is_empty()
+        let .Some(current) = db.get_file_by_path("main.py")? else { assert false; return }
+        assert old.content_hash == current.content_hash && old.indexed_at == current.indexed_at
+        let invalid: Option<bloodcodegraph.model.IndexResult> = try g.index_files(["main.py","../bad.py"])
+        assert invalid.is_none() && g.get_nodes_by_name("entry").len() == 1
+        assert g.index_files([])?.files_indexed == 0
+    }
+}
+
+test "post failure retains pending work and previous success until retry without edits" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let g = bloodcodegraph.api.CodeGraph.init_sync(root, "")?
+        defer g.destroy()
+        let db = g.connection()?
+        assert g.index_all()?.files_indexed == 0 && g.status()?.extraction_version.is_none()
+        std.sys.write_text("$root/a.py", "def initial(): pass")?
+        let _ = g.index_all()?
+        db.exec("UPDATE files SET indexed_at=42")?
+        db.exec(r#"
+            CREATE TRIGGER stop_post BEFORE DELETE ON project_metadata WHEN OLD.key='pending_graph_finalization'
+            BEGIN SELECT RAISE(ABORT,'cannot finalize'); END
+        "#)?
+        std.sys.write_text("$root/a.py", "def changed(): pass\ndef other(): changed()")?
+        let failed: Option<bloodcodegraph.model.IndexResult> = try g.index_all()
+        assert failed.is_none() && g.get_nodes_by_name("changed").len() == 1
+        assert db.get_unresolved_references_count()? == 0
+        assert db.graph_strings("SELECT value FROM project_metadata WHERE key='pending_graph_finalization'")?.len() == 1
+        assert g.status()?.last_indexed_at == .Some(42) && g.get_last_indexed_at() == .Some(42)
+        db.exec("DROP TRIGGER stop_post")?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_graph(root, "")?)
+        defer ctx.close()
+        finalize_index(db, mut ctx) { _ => }?
+        assert (g.get_last_indexed_at() ?? 0) > 42
+        assert db.graph_strings("SELECT key FROM project_metadata WHERE key LIKE 'pending_%'")?.is_empty()
+    }
+}
+
+test "direct disk and buffer methods report missing reads and never write buffer contents to disk" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let g = bloodcodegraph.api.CodeGraph.init_sync(root, ".custom")?
+        defer g.destroy()
+        assert g.index_file_with_content("a.py", "def virtual(): pass")?.errors.is_empty()
+        assert !std.sys.Fs.exists("$root/a.py")?
+        assert g.index_file("a.py")?.errors[0].code == .Some("file_error")
+        assert g.get_nodes_by_name("virtual").len() == 1
+        std.sys.write_text("$root/a.py", "def actual(): pass")?
+        assert g.index_file("$root/a.py")?.errors.is_empty()
+        assert g.get_nodes_by_name("virtual").is_empty() && g.get_nodes_by_name("actual").len() == 1
+    }
+}
+
+test "unreadable listed file rolls back the batch and invalid UTF8 is counted as skipped" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let g = bloodcodegraph.api.CodeGraph.init_sync(root, "")?
+        defer g.destroy()
+        std.sys.write_text("$root/a.py", "def original(): pass")?
+        std.sys.Fs.write("$root/b.py", [255])?
+        let initial = g.index_all()?
+        assert initial.files_indexed == 1 && initial.files_skipped == 1 && initial.files_errored == 0
+        std.sys.write_text("$root/a.py", "def newer(): pass")?
+        let failed: Option<bloodcodegraph.model.IndexResult> = try g.index_all_with_progress { p =>
+            if p.current_file == .Some("b.py") {
+                let _ = try std.sys.Fs.remove("$root/b.py")
+                let _ = try std.sys.Fs.make_dir_all("$root/b.py")
+            }
+        }
+        assert failed.is_none()
+        assert g.get_nodes_by_name("original").len() == 1 && g.get_nodes_by_name("newer").is_empty()
+        assert g.connection()?.graph_strings("SELECT key FROM project_metadata WHERE key LIKE 'pending_%'")?.is_empty()
+    }
+}
+
+test "selected replacement counts inserted edges even at constant graph size and retires stale registrations" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let g = bloodcodegraph.api.CodeGraph.init_sync(root, "")?
+        defer g.destroy()
+        std.sys.write_text("$root/bus.ts", "export function send(bus:any){ bus.emit('ping'); }")?
+        std.sys.write_text("$root/handler.ts", "export function pong(){}")?
+        std.sys.write_text("$root/wire.ts", "import { pong } from './handler';\nbus.on('ping', pong);")?
+        let batch = g.index_all()?
+        assert batch.edges_created == g.status()?.stats.edge_count
+        let db = g.connection()?
+        let src = g.get_nodes_by_name("send")[0].id.clone()
+        let dst = g.get_nodes_by_name("pong")[0].id.clone()
+        let links = db.get_outgoing_edges(src, .Some([.Calls]), .Some("heuristic"))?
+        assert links.len() == 1 && links[0].target == dst
+        let sql = "SELECT source || '->' || target || ':' || kind || ':' || coalesce(metadata,'') FROM edges ORDER BY 1"
+        let expected = db.graph_strings(sql)?
+        assert g.index_files(["wire.ts"])?.edges_created > 0
+        let actual = db.graph_strings(sql)?
+        assert actual == expected
+        assert g.status()?.stats.edge_count == batch.edges_created
+        std.sys.Fs.remove("$root/wire.ts")?
+        let _ = g.index_files(["wire.ts"])?
+        assert db.get_outgoing_edges(src, .Some([.Calls]), .Some("heuristic"))?.is_empty()
+    }
+}

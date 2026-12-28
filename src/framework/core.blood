@@ -57,6 +57,12 @@ pub fn FrameworkRegistry.detect(registry: FrameworkRegistry, mut ctx: bloodcodeg
     move active
 }
 
+pub fn DetectedFrameworks.names(active: DetectedFrameworks) -> Vec<str> {
+    let names: Vec<str> = []
+    for rule in active.rules { names.push(rule.name.clone()) }
+    move names
+}
+
 pub fn DetectedFrameworks.applicable(active: DetectedFrameworks, language: bloodcodegraph.model.Language) -> Vec<str> {
     let names: Vec<str> = []
     for rule in active.rules {

@@ -52,7 +52,6 @@ pub fn CodeGraph.status(g: CodeGraph) -> ProjectStatus
     // Keep this cursor alive so all group counts share the metadata read snapshot.
     let s = db.prepare(r#"
         SELECT (SELECT MAX(version) FROM schema_versions),
-               (SELECT MAX(indexed_at) FROM files),
                (SELECT value FROM project_metadata WHERE key='indexed_with_version'),
                (SELECT value FROM project_metadata WHERE key='indexed_with_extraction_version'),
                (SELECT journal_mode FROM pragma_journal_mode)
@@ -60,13 +59,13 @@ pub fn CodeGraph.status(g: CodeGraph) -> ProjectStatus
     defer s.finalize()
     if !s.step()? { fail ProjectError { code: "INVALID_DIRECTORY" } }
     if s.column(0)? is .Integer(n) { result.schema_version = .Some(n) }
-    if s.column(1)? is .Integer(ms) {
+    if db.get_last_indexed_at()? is .Some(ms) {
         result.last_indexed_at = .Some(ms)
         result.stats.last_updated = ms
     }
-    if s.column(2)? is .Text(v) { result.indexed_with_version = .Some(v.clone()) }
-    if s.column(3)? is .Text(v) { result.extraction_version = (try std.num.parse_u64(v)).ok() }
-    if s.column(4)? is .Text(mode) { result.journal_mode = mode.clone() }
+    if s.column(1)? is .Text(v) { result.indexed_with_version = .Some(v.clone()) }
+    if s.column(2)? is .Text(v) { result.extraction_version = (try std.num.parse_u64(v)).ok() }
+    if s.column(3)? is .Text(mode) { result.journal_mode = mode.clone() }
     result.stale = result.last_indexed_at.is_some() && is_outdated(result.extraction_version)
     let rows = db.prepare(r#"
         SELECT 0, kind, COUNT(*) FROM nodes GROUP BY kind
