@@ -1,0 +1,282 @@
+namespace bloodcodegraph.framework
+
+pub fn register_mobile(mut rules: FrameworkRegistry) {
+    rules.register("react-native-bridge", "react-native-bridge", .Some([.JavaScript, .TypeScript, .Tsx, .Jsx, .ObjC]))
+    rules.register("expo-modules", "expo-modules", .Some([.Swift, .Kotlin]))
+    rules.register("fabric-view", "fabric-view", .Some([.TypeScript, .Tsx, .ObjC, .Java, .Kotlin]))
+}
+
+priv fn mobile_matches(pattern: str, code: str) -> Vec<regex.Captures> {
+    let matcher = regex.Matcher.compile(pattern, regex.CompileOptions { ucp: true, budget: .Runtime }) catch { _ => return [] }
+    matcher.captures_all(code)
+}
+
+priv fn mobile_first(pattern: str, code: str) -> Option<str> {
+    for cap in mobile_matches(pattern, code) { return cap.text(code, 1) }
+    .None
+}
+
+priv fn mobile_package(mut ctx: bloodcodegraph.resolve.ResolutionContext, path: str, expo: bool) -> bool needs { std.sys.Fs } {
+    let pkg = bloodcodegraph.extract.strip_comments_for_regex(ctx.read_file(path) ?? "", .JavaScript)
+    if expo { return pkg.contains("expo-modules-core") }
+    pkg.contains("\"react-native\"") || pkg.contains("'react-native'")
+}
+
+priv fn mobile_objc(path: str) -> bool { path.ends_with(".m") || path.ends_with(".mm") }
+priv fn mobile_ts(path: str) -> bool { path.ends_with(".ts") || path.ends_with(".tsx") }
+
+pub layer MobileHooks: FrameworkHooks needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite } {
+    fn detect(key: str, mut ctx: bloodcodegraph.resolve.ResolutionContext) -> bool fails { bloodcodegraph.db.SqlError } {
+        let expo = key == "expo-modules"
+        if !expo && key != "react-native-bridge" && key != "fabric-view" { return false }
+        if mobile_package(mut ctx, "package.json", expo) { return true }
+        if key == "fabric-view" {
+            for base in ["packages", "apps", "modules", "libraries"] {
+                let .Ready(dir) = bloodcodegraph.project.within_root(ctx.get_project_root(), base) else { continue }
+                for entry in std.sys.Fs.list(dir) ?? [] {
+                    if entry.kind == .Dir && mobile_package(mut ctx, "$base/${entry.name}/package.json", false) { return true }
+                }
+            }
+            return false
+        }
+        let count: u64 = 0
+        for path in ctx.get_all_files()? {
+            if count == 200 { break }
+            count += 1
+            if expo {
+                if !path.ends_with(".swift") && !path.ends_with(".kt") { continue }
+                let language = if path.ends_with(".kt") { bloodcodegraph.model.Language.Kotlin } else { bloodcodegraph.model.Language.Swift }
+                let code = bloodcodegraph.extract.strip_comments_for_regex(ctx.read_file(path) ?? "", language)
+                if expo_class(code) is .Some(_) && !expo_declarations(code).is_empty() { return true }
+            } else if mobile_objc(path) || mobile_ts(path) {
+                let language = if mobile_objc(path) { bloodcodegraph.model.Language.ObjC } else { bloodcodegraph.model.Language.TypeScript }
+                let code = bloodcodegraph.extract.mask_non_code(ctx.read_file(path) ?? "", language)
+                if mobile_objc(path) && code.contains("RCT_EXPORT_MODULE") { return true }
+                if mobile_ts(path) && code.contains("TurboModuleRegistry.get") { return true }
+            }
+        }
+        false
+    }
+
+    fn extract(key: str, path: str, source: str, language: bloodcodegraph.model.Language,
+        nodes: Vec<bloodcodegraph.model.Node>) -> bloodcodegraph.resolve.FrameworkExtractionResult {
+        let result = bloodcodegraph.resolve.FrameworkExtractionResult { nodes: [], references: [] }
+        let code = if mobile_objc(path) { bloodcodegraph.extract.mask_non_code(source, language) }
+            else { bloodcodegraph.extract.strip_comments_for_regex(source, language) }
+        if key == "react-native-bridge" && mobile_objc(path) && code.contains("RCT_EXPORT_MODULE") {
+            let seen: Set<str> = Set.new()
+            for item in objc_exports(code) {
+                if !seen.insert(item.name.clone()) { continue }
+                let full = "${item.module_name}.${item.name}"
+                result.nodes.push(mobile_node(path, language, .Method, item.name, item.line, "rn-export:$path:$full",
+                    full, .Some("RCT_EXPORT_METHOD(${item.selector}:...)"),
+                    "RCT_EXPORT_METHOD ${item.selector} (module ${item.module_name})"))
+            }
+        } else if key == "expo-modules" {
+            expo_nodes(path, language, code, mut result.nodes)
+        } else if key == "fabric-view" {
+            fabric_nodes(path, language, code, mut result.nodes)
+        }
+        move result
+    }
+
+    fn claims_reference(key: str, name: str) -> bool { false }
+
+    fn resolve(key: str, reference: bloodcodegraph.resolve.UnresolvedRef, mut ctx: bloodcodegraph.resolve.ResolutionContext)
+        -> Option<bloodcodegraph.resolve.ResolvedRef> fails { bloodcodegraph.db.SqlError } {
+        let lang = reference.language
+        if key != "react-native-bridge" || (lang != .JavaScript && lang != .Jsx && lang != .TypeScript && lang != .Tsx) { return .None }
+        let parts = reference.reference_name.split(".")
+        let name = parts[parts.len() - 1].clone()
+        for builtin in ["addListener", "removeListeners", "remove", "invalidate", "startObserving", "stopObserving"] {
+            if name == builtin { return .None }
+        }
+        let id = bridge_target(name, mut ctx)? ?? return .None
+        .Some(bloodcodegraph.resolve.ResolvedRef { original: reference.clone(), target_node_id: move id,
+            confidence: 0.6, resolved_by: .Framework })
+    }
+
+    fn post_extract(key: str, mut ctx: bloodcodegraph.resolve.ResolutionContext)
+        -> Vec<bloodcodegraph.model.Node> fails { bloodcodegraph.db.SqlError } { [] }
+}
+
+priv fn mobile_node(path: str, language: bloodcodegraph.model.Language, kind: bloodcodegraph.model.NodeKind,
+    name: str, line: u64, id: str, qualified: str, signature: Option<str>, doc: str)
+    -> bloodcodegraph.model.Node needs { std.sys.Clock } {
+    bloodcodegraph.model.Node { id: id.clone(), kind, name: name.clone(), qualified_name: "$path::$qualified",
+        file_path: path.clone(), language, start_line: line, end_line: line, start_column: 0, end_column: name.len(),
+        signature: signature.clone(), docstring: .Some(doc.clone()), is_exported: .Some(true), updated_at: std.sys.Clock.wall().ns / 1000000 }
+}
+
+priv struct BridgeExport {
+    priv module_name: str
+    priv name: str
+    priv selector: str
+    priv line: u64
+}
+
+priv fn objc_class_name(code: str) -> Option<str> {
+    mobile_first(r#"@implementation\s+([A-Za-z_][A-Za-z0-9_]*)"#, code)
+}
+
+priv fn objc_exports(code: str) -> Vec<BridgeExport> {
+    if !code.contains("RCT_EXPORT_METHOD") && !code.contains("RCT_REMAP_METHOD") { return [] }
+    let module_name = mobile_first(r#"RCT_EXPORT_MODULE\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)?\s*\)"#, code) ?? ""
+    if module_name.is_empty() {
+        let cls = objc_class_name(code) ?? return []
+        module_name = if cls.starts_with("RCT") && cls.len() > 3 { cls[3..cls.len()].clone() } else { cls.clone() }
+    }
+    let exports: Vec<BridgeExport> = []
+    let index = bloodcodegraph.model.LineIndex.new(code)
+    for pattern in [r#"RCT_EXPORT_METHOD\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)"#,
+        r#"RCT_REMAP_METHOD\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*,\s*([A-Za-z_][A-Za-z0-9_]*)"#] {
+        for cap in mobile_matches(pattern, code) {
+            let span = cap.get(0) ?? continue
+            let name = cap.text(code, 1) ?? continue
+            exports.push(BridgeExport { module_name: module_name.clone(), name: name.clone(),
+                selector: cap.text(code, 2) ?? name.clone(), line: index.position(span.lo).line })
+        }
+    }
+    move exports
+}
+
+priv fn jvm_exports_method(code: str, name: str) -> bool {
+    if !code.contains("@ReactMethod") { return false }
+    if mobile_first(r#"\bgetName\s*\([^)]*\)\s*(?::\s*String)?\s*(?:=\s*|\{[^}]*return\s*)"([^"]+)""#, code) is .None &&
+        mobile_first(r#"\bclass\s+([A-Za-z_][A-Za-z0-9_]*)\b[^{]*(?:ReactContextBaseJavaModule|ReactPackage)"#, code) is .None {
+        return false
+    }
+    let pattern = r#"@ReactMethod\b[^{]*?(?:\bfun\s+|\bvoid\s+|\bpublic\s+\w[\w<>\[\]]*\s+)([A-Za-z_][A-Za-z0-9_]*)\s*\("#
+    for cap in mobile_matches(pattern, code) {
+        if (cap.text(code, 1) ?? "") == name { return true }
+    }
+    false
+}
+
+priv fn turbo_method(code: str, name: str) -> bool {
+    if !code.contains("TurboModuleRegistry.") { return false }
+    if mobile_first(r#"TurboModuleRegistry\.(?:getEnforcing|get)\s*<[^>]*>\s*\(\s*['"]([^'"]+)['"]\s*\)"#, code) is .None { return false }
+    let body = mobile_first(r#"(?s)export\s+interface\s+Spec\b[^{]*\{(.*?)\n\}"#, code) ?? return false
+    for cap in mobile_matches(r#"(?m)^\s*([A-Za-z_][A-Za-z0-9_]*)\s*\("#, body) {
+        if (cap.text(body, 1) ?? "") == name { return true }
+    }
+    false
+}
+
+// The bridge matches the last JS segment. Prefer a declaration in the
+// exporting file, then the first indexed method on the same platform.
+priv fn native_target(methods: Vec<bloodcodegraph.model.Node>, path: str, name: str, objc: bool) -> Option<str> {
+    let first: Option<str> = .None
+    for node in methods {
+        if objc {
+            if node.language != .ObjC || node.name.split(":")[0] != name { continue }
+        } else if (node.language != .Java && node.language != .Kotlin) || node.name != name { continue }
+        if node.file_path == path { return .Some(node.id.clone()) }
+        if first is .None { first = .Some(node.id.clone()) }
+    }
+    move first
+}
+
+priv fn bridge_target(name: str, mut ctx: bloodcodegraph.resolve.ResolutionContext) -> Option<str>
+    needs { std.sys.Fs, bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let methods = ctx.get_nodes_by_kind(.Method)?
+    let android: Option<str> = .None
+    for path in ctx.get_all_files()? {
+        if mobile_objc(path) {
+            let code = bloodcodegraph.extract.mask_non_code(ctx.read_file(path) ?? "", .ObjC)
+            for item in objc_exports(code) {
+                if item.name != name { continue }
+                let id = native_target(methods, path, item.selector, true) ?? continue
+                return .Some(move id)
+            }
+        } else if (path.ends_with(".java") || path.ends_with(".kt")) && android is .None {
+            let lang = if path.ends_with(".kt") { bloodcodegraph.model.Language.Kotlin } else { bloodcodegraph.model.Language.Java }
+            let code = bloodcodegraph.extract.strip_comments_for_regex(ctx.read_file(path) ?? "", lang)
+            if jvm_exports_method(code, name) { android = native_target(methods, path, name, false) }
+        } else if mobile_ts(path) {
+            let code = bloodcodegraph.extract.strip_comments_for_regex(ctx.read_file(path) ?? "", .TypeScript)
+            if !turbo_method(code, name) { continue }
+            if native_target(methods, "", name, true) is .Some(id) { return .Some(id.clone()) }
+            if android is .None { android = native_target(methods, "", name, false) }
+        }
+    }
+    move android
+}
+
+priv fn expo_class(code: str) -> Option<str> {
+    mobile_first(r#"\bclass\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*Module\b"#, code)
+}
+
+priv fn expo_declarations(code: str) -> Vec<regex.Captures> {
+    mobile_matches(r#"\b(Function|AsyncFunction|Property|Constants)\s*(?:<[^(]*>)?\s*\(\s*["']([A-Za-z_][A-Za-z0-9_]*)["']"#, code)
+}
+
+priv fn expo_nodes(path: str, language: bloodcodegraph.model.Language, code: str, mut nodes: Vec<bloodcodegraph.model.Node>)
+    needs { std.sys.Clock } {
+    let cls = expo_class(code) ?? return
+    let owner = mobile_first(r#"\bName\s*\(\s*["']([A-Za-z_][A-Za-z0-9_]*)["']"#, code) ?? cls.clone()
+    let index = bloodcodegraph.model.LineIndex.new(code)
+    let seen: Set<str> = Set.new()
+    for cap in expo_declarations(code) {
+        let span = cap.get(0) ?? continue
+        let kind = cap.text(code, 1) ?? continue
+        let name = cap.text(code, 2) ?? continue
+        let line = index.position(span.lo).line
+        let id = "expo-module:$path:$owner:$name:$line"
+        if !seen.insert(id.clone()) { continue }
+        let sig = "$kind(\"$name\")"
+        nodes.push(mobile_node(path, language, .Method, name, line, id, "$owner.$name", .Some(sig.clone()),
+            "Expo Modules $sig in $owner"))
+    }
+}
+
+priv fn fabric_nodes(path: str, language: bloodcodegraph.model.Language, code: str, mut nodes: Vec<bloodcodegraph.model.Node>)
+    needs { std.sys.Clock } {
+    if mobile_ts(path) && !code.contains("codegenNativeComponent") { return }
+    if mobile_objc(path) && !code.contains("_VIEW_PROPERTY") { return }
+    if (path.ends_with(".java") || path.ends_with(".kt")) && !code.contains("@ReactProp") { return }
+    let index = bloodcodegraph.model.LineIndex.new(code)
+    if mobile_ts(path) {
+        let pattern = r#"\bcodegenNativeComponent\s*(?:<[^>]+>)?\s*\(\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"]"#
+        for cap in mobile_matches(pattern, code) {
+            let span = cap.get(0) ?? continue
+            let name = cap.text(code, 1) ?? continue
+            let line = index.position(span.lo).line
+            nodes.push(mobile_node(path, language, .Component, name, line, "fabric-component:$path:$name:$line",
+                name, .Some("codegenNativeComponent<NativeProps>('$name')"), "Fabric/Codegen native component '$name'"))
+        }
+        if nodes.is_empty() { return }
+        let body = mobile_first(r#"(?s)export\s+interface\s+NativeProps\b[^{]*\{(.*?)\n\}"#, code) ?? return
+        for cap in mobile_matches(r#"(?m)^\s*([A-Za-z_][A-Za-z0-9_]*)\??\s*:"#, body) {
+            let prop = cap.text(body, 1) ?? continue
+            let line = index.position(code.find(prop) ?? 0).line
+            nodes.push(mobile_node(path, language, .Property, prop, line, "fabric-prop:$path:$prop:$line",
+                "NativeProps.$prop", .None, "Fabric NativeProps prop '$prop'"))
+        }
+        return
+    }
+    let objc = mobile_objc(path)
+    if !objc && !path.ends_with(".java") && !path.ends_with(".kt") { return }
+    let cls = if objc { objc_class_name(code) } else { mobile_first(r#"\bclass\s+([A-Za-z_][A-Za-z0-9_]*)\b"#, code) }
+    let manager = cls ?? return
+    if !manager.ends_with("Manager") { return }
+    let pattern = if objc { r#"\bRCT_(?:EXPORT|CUSTOM|REMAP)_VIEW_PROPERTY\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)"# }
+        else { r#"@ReactProp\s*\(\s*(?:name\s*=\s*)?"([^"]+)""# }
+    let props = mobile_matches(pattern, code)
+    if props.is_empty() { return }
+    let start: u64 = if manager.starts_with("RCT") { 3 } else { 0 }
+    let end = manager.len() - if manager.ends_with("ViewManager") { 11 } else { 7 }
+    let name = manager[start..end].clone()
+    let line = index.position(code.find(manager) ?? 0).line
+    nodes.push(mobile_node(path, language, .Component, name, line, "fabric-component:$path:$name:$line",
+        name, .Some("class $manager : ViewManager"), "React Native view-manager component '$name'"))
+    let seen: Set<str> = Set.new()
+    for cap in props {
+        let span = cap.get(0) ?? continue
+        let prop = cap.text(code, 1) ?? continue
+        if !seen.insert(prop.clone()) { continue }
+        let at = index.position(span.lo).line
+        nodes.push(mobile_node(path, language, .Property, prop, at, "fabric-prop:$path:$prop:$at",
+            "$name.$prop", .None, "React Native view prop '$prop' on $name"))
+    }
+}

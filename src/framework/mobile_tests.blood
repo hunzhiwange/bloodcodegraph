@@ -1,0 +1,190 @@
+namespace bloodcodegraph.framework
+
+priv fn mobile_registry() -> FrameworkRegistry {
+    let rules = FrameworkRegistry.new()
+    register_mobile(mut rules)
+    move rules
+}
+
+test "Mobile detection ignores commented markers and isolates workspace Fabric" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, MobileHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        std.sys.write_text("$root/package.json", "// 'react-native' expo-modules-core\n{}")?
+        let empty = mobile_registry().detect(mut ctx)
+        assert empty.applicable(.ObjC).is_empty() && empty.applicable(.Kotlin).is_empty()
+        std.sys.Fs.make_dir_all("$root/apps/demo")?
+        std.sys.write_text("$root/apps/demo/package.json", "{\"dependencies\":{\"react-native\":\"*\"}}")?
+        let active = mobile_registry().detect(mut ctx)
+        assert active.applicable(.Tsx) == ["fabric-view"] && active.applicable(.Jsx).is_empty()
+    }
+}
+
+priv fn mobile_file(db: bloodcodegraph.db.Connection, root: str, path: str, source: str,
+    language: bloodcodegraph.model.Language, nodes: Vec<bloodcodegraph.model.Node>)
+    needs { std.sys.Fs, bloodcodegraph.db.Sqlite } fails { std.sys.IoError, bloodcodegraph.db.SqlError } {
+    std.sys.write_text("$root/$path", source)?
+    db.upsert_file(bloodcodegraph.model.FileRecord { path: path.clone(), content_hash: source.clone(),
+        language, size: source.len(), modified_at: 1, indexed_at: 1, node_count: nodes.len() })?
+    for node in nodes { db.insert_node(node)? }
+}
+
+priv fn mobile_call(name: str) -> bloodcodegraph.resolve.UnresolvedRef {
+    bloodcodegraph.resolve.UnresolvedRef { from_node_id: "caller", reference_name: name.clone(), reference_kind: .Calls,
+        line: 2, column: 4, file_path: "app.js", language: .JavaScript }
+}
+
+test "React Native exports preserve selector aliases and prefer Objective-C over same-name Android methods" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, MobileHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let ios = "@implementation RCTMaps\n- (void)locate:(id)x {}\nRCT_EXPORT_MODULE()\nRCT_REMAP_METHOD(findMap, locate:(id)x)\n// RCT_EXPORT_METHOD(no)\nRCT_EXPORT_METHOD(load)\nRCT_EXPORT_METHOD(load)\nRCT_EXPORT_METHOD(addListener)\n@end"
+        let java = "class MapModule extends ReactContextBaseJavaModule {\n@ReactMethod public void load() {}\n@ReactMethod public void zoom() {}\n}"
+        let kt = "class Other {\n fun getName(): String = \"Other\"\n @ReactMethod fun scan() {}\n fun hidden() {}\n}"
+        mobile_file(db, root, "Maps.mm", ios, .ObjC, bloodcodegraph.extract.extract_objc("Maps.mm", ios).nodes)?
+        mobile_file(db, root, "Android.java", java, .Java, bloodcodegraph.extract.extract_jvm("Android.java", java, .Java).nodes)?
+        mobile_file(db, root, "Other.kt", kt, .Kotlin, bloodcodegraph.extract.extract_jvm("Other.kt", kt, .Kotlin).nodes)?
+        let js = "function run() {\n    NativeModules.Maps.load();\n}"
+        let app = bloodcodegraph.extract.extract_js("app.js", js, .JavaScript)
+        mobile_file(db, root, "app.js", js, .JavaScript, app.nodes)?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let active = mobile_registry().detect(mut ctx)
+        assert active.applicable(.Jsx) == ["react-native-bridge"] && active.applicable(.Java).is_empty()
+        let nodes: Vec<bloodcodegraph.model.Node> = []
+        assert active.extract("Maps.mm", ios, .ObjC, mut nodes).is_empty()
+        assert nodes.len() == 3 && nodes[0].id == "rn-export:Maps.mm:Maps.load" && nodes[0].start_line == 6
+        assert nodes[2].qualified_name == "Maps.mm::Maps.findMap" && nodes[2].start_line == 4
+        assert nodes[2].signature == .Some("RCT_EXPORT_METHOD(locate:...)") && nodes[2].is_exported == .Some(true)
+        for node in nodes { db.insert_node(node)? }
+        let ref = mobile_call("NativeModules.Maps.load")
+        // The JS extractor strips nested receivers. Both forms must bind identically.
+        assert app.unresolved_references.len() == 1
+        let call = app.unresolved_references[0]
+        assert call.reference_kind == .Calls && call.reference_name == "load" && call.line == 2 && call.column == 4
+        let raw = bloodcodegraph.resolve.UnresolvedRef { from_node_id: call.from_node_id.clone(),
+            reference_name: call.reference_name.clone(), reference_kind: call.reference_kind,
+            line: call.line, column: call.column, file_path: "app.js", language: .JavaScript }
+        let bare = active.resolve(raw, mut ctx)? ?? fail bloodcodegraph.db.bad_column(4)
+        assert bare.target_node_id == nodes[0].id && bare.original.from_node_id == app.nodes[1].id
+        let hit = active.resolve(ref, mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
+        assert hit.target_node_id == nodes[0].id && hit.confidence == 0.6 && hit.resolved_by == .Framework
+        assert hit.original.line == 2 && hit.original.reference_name == ref.reference_name
+        for name in ["findMap", "zoom", "scan"] {
+            let resolved = active.resolve(mobile_call(name), mut ctx)? ?? fail bloodcodegraph.db.bad_column(1)
+            let target = ctx.get_node_by_id(resolved.target_node_id)? ?? fail bloodcodegraph.db.bad_column(2)
+            if name == "findMap" { assert target.name == "locate:" && target.file_path == "Maps.mm" }
+            if name == "zoom" { assert target.name == name && target.language == .Java }
+            if name == "scan" { assert target.name == name && target.language == .Kotlin }
+        }
+        for name in ["addListener", "hidden", "no"] { assert active.resolve(mobile_call(name), mut ctx)? is .None }
+        ref.language = .ObjC
+        assert active.resolve(ref, mut ctx)? is .None
+        assert active.extract("Alt.m", "RCT_EXPORT_MODULE(Alias)\nRCT_EXPORT_METHOD(load)", .ObjC, mut nodes).is_empty()
+        assert nodes[3].id == "rn-export:Alt.m:Alias.load"
+    }
+}
+
+test "TurboModule specs require an indexed native method and skip comment-only signals" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, MobileHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let source = "export interface Spec extends TurboModule {\n compute(): number;\n missing(): void;\n}\nexport default TurboModuleRegistry.getEnforcing<Spec>('Calc');"
+        let native = "@implementation Calculator\n- (void)compute {}\n@end"
+        mobile_file(db, root, "Calc.m", native, .ObjC, bloodcodegraph.extract.extract_objc("Calc.m", native).nodes)?
+        mobile_file(db, root, "Fake.ts", "/* TurboModuleRegistry.get */", .TypeScript, [])?
+        mobile_file(db, root, "Fake.swift", "// class Foo: Module { Function(\"snap\") }", .Swift, [])?
+        mobile_file(db, root, "Fake.m", "// RCT_EXPORT_MODULE()", .ObjC, [])?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let empty = mobile_registry().detect(mut ctx)
+        assert empty.applicable(.TypeScript).is_empty() && empty.applicable(.Swift).is_empty()
+        let spec = bloodcodegraph.extract.extract_ts("Spec.ts", source, .TypeScript)
+        mobile_file(db, root, "Spec.ts", source, .TypeScript, spec.nodes)?
+        ctx.clear_caches()
+        let active = mobile_registry().detect(mut ctx)
+        assert active.applicable(.TypeScript) == ["react-native-bridge"]
+        let hit = active.resolve(mobile_call("Calc.compute"), mut ctx)? ?? fail bloodcodegraph.db.bad_column(3)
+        let target = ctx.get_node_by_id(hit.target_node_id)? ?? fail bloodcodegraph.db.bad_column(5)
+        assert target.file_path == "Calc.m" && target.name == "compute" && target.start_line == 2
+        assert active.resolve(mobile_call("missing"), mut ctx)? is .None
+    }
+}
+
+test "Expo module names, generic functions and line identities stay distinct across platforms" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, MobileHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let swift = "class CameraModule: Module {\n func definition() -> ModuleDefinition {\n Name(\"Camera\")\n AsyncFunction(\"snap\") {}\n Property(\"size\") {}\n // Function(\"skip\")\n Constants(\"modes\")\n }\n}"
+        let kotlin = "class Camera : Module() {\n override fun definition() = ModuleDefinition {\n AsyncFunction<String>(\"snap\") {}\n Function(\"zoom\") {}\n }\n}"
+        mobile_file(db, root, "Camera.swift", swift, .Swift, bloodcodegraph.extract.extract_swift("Camera.swift", swift).nodes)?
+        mobile_file(db, root, "Camera.kt", kotlin, .Kotlin, bloodcodegraph.extract.extract_jvm("Camera.kt", kotlin, .Kotlin).nodes)?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let active = mobile_registry().detect(mut ctx)
+        assert active.applicable(.Swift) == ["expo-modules"] && active.applicable(.JavaScript).is_empty()
+        let nodes: Vec<bloodcodegraph.model.Node> = []
+        assert active.extract("Camera.swift", swift, .Swift, mut nodes).is_empty()
+        assert active.extract("Camera.kt", kotlin, .Kotlin, mut nodes).is_empty()
+        assert nodes.len() == 5 && nodes[0].id == "expo-module:Camera.swift:Camera:snap:4"
+        assert nodes[0].kind == .Method && nodes[0].qualified_name == "Camera.swift::Camera.snap"
+        assert nodes[1].name == "size" && nodes[2].name == "modes" && nodes[2].start_line == 7
+        assert nodes[3].id == "expo-module:Camera.kt:Camera:snap:3" && nodes[3].language == .Kotlin
+        assert nodes[3].signature == .Some("AsyncFunction(\"snap\")") && nodes[4].name == "zoom"
+        let extra = "class Other : Module { Function(\"snap\") {} Function(\"snap\") {} }"
+        assert active.extract("Other.kt", extra, .Kotlin, mut nodes).is_empty()
+        assert active.extract("Bad.swift", "class Other { Function(\"snap\") }", .Swift, mut nodes).is_empty()
+        assert nodes.len() == 6 && nodes[5].qualified_name == "Other.kt::Other.snap"
+        assert active.resolve(mobile_call("snap"), mut ctx)? is .None
+    }
+}
+
+test "Fabric requires registrations and keeps prop owners and manager names on each platform" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, MobileHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.write_text("$root/package.json", r#"{"dependencies":{"react-native":"*","expo-modules-core":"*"}}"#)?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_graph(root, "")?)
+        defer ctx.close()
+        let active = mobile_registry().detect(mut ctx)
+        assert active.applicable(.Kotlin) == ["expo-modules", "fabric-view"]
+        assert active.applicable(.Tsx) == ["react-native-bridge", "fabric-view"]
+        let nodes: Vec<bloodcodegraph.model.Node> = []
+        let props = "export interface NativeProps extends ViewProps {\n color?: string;\n // ghost: boolean;\n size: number;\n}\n"
+        let spec = "$props\nexport default codegenNativeComponent<NativeProps>('Map', {});"
+        assert active.extract("Map.tsx", spec, .Tsx, mut nodes).is_empty()
+        assert nodes.len() == 3 && nodes[0].id == "fabric-component:Map.tsx:Map:7" && nodes[0].kind == .Component
+        assert nodes[1].kind == .Property && nodes[1].id == "fabric-prop:Map.tsx:color:2"
+        assert nodes[2].qualified_name == "Map.tsx::NativeProps.size" && nodes[2].start_line == 4
+        let ios = "@implementation RCTMapViewManager\nRCT_CUSTOM_VIEW_PROPERTY(color, UIColor, Map)\nRCT_REMAP_VIEW_PROPERTY(color, tint, UIColor)\n@end"
+        let android = "class MapManager {\n @ReactProp(name = \"color\") fun setColor() {}\n}"
+        assert active.extract("Map.m", ios, .ObjC, mut nodes).is_empty()
+        assert active.extract("Map.kt", android, .Kotlin, mut nodes).is_empty()
+        assert nodes.len() == 7 && nodes[3].qualified_name == "Map.m::Map" && nodes[4].qualified_name == "Map.m::Map.color"
+        assert nodes[5].id == "fabric-component:Map.kt:Map:1" && nodes[6].id == "fabric-prop:Map.kt:color:2"
+        assert active.extract("Plain.ts", "$props// codegenNativeComponent('Missing')", .TypeScript, mut nodes).is_empty()
+        assert active.extract("Bad.java", "class Plain { @ReactProp(\"x\") }", .Java, mut nodes).is_empty()
+        assert active.extract("Bad.m", "@implementation RCTBadManager\n/* RCT_EXPORT_VIEW_PROPERTY(no, BOOL) */", .ObjC, mut nodes).is_empty()
+        assert active.extract("Unused.ts", "import {codegenNativeComponent} from 'react-native';\n$props", .TypeScript, mut nodes).is_empty()
+        assert nodes.len() == 7
+        assert active.extract("Chart.java", "class ChartManager {\n @ReactProp(\"color\") public void setColor() {} }", .Java, mut nodes).is_empty()
+        assert nodes[7].qualified_name == "Chart.java::Chart" && nodes[8].qualified_name == "Chart.java::Chart.color"
+        assert nodes.len() == 9 && active.post_extract(mut ctx)?.is_empty()
+        assert !active.claims_reference(.Tsx, "Map") && active.resolve(mobile_call("Map"), mut ctx)? is .None
+    }
+}
