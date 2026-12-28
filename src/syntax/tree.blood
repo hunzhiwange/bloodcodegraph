@@ -22,6 +22,8 @@ pub shareable extern service TreeSitter {
     priv fn root(h: u64) -> RawNode = "bcg_ts_root";
     priv fn absent(n: RawNode) -> i32 = "bcg_ts_null";
     priv fn kind(n: RawNode, mut buf: [u8]) -> u64 = "bcg_ts_kind";
+    priv fn abi(h: u64) -> u32 = "bcg_ts_abi";
+    priv fn child_field(n: RawNode, index: u32, mut buf: [u8]) -> u64 = "bcg_ts_child_field";
     priv fn range(n: RawNode) -> NodeRange = "bcg_ts_range";
     priv fn field(n: RawNode, key: [u8]) -> RawNode = "bcg_ts_field";
     priv fn parent(n: RawNode) -> RawNode = "bcg_ts_parent";
@@ -141,4 +143,20 @@ pub fn Tree.is_error(tree: Tree, node: Node) -> bool needs { TreeSitter } {
 
 pub fn Tree.has_error(tree: Tree, node: Node) -> bool needs { TreeSitter } {
     TreeSitter.has_error(checked(tree, node)) != 0
+}
+
+pub fn Tree.abi_version(tree: Tree) -> u32 needs { TreeSitter } {
+    TreeSitter.abi(tree.raw)
+}
+
+/// Index includes anonymous children. An empty name denotes an unlabelled child.
+pub fn Tree.child_field(tree: Tree, node: Node, index: u64) -> str needs { TreeSitter } {
+    if index >= tree.child_count(node) { return "" }
+    let bits = checked(tree, node)
+    let empty: Vec<u8> = []
+    let n = TreeSitter.child_field(bits, index.to_u32(), mut empty.slice_mut(0, 0))
+    if n == 0 { return "" }
+    let buf = Vec.zeroed_u8(n)
+    let _ = TreeSitter.child_field(bits, index.to_u32(), mut buf.slice_mut(0, n))
+    buf.into_str() ?? ""
 }

@@ -1,0 +1,126 @@
+namespace bloodcodegraph.cli
+
+test "add-lang checks repeated native parses and reports error trees on stdout" {
+    provide { std.sys.Host, bloodcodegraph.syntax.TreeSitter, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let path = "${tmp.path()}/sample.rs"
+        std.sys.write_text(path, "fn alpha() {}\n")?
+        let ok = command_add_lang(["add-lang", "check-grammar", "Rust", path.clone(), "2"])
+        assert ok.code == 0 && ok.stderr == ""
+        assert ok.stdout == "grammar: rust\n  ABI version: 15\n  parses: 2 clean / 0 with errors (of 2)\nRESULT: PASS - grammar parses cleanly through the Blood parser path.\n"
+        std.sys.write_text(path, "fn broken( {")?
+        let bad = command_add_lang(["add-lang", "check-grammar", "rust", path.clone()])
+        assert bad.code == 1 && bad.stderr == ""
+        assert bad.stdout.contains("0 clean / 20 with errors (of 20)\nRESULT: FAIL")
+        let unknown = command_add_lang(["add-lang", "dump-ast", "nope", path.clone()])
+        assert unknown.code == 2 && unknown.stdout == ""
+        assert unknown.stderr.starts_with("No native tree-sitter grammar registered for nope.")
+    }
+}
+
+test "dump-ast retains deep counts and full exposes punctuation with byte positions" {
+    provide { std.sys.Host, bloodcodegraph.syntax.TreeSitter, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let path = "${tmp.path()}/sample.rs"
+        std.sys.write_text(path, "fn alpha() {}\n")?
+        let shallow = command_add_lang(["add-lang", "dump-ast", "rust", "--depth", "1", path.clone()])
+        let head = "\n# AST for $path  (grammar: rust)\n\nsource_file  @1:0\n  function_item  @1:0\n"
+        let tail = "\n# Node-type frequency (named nodes) - map the relevant ones in your extractor:\n\n      1  block\n      1  function_item\n      1  identifier\n      1  parameters\n      1  source_file\n\n"
+        assert shallow.code == 0 && shallow.stderr == "" && shallow.stdout == "$head$tail"
+        let full = command_add_lang(["add-lang", "dump-ast", "--depth=0", "rust", path.clone(), "--full"])
+        assert full.code == 0 && full.stderr == ""
+        assert full.stdout == "${head}    fn  @1:0  \"fn\"\n    name: identifier  @1:3  \"alpha\"\n    parameters: parameters  @1:8\n      (  @1:8  \"(\"\n      )  @1:9  \")\"\n    body: block  @1:11\n      {  @1:11  \"{\"\n      }  @1:12  \"}\"\n$tail"
+        let named = command_add_lang(["add-lang", "dump-ast", "rust", path.clone()])
+        assert named.stdout.contains("name: identifier  @1:3") && !named.stdout.contains("fn  @1:0")
+        assert leaf_preview("  甲  \n乙  ") == "甲 乙"
+        assert leaf_preview(std.text.repeat("长", 49)) == "${std.text.repeat("长", 48)}..."
+    }
+}
+
+test "delegated help and bad arguments separate stdout and stderr" {
+    provide { std.sys.Host, bloodcodegraph.syntax.TreeSitter, bloodcodegraph.db.Sqlite } {
+        let help = command_add_lang(["add-lang"])
+        assert help.code == 0 && help.stderr == "" && help.stdout.starts_with("Usage: bloodcodegraph add-lang <command>\n")
+        assert command_add_lang(["add-lang", "--help"]).stdout == help.stdout
+        let unknown = command_add_lang(["add-lang", "unknown"])
+        assert unknown.code == 2 && unknown.stdout == "" && unknown.stderr == "unknown add-lang command 'unknown'\n\n${help.stdout}"
+        assert command_add_lang(["add-lang", "dump-ast", "--depth"]).stderr == "--depth requires a value\n"
+        assert command_add_lang(["add-lang", "dump-ast", "--depth=-1"]).stderr == "invalid depth value: -1\n"
+        assert command_add_lang(["add-lang", "dump-ast", "--x"]).stderr == "unknown option: --x\n"
+        assert command_add_lang(["add-lang", "check-grammar", "js", "x", "0"]).stderr == "iterations must be greater than zero\n"
+        assert command_add_lang(["add-lang", "check-grammar", "js", "x", "a"]).stderr == "invalid iterations value: a\n"
+        assert command_add_lang(["add-lang", "verify-extraction"]).stderr == "usage: bloodcodegraph add-lang verify-extraction <repo-path> <lang>\n"
+        assert language_token(" TS ") == "typescript" && language_token("C#") == "csharp"
+    }
+}
+
+test "verify-extraction reads an existing graph without altering database bytes or metadata" {
+    provide { std.sys.Host, bloodcodegraph.syntax.TreeSitter, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let dir = bloodcodegraph.project.code_graph_dir_name()
+        let path = "$root/$dir/bloodcodegraph.db"
+        let args: Vec<str> = ["add-lang", "verify-extraction", root.clone(), "rust"]
+        let missing = command_add_lang(args)
+        assert missing.code == 2 && missing.stdout == "" && missing.stderr.ends_with("$path does not exist\n")
+        assert !std.sys.Fs.exists("$root/$dir")?
+        {
+            let db = bloodcodegraph.db.open_graph(root, dir)?
+            defer db.close()
+            db.exec("INSERT INTO project_metadata(key,value,updated_at) VALUES('probe','untouched',42)")?
+            let empty = command_add_lang(args)
+            assert empty.code == 1 && empty.stderr == "" && empty.stdout.contains("RESULT: FAIL (2 critical)")
+            let result = bloodcodegraph.extract.extract_rust("lib.rs", "pub fn alpha() { beta(); }\npub fn beta() {}\n")
+            db.replace_file_nodes(bloodcodegraph.model.FileRecord { path: "lib.rs", content_hash: "h", language: .Rust,
+                size: 45, modified_at: 10, indexed_at: 12, node_count: result.nodes.len() }, .None, result.nodes)?
+            let thin = command_add_lang(args)
+            assert thin.code == 0 && thin.stdout.contains("RESULT: WARN (1 soft)")
+            db.insert_edges(result.edges)?
+        }
+        let bytes = std.sys.Fs.read(path)?
+        let stamp = std.sys.Fs.stat(path)?.modified.ns
+        let healthy = command_add_lang(args)
+        assert healthy.code == 0 && healthy.stderr == ""
+        assert healthy.stdout.contains("files=1 nodes=3 edges=2\n  nodesByKind: {\"file\":1,\"function\":2}")
+        assert healthy.stdout.contains("[ok] language \"rust\" detected - filesByLanguage={\"rust\":1}")
+        assert healthy.stdout.contains("2 symbols (function)") && healthy.stdout.ends_with("RESULT: PASS - extraction looks healthy.\n")
+        let absent = command_add_lang(["add-lang", "verify-extraction", root.clone(), "JS"])
+        assert absent.code == 1 && absent.stderr == "" && absent.stdout.contains("[fail] language \"javascript\"")
+        assert absent.stdout.contains("RESULT: FAIL (1 critical)")
+        assert std.sys.Fs.read(path)? == bytes && std.sys.Fs.stat(path)?.modified.ns == stamp
+        let ro = bloodcodegraph.db.open_sqlite(path, true)?
+        defer ro.close()
+        let stmt = ro.prepare("SELECT value,updated_at FROM project_metadata WHERE key='probe'")?
+        defer stmt.finalize()
+        assert stmt.step()? && stmt.column(0)? == .Text("untouched") && stmt.column(1)? == .Integer(42)
+    }
+}
+
+test "aliases select native grammars and malformed databases stay untouched" {
+    provide { std.sys.Host, bloodcodegraph.syntax.TreeSitter, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let path = "$root/sample.js"
+        let missing = command_add_lang(["add-lang", "dump-ast", "js", path.clone()])
+        assert missing.code == 2 && missing.stdout == "" && missing.stderr.starts_with("sample file not found or unreadable: ")
+        std.sys.write_text(path, "function alpha() { return 1; }\n")?
+        let js = command_add_lang(["add-lang", "check-grammar", "JS", path.clone(), "+1"])
+        assert js.code == 0 && js.stdout.starts_with("grammar: javascript\n") && js.stderr == ""
+        let wasm = command_add_lang(["add-lang", "check-grammar", "js.WASM", path.clone()])
+        assert wasm.code == 2 && wasm.stdout == "" && wasm.stderr.contains("native tree-sitter")
+        let short = command_add_lang(["add-lang", "dump-ast", "--full", "js", path.clone(), "--depth=2"])
+        assert short.stdout.contains("function  @1:0") && !short.stdout.contains("return_statement  @")
+        assert short.stdout.contains("1  return_statement\n")
+        let dir = bloodcodegraph.project.code_graph_dir_name()
+        std.sys.Fs.make_dir_all("$root/$dir")?
+        let db = "$root/$dir/bloodcodegraph.db"
+        std.sys.write_text(db, "invalid")?
+        let bad = command_add_lang(["add-lang", "verify-extraction", root.clone(), "js"])
+        assert bad.code == 2 && bad.stdout == "" && bad.stderr.contains("file is not a database")
+        assert std.sys.Fs.read_text(db)? == "invalid"
+    }
+}

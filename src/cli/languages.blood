@@ -1,0 +1,293 @@
+namespace bloodcodegraph.cli
+
+pub struct AddLangOutput { pub code: u8, pub stdout: str, pub stderr: str }
+
+priv const GRAMMAR_USAGE: str = "check-grammar <lang> <valid-sample> [iterations]"
+priv const AST_USAGE: str = "dump-ast <lang> <sample-file> [--depth=N] [--full]"
+priv const VERIFY_USAGE: str = "verify-extraction <repo-path> <lang>"
+
+pub fn add_lang_help() -> str {
+    "Usage: bloodcodegraph add-lang <command>\n\nCommands:\n  $GRAMMAR_USAGE\n  $AST_USAGE\n  $VERIFY_USAGE\n"
+}
+
+priv fn lang_report(code: u8, text: str) -> AddLangOutput {
+    AddLangOutput { code, stdout: text.clone(), stderr: "" }
+}
+
+priv fn usage_error(message: str) -> AddLangOutput {
+    AddLangOutput { code: 2, stdout: "", stderr: "$message\n" }
+}
+
+priv fn language_token(raw: str) -> str {
+    let token = std.text.ascii_lower_str(raw.trim())
+    match token {
+        "ts" => "typescript", "js" => "javascript",
+        "c#" | "c-sharp" | "c_sharp" => "csharp",
+        "objective-c" | "objectivec" => "objc",
+        _ => token
+    }
+}
+
+// The diagnostic loader accepts grammar names embedded in tokens, in this order.
+priv fn diagnostic_key(token: str) -> str {
+    for key in ["tsx", "typescript", "javascript", "python", "go", "rust", "csharp", "c-sharp",
+        "cpp", "c++", "ruby", "php", "swift", "kotlin", "dart", "pascal", "scala", "luau", "lua", "java"] {
+        if token.contains(key) {
+            if key == "c++" { return "cpp" }
+            if key == "c-sharp" { return "csharp" }
+            return key.clone()
+        }
+    }
+    match token {
+        "c" | "arkts" | "cfml" | "cobol" | "vbnet" | "erlang" | "solidity" | "terraform" | "nix" => token.clone(),
+        _ => ""
+    }
+}
+
+priv struct AstOptions { depth: u64 = 8, full: bool = false }
+
+/// Receives CliResult.Delegate argv, including "add-lang".
+pub fn command_add_lang(argv: Vec<str>) -> AddLangOutput
+    needs { std.sys.Env, std.sys.Fs, bloodcodegraph.syntax.TreeSitter, bloodcodegraph.db.Sqlite } {
+    let cmd = if argv.len() > 1 { argv[1].clone() } else { "help" }
+    match cmd {
+        "help" | "-h" | "--help" => lang_report(0, add_lang_help()),
+        "verify-extraction" => {
+            if argv.len() < 4 { return usage_error("usage: bloodcodegraph add-lang $VERIFY_USAGE") }
+            verify_extraction(argv[2], language_token(argv[3]), bloodcodegraph.project.code_graph_dir_name())
+        },
+        "check-grammar" => {
+            if argv.len() < 4 { return usage_error("usage: bloodcodegraph add-lang $GRAMMAR_USAGE") }
+            let iterations: u64 = 20
+            if argv.len() > 4 {
+                iterations = unsigned_value(argv[4]) ?? return usage_error("invalid iterations value: ${argv[4]}")
+                if iterations == 0 { return usage_error("iterations must be greater than zero") }
+            }
+            inspect_sample(argv[2], argv[3], iterations, .None)
+        },
+        "dump-ast" => dump_args(argv),
+        _ => usage_error("unknown add-lang command '$cmd'\n\n${add_lang_help().trim_end()}")
+    }
+}
+
+priv fn dump_args(argv: Vec<str>) -> AddLangOutput needs { std.sys.Fs, bloodcodegraph.syntax.TreeSitter } {
+    let pos: Vec<str> = []
+    let options = AstOptions {}
+    let i: u64 = 2
+    while i < argv.len() {
+        let arg = argv[i]
+        i += 1
+        if arg == "--full" {
+            options.full = true
+            options.depth = 18446744073709551615
+        } else if arg == "--depth" || arg.starts_with("--depth=") {
+            let raw = ""
+            if arg == "--depth" {
+                if i == argv.len() { return usage_error("--depth requires a value") }
+                raw = argv[i].clone()
+                i += 1
+            } else { raw = arg[8..arg.len()].clone() }
+            options.depth = unsigned_value(raw) ?? return usage_error("invalid depth value: $raw")
+        } else if arg.starts_with("--") { return usage_error("unknown option: $arg") }
+        else { pos.push(arg.clone()) }
+    }
+    if pos.len() < 2 { return usage_error("usage: bloodcodegraph add-lang $AST_USAGE") }
+    inspect_sample(pos[0], pos[1], 1, .Some(options))
+}
+
+priv fn inspect_sample(raw: str, path: str, iterations: u64, options: Option<AstOptions>) -> AddLangOutput
+    needs { std.sys.Fs, bloodcodegraph.syntax.TreeSitter } {
+    let label = if options is .None { "sample" } else { "sample file" }
+    let source = std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => return usage_error("$label not found or unreadable: $path (stream did not contain valid UTF-8)")
+        std.sys.IoError { kind: .NotFound, .. } => return usage_error("$label not found or unreadable: $path (No such file or directory (os error 2))")
+        std.sys.IoError { kind, .. } => return usage_error("$label not found or unreadable: $path (${kind.message()})")
+    }
+    let token = language_token(raw)
+    if std.text.ascii_lower_str(raw).ends_with(".wasm") {
+        return usage_error("Blood add-lang helpers use native tree-sitter grammar crates, not .wasm files. Add the crate and registry wiring first, then pass the language token.")
+    }
+    let key = diagnostic_key(token)
+    if key.is_empty() {
+        return usage_error("No native tree-sitter grammar registered for $token. Add the native tree-sitter crate and registry wiring before running add-lang helpers.")
+    }
+    let failure = "failed to parse sample with native grammar '$token'"
+    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return usage_error(failure) }
+    defer parser.close()
+    let clean: u64 = 0
+    let abi: u32 = 0
+    for _ in 0..iterations {
+        let tree = parser.parse(key, source, 0) catch {
+            _ => {
+                if options is .Some(_) { return usage_error(failure) }
+                continue
+            }
+        }
+        defer tree.close()
+        if options is .Some(opts) { return lang_report(0, render_ast(tree, path, token, opts)) }
+        abi = tree.abi_version()
+        if !tree.has_error(tree.root()) { clean += 1 }
+    }
+    let header = "grammar: $token\n  ABI version: $abi\n  parses: $clean clean / ${iterations - clean} with errors (of $iterations)\n"
+    if clean < iterations {
+        return lang_report(1, "${header}RESULT: FAIL - the native grammar produced ERROR trees on a valid sample. Confirm the sample is syntactically valid, then inspect the grammar crate or node mapping.\n")
+    }
+    lang_report(0, "${header}RESULT: PASS - grammar parses cleanly through the Blood parser path.\n")
+}
+
+priv fn leaf_preview(text: str) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in std.text.join(std.text.split_whitespace(text), " ").chars() {
+        if n == 48 { return "$out..." }
+        std.text.push_char(mut out, c)
+        n += 1
+    }
+    out
+}
+
+priv struct AstEntry { node: bloodcodegraph.syntax.Node, depth: u64, field: str }
+
+priv fn render_ast(tree: bloodcodegraph.syntax.Tree, path: str, token: str, options: AstOptions) -> str
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    let out = "\n# AST for $path  (grammar: $token)\n\n"
+    let counts = Map.new<str, u64>()
+    let stack: Vec<AstEntry> = [AstEntry { node: tree.root(), depth: 0, field: "" }]
+    while !stack.is_empty() {
+        let entry = stack.pop() catch { std.NotFound {} => break }
+        let node = entry.node
+        let kind = tree.kind(node)
+        let named = tree.is_named(node)
+        if named {
+            let n = counts.get(kind) ?? 0
+            counts.insert(kind.clone(), n + 1)
+        }
+        let i = tree.child_count(node)
+        if entry.depth <= options.depth && (named || options.full) {
+            let span = tree.range(node)
+            out.push(std.text.repeat("  ", entry.depth))
+            if !entry.field.is_empty() { out.push("${entry.field}: ") }
+            out.push("$kind  @${span.start_row + 1}:${span.start_column}")
+            if i == 0 { out.push("  \"${leaf_preview(tree.text(node))}\"") }
+            out.push("\n")
+        }
+        // Reverse traversal retains the last binding of each field like the reference facade.
+        let seen = Map.new<str, bool>()
+        while i > 0 {
+            i -= 1
+            let .Some(child) = tree.child(node, i) else { continue }
+            let field = ""
+            if entry.depth < options.depth {
+                let name = tree.child_field(node, i)
+                if !name.is_empty() && !(seen.get(name) ?? false) {
+                    seen.insert(name.clone(), true)
+                    field = name.clone()
+                }
+            }
+            stack.push(AstEntry { node: child, depth: entry.depth + 1, field })
+        }
+    }
+    out.push("\n# Node-type frequency (named nodes) - map the relevant ones in your extractor:\n\n")
+    let keys: Vec<str> = []
+    for key in counts.keys_view() { keys.push(key.clone()) }
+    keys.sort_by({ a, b =>
+        let left = counts.get(a) ?? 0
+        let right = counts.get(b) ?? 0
+        if left != right { right.cmp(left) } else if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    })
+    for key in keys {
+        let n = "${counts.get(key) ?? 0}"
+        out.push("  ${std.text.repeat(" ", 5u64.saturating_sub(n.len()))}$n  $key\n")
+    }
+    out.push("\n")
+    out
+}
+
+priv fn structural(kind: str) -> bool {
+    match kind {
+        "module" | "class" | "struct" | "interface" | "trait" | "protocol" | "function" | "method" |
+        "property" | "field" | "variable" | "constant" | "enum" | "enum_member" | "type_alias" |
+        "namespace" | "route" | "component" => true,
+        _ => false
+    }
+}
+
+priv struct Groups {
+    total: i64 = 0
+    matched: i64 = 0
+    names: Vec<str> = []
+    json: str = "{"
+}
+
+priv fn grouped(db: bloodcodegraph.db.Connection, sql: str, language: Option<str>) -> Groups
+    needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let stmt = db.prepare(sql)?
+    defer stmt.finalize()
+    let group = Groups {}
+    while stmt.step()? {
+        let .Text(key) = stmt.column(0)? else { fail bloodcodegraph.db.SqlError { code: 20, message: "expected text key" } }
+        let .Integer(n) = stmt.column(1)? else { fail bloodcodegraph.db.SqlError { code: 20, message: "expected count" } }
+        if group.total > 0 { group.json.push(",") }
+        group.json.push("${std.json.encode(key)}:$n")
+        group.total += n
+        if language is .Some(lang) {
+            if key == lang { group.matched += n }
+        } else if structural(key) {
+            group.matched += n
+            group.names.push(key.clone())
+        }
+    }
+    group.json.push("}")
+    group
+}
+
+priv fn check_mark(ok: bool) -> str { if ok { "[ok]" } else { "[fail]" } }
+
+priv fn extraction_report(db: bloodcodegraph.db.Connection, root: str, path: str, lang: str) -> AddLangOutput
+    needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let files = grouped(db, "SELECT language, COUNT(*) FROM files GROUP BY language ORDER BY language", .Some(lang.clone()))?
+    let nodes = grouped(db, "SELECT kind, COUNT(*) FROM nodes GROUP BY kind ORDER BY kind", .None)?
+    let stmt = db.prepare("SELECT COUNT(*) FROM edges")?
+    defer stmt.finalize()
+    let _ = stmt.step()?
+    let .Integer(edges) = stmt.column(0)? else { fail bloodcodegraph.db.SqlError { code: 20, message: "expected edge count" } }
+    let symbols = nodes.matched
+    let names = if symbols == 0 { "NONE - only file/import/export nodes!" } else { std.text.join(nodes.names, ", ") }
+    let out = "\n# Extraction check - $root  (lang=$lang, backend=sqlite)\n"
+    out.push("  files=${files.total} nodes=${nodes.total} edges=$edges\n  nodesByKind: ${nodes.json}\n\n")
+    out.push("  [ok] index initialized - database=$path\n")
+    out.push("  ${check_mark(files.matched > 0)} language \"$lang\" detected - filesByLanguage=${files.json}\n")
+    out.push("  ${check_mark(symbols > 0)} structural symbols extracted - $symbols symbols ($names)\n")
+    out.push("  ${check_mark(symbols >= files.total)} symbol density >= 1/file - $symbols symbols across ${files.total} files\n")
+    out.push("  ${check_mark(edges > files.total)} edges resolved - $edges edges across ${files.total} files\n\n")
+    let critical: i32 = 0
+    let soft: i32 = 0
+    if files.matched == 0 { critical += 1 }
+    if symbols == 0 { critical += 1 }
+    if symbols < files.total { soft += 1 }
+    if edges <= files.total { soft += 1 }
+    if critical > 0 {
+        out.push("RESULT: FAIL ($critical critical) - extractor or grammar wiring is broken. Re-run add-lang dump-ast and fix the node-type mappings.\n")
+        return lang_report(1, out)
+    }
+    if soft > 0 {
+        out.push("RESULT: WARN ($soft soft) - extraction works but looks thin; inspect the counts above.\n")
+    } else { out.push("RESULT: PASS - extraction looks healthy.\n") }
+    lang_report(0, out)
+}
+
+priv fn verify_extraction(root: str, lang: str, dir: str) -> AddLangOutput needs { std.sys.Fs, bloodcodegraph.db.Sqlite } {
+    let prefix = "could not read BloodCodeGraph status for $root: "
+    let .Ready(path) = bloodcodegraph.project.database_path(root, dir) else { return usage_error("${prefix}invalid database path") }
+    let flavor = std.path.host_flavor()
+    let display = std.path.join_in(flavor, std.path.join_in(flavor, root, dir), bloodcodegraph.project.DATABASE)
+    let exists = std.sys.Fs.exists(path) catch { _ => false }
+    if !exists { return usage_error("$prefix$display does not exist") }
+    let db = bloodcodegraph.db.open_sqlite(path, true) catch {
+        bloodcodegraph.db.SqlError { message, .. } => return usage_error("$prefix$message")
+    }
+    defer db.close()
+    extraction_report(db, root, display, lang) catch {
+        bloodcodegraph.db.SqlError { message, .. } => usage_error("failed to query BloodCodeGraph database: $message")
+    }
+}

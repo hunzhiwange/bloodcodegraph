@@ -130,3 +130,15 @@ uint64_t bcg_ts_kind(const Raw *r, uint8_t *dst, size_t cap) {
     if (len <= cap) memcpy(dst, name, len);
     return len;
 }
+
+uint32_t bcg_ts_abi(uint64_t h) {
+    return ts_language_abi_version(ts_tree_language(TREE(h)));
+}
+
+uint64_t bcg_ts_child_field(const Raw *r, uint32_t index, uint8_t *dst, size_t cap) {
+    const char *name = ts_node_field_name_for_child(unpack(r), index);
+    if (!name) return 0;
+    size_t len = strlen(name);
+    if (len <= cap) memcpy(dst, name, len);
+    return len;
+}
