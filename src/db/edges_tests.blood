@@ -1,0 +1,144 @@
+namespace bloodcodegraph.db
+
+priv fn edge_fixture() -> Connection needs { Sqlite } fails { SqlError } {
+    let db = open_sqlite(":memory:", false)?
+    errdefer db.close()
+    db.initialize_schema()?
+    db.exec(r#"INSERT INTO nodes(id,kind,name,qualified_name,file_path,language,start_line,end_line,start_column,end_column,updated_at)
+        VALUES('a','function','a','a','a.rs','rust',1,2,0,1,1),('b','function','b','b','b.rs','rust',1,2,0,1,1)"#)?
+    move db
+}
+
+test "stable metadata preserves both call sites and filters adjacency" {
+    provide { Sqlite } {
+        let db = edge_fixture()?
+        defer db.close()
+        let x = std.json.decode<bloodcodegraph.model.Edge>(r#"{"source":"a","target":"b","kind":"calls","line":3,"column":0,"metadata":{"z":1,"a":2}}"#)?
+        let y = std.json.decode<bloodcodegraph.model.Edge>(r#"{"source":"a","target":"b","kind":"calls","line":3,"column":0,"metadata":{"a":2,"z":1}}"#)?
+        db.insert_edges([x, bloodcodegraph.model.Edge { source: "a", target: "missing", kind: .Calls }, y.clone()])?
+        db.insert_edge(y)?
+        db.insert_edge(bloodcodegraph.model.Edge { source: "a", target: "b", kind: .Calls, line: .Some(3), column: .Some(7), metadata: y.metadata.clone() })?
+        db.insert_edge(bloodcodegraph.model.Edge { source: "a", target: "b", kind: .Imports, provenance: .Some(.Heuristic) })?
+        let calls = db.get_incoming_edges("b", .Some([.Calls]))?
+        assert calls.len() == 2
+        assert calls[0].column == .Some(0) && calls[1].column == .Some(7)
+        assert calls[0].metadata_key() == y.metadata_key()
+        assert db.get_outgoing_edges("a", .None, .None)?.len() == 3
+        assert db.get_outgoing_edges("a", .Some([]), .None)?.len() == 3
+        assert db.get_incoming_edges("b", .Some([]))?.len() == 3
+        assert db.get_outgoing_edges("a", .Some([]), .Some("heuristic"))?.len() == 1
+        assert db.find_edges_between_nodes(["a"], .None)?.len() == 0
+        assert db.find_edges_between_nodes(["a", "b"], .Some([.Calls]))?.len() == 2
+        db.exec("DELETE FROM nodes WHERE id='b'")?
+        assert db.get_outgoing_edges("a", .None, .None)?.len() == 0
+    }
+}
+
+priv fn call_ref(col: u64) -> bloodcodegraph.model.UnresolvedReference {
+    bloodcodegraph.model.UnresolvedReference {
+        from_node_id: "a", reference_name: "b", reference_kind: .Calls, line: 8, column: col,
+        candidates: .Some(["β", "b"]), file_path: .Some("a.rs"), language: .Some(.Rust)
+    }
+}
+
+test "seek and acknowledge only completed ids even across SQLite parameter limits" {
+    provide { Sqlite } {
+        let db = edge_fixture()?
+        defer db.close()
+        db.insert_unresolved_refs_batch([call_ref(1), call_ref(2), call_ref(3)])?
+        let page = db.get_unresolved_references_batch_after(0, 2)?
+        assert page.len() == 2 && std.json.encode(page[1].reference) == std.json.encode(call_ref(2))
+        assert db.get_unresolved_references_by_files([])?.len() == 0
+        assert db.get_unresolved_references_by_files(["a.rs", "a.rs"])?.len() == 3
+        db.persist_resolution_batch([bloodcodegraph.model.Edge {source: "a", target: "b", kind: .Calls}], [page[0].id])?
+        let next = db.get_unresolved_references_batch_after(page[1].id, 2)?
+        assert next.len() == 1 && next[0].reference.column == 3
+        db.exec("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<33000) INSERT INTO unresolved_refs(from_node_id,reference_name,reference_kind,line,col) SELECT 'a','b','calls',x,0 FROM n")?
+        let ids: Vec<i64> = [next[0].id]
+        for i in 1..=33000 { ids.push(next[0].id + i.to_i64()) }
+        db.persist_resolution_batch([], ids)?
+        let left = db.get_unresolved_references_batch_after(0, 10)?
+        assert left.len() == 1 && left[0].id == page[1].id
+        db.exec("DELETE FROM nodes WHERE id='a'")?
+        assert db.get_unresolved_references_count()? == 0
+    }
+}
+
+test "failed inserts and failed acknowledgement roll back the whole resolution" {
+    provide { Sqlite } {
+        let db = edge_fixture()?
+        defer db.close()
+        db.insert_unresolved_refs_batch([call_ref(1), call_ref(2)])?
+        let e = bloodcodegraph.model.Edge {source: "a", target: "b", kind: .Calls}
+        db.exec("CREATE TRIGGER reject_edge BEFORE INSERT ON edges WHEN NEW.kind='imports' BEGIN SELECT RAISE(ABORT,'edge'); END")?
+        let bad = bloodcodegraph.model.Edge {source: "a", target: "b", kind: .Imports}
+        assert (try db.persist_resolution_batch([e.clone(), bad], [1, 2])) is .Err(SqlError {code: 19, ..})
+        assert db.get_unresolved_references_count()? == 2
+        assert db.get_incoming_edges("b", .None)?.len() == 0
+        db.exec("CREATE TRIGGER reject_ack BEFORE DELETE ON unresolved_refs WHEN OLD.id=2 BEGIN SELECT RAISE(ABORT,'ack'); END")?
+        assert (try db.persist_resolution_batch([e], [1, 2])) is .Err(SqlError {code: 19, ..})
+        assert db.get_unresolved_references_count()? == 2
+        assert db.get_incoming_edges("b", .None)?.len() == 0
+    }
+}
+
+test "pending incoming is isolated, survives target deletion and cascades with caller" {
+    provide { Sqlite } {
+        let db = edge_fixture()?
+        defer db.close()
+        let edge = bloodcodegraph.model.Edge { source: "a", target: "b", kind: .Calls, line: .Some(9), provenance: .Some(.TreeSitter) }
+        let target = IncomingTarget { file_path: "b.rs", language: "rust", kind: "function", name: "b", qualified_name: "mod.b", signature: .Some("b()"), fallback: false, is_exported: .Some(true) }
+        db.insert_pending_incoming(target, edge)?
+        db.exec("DELETE FROM nodes WHERE id='b'")?
+        assert db.get_outgoing_edges("a", .None, .None)?.len() == 0
+        let rows = db.get_pending_incoming("b.rs")?
+        assert rows.len() == 1 && rows[0].target.signature == .Some("b()")
+        assert rows[0].target.is_exported == .Some(true)
+        assert rows[0].line == .Some(9) && rows[0].provenance == .Some(.TreeSitter)
+        db.insert_pending_incoming(target, edge)?
+        db.delete_pending_incoming([rows[0].id])?
+        assert db.get_pending_incoming("b.rs")?.len() == 1
+        db.exec("DELETE FROM nodes WHERE id='a'")?
+        assert db.get_pending_incoming("b.rs")?.len() == 0
+    }
+}
+
+test "queue defaults, missing targets and precise source cleanup" {
+    provide { Sqlite } {
+        let db = edge_fixture()?
+        defer db.close()
+        db.insert_unresolved_ref(bloodcodegraph.model.UnresolvedReference { from_node_id: "a", reference_name: "b", reference_kind: .FunctionRef, line: 1, column: 0 })?
+        let row = db.get_unresolved_by_name("b")?[0]
+        assert row.file_path == .Some("") && row.language == .Some(.Unknown) && row.candidates is .None
+        let bad = bloodcodegraph.model.Edge { source: "a", target: "missing", kind: .Calls }
+        assert (try db.persist_resolution_batch([bad], [1])) is .Err(SqlError {code: 19, ..})
+        assert db.get_unresolved_references()?.len() == 1
+        db.delete_unresolved_by_node("a")?
+        assert db.get_unresolved_references_count()? == 0
+        db.insert_edge(bloodcodegraph.model.Edge { source: "a", target: "b", kind: .Contains })?
+        db.delete_edges_by_source("a")?
+        assert db.get_incoming_edges("b", .None)?.len() == 0
+    }
+}
+
+priv fn enqueue_before_reopen(root: str) needs { std.sys.Fs, Sqlite } fails { std.sys.IoError, SqlError } {
+    let db = open_graph(root, "")?
+    defer db.close()
+    db.exec("INSERT INTO nodes(id,kind,name,qualified_name,file_path,language,start_line,end_line,start_column,end_column,updated_at) VALUES('a','function','a','a','a.rs','rust',1,2,0,1,1)")?
+    db.insert_unresolved_ref(call_ref(0))?
+    let bad = call_ref(2)
+    bad.from_node_id = "missing"
+    assert (try db.insert_unresolved_refs_batch([call_ref(1), bad])) is .Err(SqlError { code: 19, .. })
+}
+
+test "failed enqueue leaves earlier durable work intact after reopen" {
+    provide { std.sys.Host, Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        enqueue_before_reopen(tmp.path())?
+        let reopened = open_graph(tmp.path(), "")?
+        defer reopened.close()
+        let rows = reopened.get_unresolved_references_batch_after(0, 10)?
+        assert rows.len() == 1 && std.json.encode(rows[0].reference) == std.json.encode(call_ref(0))
+    }
+}

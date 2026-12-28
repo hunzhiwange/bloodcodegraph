@@ -1,0 +1,218 @@
+namespace bloodcodegraph.db
+
+priv fn relation_error(field: str) -> SqlError {
+    SqlError { code: 20, message: "invalid graph field $field" }
+}
+
+priv fn relation_text(s: Statement, i: i32) -> str needs { Sqlite } fails { SqlError } {
+    let .Text(value) = s.column(i)? else { fail relation_error("column $i") }
+    value
+}
+
+priv fn relation_int(s: Statement, i: i32) -> i64 needs { Sqlite } fails { SqlError } {
+    let .Integer(value) = s.column(i)? else { fail relation_error("column $i") }
+    value
+}
+
+priv fn relation_position(s: Statement, i: i32) -> Option<u64> needs { Sqlite } fails { SqlError } {
+    if s.column(i)? is .Integer(value) {
+        if value >= 0 { return .Some(value.to_u64()) }
+    }
+    .None
+}
+
+priv fn sql_position(value: Option<u64>) -> SqlValue fails { SqlError } {
+    let .Some(n) = value else { return .Null }
+    if n > std.i64.MAX.to_u64() { fail relation_error("position") }
+    .Integer(n.to_i64())
+}
+
+priv fn relation_optional(value: Option<str>) -> SqlValue {
+    if value is .Some(v) { return .Text(v.clone()) }
+    .Null
+}
+
+// Match all nullable identity fields with IS. Keep the same call at different sites.
+priv const EDGE_INSERT: str = r#"
+    INSERT INTO edges(source,target,kind,metadata,line,col,provenance)
+    SELECT ?1,?2,?3,?4,?5,?6,?7
+    WHERE NOT EXISTS (SELECT 1 FROM edges WHERE source=?1 AND target=?2 AND kind=?3
+        AND metadata IS ?4 AND line IS ?5 AND col IS ?6 AND provenance IS ?7)
+"#
+
+priv fn write_edge(s: Statement, e: bloodcodegraph.model.Edge) needs { Sqlite } fails { SqlError } {
+    s.bind(1, .Text(e.source.clone()))?
+    s.bind(2, .Text(e.target.clone()))?
+    s.bind(3, .Text(e.kind.key()))?
+    s.bind(4, relation_optional(e.metadata_key()))?
+    s.bind(5, sql_position(e.line))?
+    s.bind(6, sql_position(e.column))?
+    if e.provenance is .Some(p) { s.bind(7, .Text(p.key()))? } else { s.bind(7, .Null)? }
+    let _ = s.step()?
+    s.reset()?
+}
+
+pub fn Connection.insert_edge(db: Connection, e: bloodcodegraph.model.Edge) needs { Sqlite } fails { SqlError } {
+    let s = db.prepare(EDGE_INSERT)?
+    defer s.finalize()
+    write_edge(s, e)?
+}
+
+priv fn write_edges(db: Connection, edges: Vec<bloodcodegraph.model.Edge>, skip_missing: bool) needs { Sqlite } fails { SqlError } {
+    if edges.len() == 0 { return }
+    let sql = EDGE_INSERT
+    if skip_missing {
+        sql.push(" AND EXISTS(SELECT 1 FROM nodes WHERE id=?1) AND EXISTS(SELECT 1 FROM nodes WHERE id=?2)")
+    }
+    let s = db.prepare(sql)?
+    defer s.finalize()
+    for e in edges { write_edge(s, e)? }
+}
+
+pub fn Connection.insert_edges(db: Connection, edges: Vec<bloodcodegraph.model.Edge>) needs { Sqlite } fails { SqlError } {
+    if edges.len() == 0 { return }
+    db.transaction { tx => write_edges(tx, edges, true)? }?
+}
+
+priv fn read_edge(s: Statement) -> bloodcodegraph.model.Edge needs { Sqlite } fails { SqlError } {
+    bloodcodegraph.model.Edge {
+        source: relation_text(s, 0)?, target: relation_text(s, 1)?,
+        kind: bloodcodegraph.model.EdgeKind.from_key(relation_text(s, 2)?) catch { _ => fail relation_error("kind") },
+        metadata: edge_metadata(s, 3)?, line: relation_position(s, 4)?, column: relation_position(s, 5)?,
+        provenance: edge_provenance(s, 6)?
+    }
+}
+
+priv fn edge_metadata(s: Statement, i: i32) -> Option<Map<str, std.json.Value>> needs { Sqlite } fails { SqlError } {
+    let .Text(json) = s.column(i)? else { return .None }
+    .Some(std.json.decode<Map<str, std.json.Value>>(json) catch { _ => fail relation_error("metadata") })
+}
+
+priv fn edge_provenance(s: Statement, i: i32) -> Option<bloodcodegraph.model.EdgeProvenance> needs { Sqlite } fails { SqlError } {
+    let .Text(key) = s.column(i)? else { return .None }
+    .Some(bloodcodegraph.model.EdgeProvenance.from_key(key) catch { _ => fail relation_error("provenance") })
+}
+
+priv fn select_edges(db: Connection, predicate: str, arg: str, kinds: Option<Vec<bloodcodegraph.model.EdgeKind>>, provenance: Option<str>) -> Vec<bloodcodegraph.model.Edge> needs { Sqlite } fails { SqlError } {
+    let sql = "SELECT source,target,kind,metadata,line,col,provenance FROM edges WHERE $predicate"
+    let keys: Vec<str> = []
+    if kinds is .Some(filter) {
+        for kind in filter { keys.push(kind.key()) }
+    }
+    if keys.len() > 0 { sql.push(" AND kind IN (SELECT value FROM json_each(?2))") }
+    if provenance is .Some(_) { sql.push(" AND provenance=?3") }
+    sql.push(" ORDER BY id")
+    let s = db.prepare(sql)?
+    defer s.finalize()
+    s.bind(1, .Text(arg.clone()))?
+    if keys.len() > 0 { s.bind(2, .Text(std.json.encode(keys)))? }
+    if provenance is .Some(key) { s.bind(3, .Text(key.clone()))? }
+    let out: Vec<bloodcodegraph.model.Edge> = []
+    while s.step()? { out.push(read_edge(s)?) }
+    move out
+}
+
+pub fn Connection.get_outgoing_edges(db: Connection, source: str, kinds: Option<Vec<bloodcodegraph.model.EdgeKind>>, provenance: Option<str>) -> Vec<bloodcodegraph.model.Edge> needs { Sqlite } fails { SqlError } {
+    select_edges(db, "source=?1", source, kinds, provenance)?
+}
+
+pub fn Connection.get_incoming_edges(db: Connection, target: str, kinds: Option<Vec<bloodcodegraph.model.EdgeKind>>) -> Vec<bloodcodegraph.model.Edge> needs { Sqlite } fails { SqlError } {
+    select_edges(db, "target=?1", target, kinds, .None)?
+}
+
+pub fn Connection.find_edges_between_nodes(db: Connection, ids: Vec<str>, kinds: Option<Vec<bloodcodegraph.model.EdgeKind>>) -> Vec<bloodcodegraph.model.Edge> needs { Sqlite } fails { SqlError } {
+    if ids.len() == 0 { return [] }
+    select_edges(db, "source IN (SELECT value FROM json_each(?1)) AND target IN (SELECT value FROM json_each(?1))", std.json.encode(ids), kinds, .None)?
+}
+
+priv fn execute_relation(db: Connection, sql: str, arg: str) needs { Sqlite } fails { SqlError } {
+    let s = db.prepare(sql)?
+    defer s.finalize()
+    s.bind(1, .Text(arg.clone()))?
+    let _ = s.step()?
+}
+
+pub fn Connection.delete_edges_by_source(db: Connection, source: str) needs { Sqlite } fails { SqlError } {
+    execute_relation(db, "DELETE FROM edges WHERE source=?", source)?
+}
+
+// A declaration snapshot has no live node ID. Only the caller is a foreign key.
+pub struct IncomingTarget {
+    pub file_path: str
+    pub language: str
+    pub kind: str
+    pub name: str
+    pub qualified_name: str
+    pub signature: Option<str> = .None
+    pub visibility: Option<str> = .None
+    pub is_exported: Option<bool> = .None
+    pub fallback: bool
+}
+
+pub struct PendingIncoming {
+    pub id: i64
+    pub target: IncomingTarget
+    pub source: str
+    pub kind: bloodcodegraph.model.EdgeKind
+    pub metadata: Option<Map<str, std.json.Value>>
+    pub line: Option<u64>
+    pub column: Option<u64>
+    pub provenance: Option<bloodcodegraph.model.EdgeProvenance>
+}
+
+pub fn Connection.insert_pending_incoming(db: Connection, t: IncomingTarget, e: bloodcodegraph.model.Edge) needs { Sqlite } fails { SqlError } {
+    let s = db.prepare(r#"INSERT INTO pending_incoming
+        (source,file_path,language,kind,name,qualified_name,signature,visibility,is_exported,fallback,edge_kind,metadata,line,col,provenance)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"#)?
+    defer s.finalize()
+    s.bind(1, .Text(e.source.clone()))?
+    s.bind(2, .Text(t.file_path.clone()))?
+    s.bind(3, .Text(t.language.clone()))?
+    s.bind(4, .Text(t.kind.clone()))?
+    s.bind(5, .Text(t.name.clone()))?
+    s.bind(6, .Text(t.qualified_name.clone()))?
+    s.bind(7, relation_optional(t.signature))?
+    s.bind(8, relation_optional(t.visibility))?
+    if t.is_exported is .Some(flag) { s.bind(9, .Integer(if flag { 1 } else { 0 }))? } else { s.bind(9, .Null)? }
+    s.bind(10, .Integer(if t.fallback { 1 } else { 0 }))?
+    s.bind(11, .Text(e.kind.key()))?
+    s.bind(12, relation_optional(e.metadata_key()))?
+    s.bind(13, sql_position(e.line))?
+    s.bind(14, sql_position(e.column))?
+    if e.provenance is .Some(p) { s.bind(15, .Text(p.key()))? } else { s.bind(15, .Null)? }
+    let _ = s.step()?
+}
+
+priv fn incoming_text(s: Statement, i: i32) -> Option<str> needs { Sqlite } fails { SqlError } {
+    if s.column(i)? is .Text(value) { return .Some(value) }
+    .None
+}
+
+pub fn Connection.get_pending_incoming(db: Connection, file_path: str) -> Vec<PendingIncoming> needs { Sqlite } fails { SqlError } {
+    let s = db.prepare(r#"SELECT rowid,source,file_path,language,kind,name,qualified_name,signature,visibility,
+        is_exported,fallback,edge_kind,metadata,line,col,provenance
+        FROM pending_incoming WHERE file_path=? ORDER BY rowid"#)?
+    defer s.finalize()
+    s.bind(1, .Text(file_path.clone()))?
+    let rows: Vec<PendingIncoming> = []
+    while s.step()? {
+        let exported: Option<bool> = .None
+        if s.column(9)? is .Integer(flag) { exported = .Some(flag != 0) }
+        let target = IncomingTarget {
+            file_path: relation_text(s, 2)?, language: relation_text(s, 3)?, kind: relation_text(s, 4)?,
+            name: relation_text(s, 5)?, qualified_name: relation_text(s, 6)?, signature: incoming_text(s, 7)?,
+            visibility: incoming_text(s, 8)?, is_exported: exported, fallback: relation_int(s, 10)? != 0
+        }
+        rows.push(PendingIncoming {
+            id: relation_int(s, 0)?, target, source: relation_text(s, 1)?,
+            kind: bloodcodegraph.model.EdgeKind.from_key(relation_text(s, 11)?) catch { _ => fail relation_error("edge_kind") },
+            metadata: edge_metadata(s, 12)?, line: relation_position(s, 13)?, column: relation_position(s, 14)?,
+            provenance: edge_provenance(s, 15)?
+        })
+    }
+    move rows
+}
+
+pub fn Connection.delete_pending_incoming(db: Connection, ids: Vec<i64>) needs { Sqlite } fails { SqlError } {
+    execute_relation(db, "DELETE FROM pending_incoming WHERE rowid IN (SELECT value FROM json_each(?))", std.json.encode(ids))?
+}

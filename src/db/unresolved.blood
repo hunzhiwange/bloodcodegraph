@@ -1,0 +1,110 @@
+namespace bloodcodegraph.db
+
+pub struct QueuedReference {
+    pub id: i64
+    pub reference: bloodcodegraph.model.UnresolvedReference
+}
+
+priv const REF_INSERT: str = r#"
+    INSERT INTO unresolved_refs(from_node_id,reference_name,reference_kind,line,col,candidates,file_path,language)
+    VALUES(?,?,?,?,?,?,?,?)
+"#
+
+priv fn write_reference(s: Statement, r: bloodcodegraph.model.UnresolvedReference) needs { Sqlite } fails { SqlError } {
+    s.bind(1, .Text(r.from_node_id.clone()))?
+    s.bind(2, .Text(r.reference_name.clone()))?
+    s.bind(3, .Text(r.reference_kind.key()))?
+    s.bind(4, sql_position(.Some(r.line)))?
+    s.bind(5, sql_position(.Some(r.column)))?
+    if r.candidates is .Some(items) { s.bind(6, .Text(std.json.encode(items)))? } else { s.bind(6, .Null)? }
+    if r.file_path is .Some(path) { s.bind(7, .Text(path.clone()))? } else { s.bind(7, .Text(""))? }
+    if r.language is .Some(lang) { s.bind(8, .Text(lang.key()))? } else { s.bind(8, .Text("unknown"))? }
+    let _ = s.step()?
+    s.reset()?
+}
+
+pub fn Connection.insert_unresolved_ref(db: Connection, r: bloodcodegraph.model.UnresolvedReference) needs { Sqlite } fails { SqlError } {
+    let s = db.prepare(REF_INSERT)?
+    defer s.finalize()
+    write_reference(s, r)?
+}
+
+pub fn Connection.insert_unresolved_refs_batch(db: Connection, refs: Vec<bloodcodegraph.model.UnresolvedReference>) needs { Sqlite } fails { SqlError } {
+    if refs.len() == 0 { return }
+    db.transaction { tx =>
+        let s = tx.prepare(REF_INSERT)?
+        defer s.finalize()
+        for r in refs { write_reference(s, r)? }
+    }?
+}
+
+priv const REF_SELECT: str = "SELECT id,from_node_id,reference_name,reference_kind,line,col,candidates,file_path,language FROM unresolved_refs"
+
+priv fn read_reference(s: Statement) -> bloodcodegraph.model.UnresolvedReference needs { Sqlite } fails { SqlError } {
+    let .Some(line) = relation_position(s, 4)? else { fail relation_error("line") }
+    let .Some(column) = relation_position(s, 5)? else { fail relation_error("col") }
+    let kind = bloodcodegraph.model.ReferenceKind.from_key(relation_text(s, 3)?) catch { _ => fail relation_error("reference_kind") }
+    let lang = bloodcodegraph.model.Language.from_key(relation_text(s, 8)?) catch { _ => fail relation_error("language") }
+    let candidates: Option<Vec<str>> = .None
+    if s.column(6)? is .Text(json) {
+        candidates = .Some(std.json.decode<Vec<str>>(json) catch { _ => fail relation_error("candidates") })
+    }
+    bloodcodegraph.model.UnresolvedReference {
+        from_node_id: relation_text(s, 1)?, reference_name: relation_text(s, 2)?, reference_kind: kind,
+        line, column, candidates, file_path: .Some(relation_text(s, 7)?), language: .Some(lang)
+    }
+}
+
+pub fn Connection.get_unresolved_references_batch_after(db: Connection, after_id: i64, limit: i64) -> Vec<QueuedReference> needs { Sqlite } fails { SqlError } {
+    let s = db.prepare("$REF_SELECT WHERE id>? ORDER BY id LIMIT ?")?
+    defer s.finalize()
+    s.bind(1, .Integer(after_id))?
+    s.bind(2, .Integer(limit))?
+    let out: Vec<QueuedReference> = []
+    while s.step()? { out.push(QueuedReference { id: relation_int(s, 0)?, reference: read_reference(s)? }) }
+    move out
+}
+
+priv fn select_refs(db: Connection, clause: str, arg: Option<str>) -> Vec<bloodcodegraph.model.UnresolvedReference> needs { Sqlite } fails { SqlError } {
+    let s = db.prepare("$REF_SELECT $clause ORDER BY id")?
+    defer s.finalize()
+    if arg is .Some(value) { s.bind(1, .Text(value.clone()))? }
+    let out: Vec<bloodcodegraph.model.UnresolvedReference> = []
+    while s.step()? { out.push(read_reference(s)?) }
+    move out
+}
+
+pub fn Connection.get_unresolved_references_by_files(db: Connection, files: Vec<str>) -> Vec<bloodcodegraph.model.UnresolvedReference> needs { Sqlite } fails { SqlError } {
+    if files.len() == 0 { return [] }
+    select_refs(db, "WHERE file_path IN (SELECT value FROM json_each(?))", .Some(std.json.encode(files)))?
+}
+
+pub fn Connection.get_unresolved_by_name(db: Connection, name: str) -> Vec<bloodcodegraph.model.UnresolvedReference> needs { Sqlite } fails { SqlError } {
+    select_refs(db, "WHERE reference_name=?", .Some(name.clone()))?
+}
+
+pub fn Connection.get_unresolved_references(db: Connection) -> Vec<bloodcodegraph.model.UnresolvedReference> needs { Sqlite } fails { SqlError } {
+    select_refs(db, "", .None)?
+}
+
+pub fn Connection.get_unresolved_references_count(db: Connection) -> i64 needs { Sqlite } fails { SqlError } {
+    let s = db.prepare("SELECT count(*) FROM unresolved_refs")?
+    defer s.finalize()
+    let _ = s.step()?
+    relation_int(s, 0)?
+}
+
+pub fn Connection.delete_unresolved_by_node(db: Connection, id: str) needs { Sqlite } fails { SqlError } {
+    execute_relation(db, "DELETE FROM unresolved_refs WHERE from_node_id=?", id)?
+}
+
+// Resolution must fail on a missing endpoint before acknowledging any IDs.
+// One JSON array keeps the parameter count constant across large batches.
+pub fn Connection.persist_resolution_batch(db: Connection, edges: Vec<bloodcodegraph.model.Edge>, ids: Vec<i64>) needs { Sqlite } fails { SqlError } {
+    db.transaction { tx =>
+        write_edges(tx, edges, false)?
+        if ids.len() > 0 {
+            execute_relation(tx, "DELETE FROM unresolved_refs WHERE id IN (SELECT value FROM json_each(?))", std.json.encode(ids))?
+        }
+    }?
+}
