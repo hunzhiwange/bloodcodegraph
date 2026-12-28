@@ -1,0 +1,63 @@
+namespace bcgprep
+
+pub fn dist_executable() -> str {
+    if std.os.target() is .Windows { "bloodcodegraph.exe" } else { "bloodcodegraph" }
+}
+
+// Collect notices while the authenticated sources are still available.
+priv fn grammar_notices(packages: str, vendor: str, out: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let result = ""
+    for line in grammar_manifest()? {
+        let f = line.split(" ")
+        if f[0] == "crate" || f[0] == "vendor" || f[0] == "git" {
+            result.push("$line\n")
+            if f[0] == "crate" && f[5] == "Cargo.toml" {
+                let file = "$packages/${f[1]}/Cargo.toml"
+                let body = std.sys.Fs.read_text(file) ?? ""
+                if body.is_empty() { fail std.sys.io(.Invalid, file) }
+                result.push("\n$body\n")
+            }
+            continue
+        }
+        if f[0] != "unit" && f[0] != "registry" && f[0] != "nix" { continue }
+        let file = f[2]
+        if !file.contains("/LICENSE") { continue }
+        let path = if f[0] == "unit" { "$vendor/$file" } else { "$packages/$file" }
+        let body = std.sys.Fs.read_text(path) ?? ""
+        if body.is_empty() { fail std.sys.io(.Invalid, file) }
+        result.push("\n--- $file ---\n$body\n")
+    }
+    std.sys.Fs.write_atomic("$out/grammar-notices.txt", std.bytes.of_str(result).view_of())?
+}
+
+priv fn dist_copy(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let count = std.sys.Fs.copy_file_with(src, dst, std.sys.CopyOptions { overwrite: .FailIfExists, mode: .Preserve })?
+    if count == 0 { fail std.sys.io(.Invalid, "empty input: $src") }
+}
+
+pub fn distribute(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let target = "$root/target"
+    let exe = dist_executable()
+    let input = "$target/$exe"
+    if !exists(input)? || std.sys.Fs.stat(input)?.kind != .File {
+        fail std.sys.io(.Invalid, "build --release bloodcodegraph.main -o $input first")
+    }
+    if !(std.os.target() is .Windows) && (std.sys.Fs.stat(input)?.mode & 64) == 0 {
+        fail std.sys.io(.Invalid, "not executable: $input")
+    }
+    if exists("$target/dist")? { fail std.sys.io(.Invalid, "move existing $target/dist first") }
+    let tmp = std.r#test.TempDir.new_in(std.sys.Fs.resolve(target)?, "dist-stage")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let stage = "${tmp.path()}/bundle"
+    std.sys.Fs.make_dir_all("$stage/bin")?
+    std.sys.Fs.make_dir_all("$stage/licenses")?
+    dist_copy(input, "$stage/bin/$exe")?
+    for file in ["LICENSE", "README.md", "THIRD-PARTY-NOTICES.md", "CHANGELOG.md"] {
+        dist_copy("$root/$file", "$stage/$file")?
+    }
+    dist_copy("$root/pkg/LICENSE", "$stage/licenses/Blood.txt")?
+    dist_copy("$root/pkg/UNICODE-LICENSE.txt", "$stage/licenses/Unicode.txt")?
+    dist_copy("$target/sqlite/LICENSE", "$stage/licenses/libsqlite3-sys.txt")?
+    dist_copy("$target/grammar-notices.txt", "$stage/licenses/grammars.txt")?
+    std.sys.Fs.rename(stage, "$target/dist")?
+}

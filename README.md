@@ -1,0 +1,83 @@
+# BloodCodeGraph
+
+用 Blood 实现的本地代码图谱，提供库、命令行和 MCP stdio 服务。索引写入项目的 `.bloodcodegraph/bloodcodegraph.db`，与 RustCodeGraph 分开。当前不迁移旧库，也不索引 Blood 源文件。
+
+## 安装本机制品
+
+从源码构建后，在仓库根执行下列命令。已有制品时直接从包含 bin 和 licenses 的目录复制。选择全新的专用前缀，保留随附文档。无需管理员权限、Rust、Node、Blood 或系统 sqlite3。
+
+```sh
+(
+  set -eu
+  prefix="$HOME/.local/bloodcodegraph"
+  mkdir -p "$HOME/.local"
+  mkdir "$prefix"
+  cp -R target/dist/. "$prefix/"
+  "$prefix/bin/bloodcodegraph" --version
+)
+export PATH="$HOME/.local/bloodcodegraph/bin:$PATH"
+```
+
+## 索引与查询
+
+```sh
+project=$(mktemp -d)
+printf '%s\n' 'def delivery_probe(): return 42' > "$project/main.py"
+bloodcodegraph init -i -q "$project"
+bloodcodegraph query delivery_probe -j -p "$project"
+bloodcodegraph sync "$project"
+```
+
+运行账户需要能读取源码并写入项目索引目录。索引可能含源码片段，请限制访问并排除版本控制。只向可信客户端开放需要的项目。默认监听模式可启动共享进程，使用本地套接字或 Windows 回环端口。
+
+## MCP
+
+在客户端的 stdio 配置中把 command 设为安装后的程序绝对路径，args 设为下例参数，并替换项目路径。直连模式不需要后台监听，标准输入输出用于逐行 JSON-RPC。
+
+```sh
+bloodcodegraph serve --mcp --no-watch -p "$project"
+```
+
+初始化后调用 `bloodcodegraph_search`，参数为 `{"query":"delivery_probe"}`。可用 `BLOODCODEGRAPH_MCP_TOOLS=search,node` 限定工具。CLI 的 install 和 uninstall 管理 Codex、Cursor、opencode 配置，会写入用户或项目设置。手工配置时无需运行这两个命令。
+
+## 卸载
+
+先停止客户端及相关服务，移除自己添加的 MCP 条目和 PATH 设置。若需要删除示例索引，核对项目路径后执行 `bloodcodegraph uninit -f -p "$project"`。卸载程序本身只需删除上面创建的专用目录，其他项目的索引独立保留。没有在线发布或升级源。
+
+## 从源码离线构建
+
+以下路径相对源码根。准备 Blood 0.0.23 和随附 std-store、Clang 16+、系统开发头、cc、ar、tar。将 BLOOD 设为编译器绝对路径。准备阶段需要读取依赖、写入工作区和临时目录，并执行本机探测程序。
+
+1. 按 [Blood 包恢复](docs/dependencies.md) 将锁定 tar 放入 target，执行其中的“空缓存自举”。缺少 pkg 时直接运行工作区命令会装载失败。
+2. 将 [SQLite 归档](docs/sqlite.md) libsqlite3-sys-0.35.0.crate 放入 target。缺省位置没有文件时会尝试联网，离线时可显式指定 BLOODCODEGRAPH_SQLITE_ARCHIVE。
+3. 按 [语法输入](docs/grammars.md) 和 [原生构建](docs/native-build.md) 设置 BLOODCODEGRAPH_GRAMMAR_REGISTRY、BLOODCODEGRAPH_GRAMMAR_NIX、BLOODCODEGRAPH_GRAMMAR_CACHE，分别指向解包根、固定 Nix 检出和带指纹的语法缓存。也可按说明从锁定 vendor 重建。校验失败请恢复原始输入。
+
+```sh
+(
+  set -eu
+  export BLOOD_NO_VERDICT_CACHE=1
+  if [ "$(uname -s)" = Darwin ]; then export MACOSX_DEPLOYMENT_TARGET=15.0; fi
+  "$BLOOD" run bcgprep.main -- packages
+  "$BLOOD" run bcgprep.main -- sqlite
+  "$BLOOD" run bcgprep.main -- grammars
+  "$BLOOD" check src tools
+  "$BLOOD" build --release bloodcodegraph.main -o target/bloodcodegraph
+  target/bloodcodegraph --version
+  "$BLOOD" run bcgprep.main -- dist
+  "$BLOOD" test --engine native tools/distribution_tests.blood
+  "$BLOOD" test --engine native src/daemon/transport_tests.blood
+  "$BLOOD" lint src tools
+)
+```
+
+dist 只打包本机可执行文件、文档和许可证，拒绝覆盖 target/dist。重复构建前移走旧制品。缺少 target/grammar-notices.txt 时重新执行 grammars。版本见 src/main.blood。许可缺项见 [第三方声明](THIRD-PARTY-NOTICES.md)。仓库已有 lint 告警，最后一步会返回非零。
+
+## 平台范围
+
+| 平台 | 本地验证范围 |
+| --- | --- |
+| macOS arm64 | 原生构建、Unix 长路径回退及端点清理 |
+| Linux | 尚无本次原生运行记录 |
+| Windows | 尚未实测。Blood 支持为实验状态，SQLite 探测与目录交换仍有限制。程序名使用 bloodcodegraph.exe，端口占用需在 Windows 验证 |
+
+手动 CI 使用带 blood-0.0.23 标签的自托管原生运行器。仅运行可信分支，预装 Bash、Blood 和上述工具，设置三个语法变量及 BCG_INPUTS（含两个归档的绝对目录）。检查不上传制品。差分范围见 [对照记录](docs/parity.md)。

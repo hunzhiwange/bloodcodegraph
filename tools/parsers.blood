@@ -49,8 +49,7 @@ priv fn compile_units(stage: str, vendor: str, archive: str) needs { std.sys.Fs,
         if fields[0] != "unit" && fields[0] != "registry" && fields[0] != "nix" { continue }
         let file = fields[2]
         if file.starts_with("$RUNTIME/") || (!file.ends_with("/parser.c") && !file.ends_with("/scanner.c")) { continue }
-        let group = if fields[0] == "unit" { vendor.clone() } else { "$stage/packages" }
-        let source = "$group/$file"
+        let source = if fields[0] == "unit" { "$vendor/$file" } else { "$stage/packages/$file" }
         let include = std.path.parent(source) ?? ""
         let name = file.replace("/", "_")
         let obj = "$stage/$name.o"
@@ -81,6 +80,7 @@ pub fn build_parsers(out: str, cache: str) needs { std.sys.Fs, std.sys.Process, 
     stage_packages("$stage/packages")?
     compile_units(stage, vendor, "$stage/libbcg_ts.a")?
     let report = probe_parsers(stage, "$stage/libbcg_ts.a")?
+    grammar_notices("$stage/packages", vendor, out)?
     std.sys.write_text("$stage/.prepared", report)?
     std.sys.Fs.make_dir_all("$out/include/tree_sitter")?
     std.sys.Fs.rename("$stage/packages/$RUNTIME/include/tree_sitter/api.h", "$out/include/tree_sitter/api.h")?
@@ -97,6 +97,7 @@ pub fn prepare_parsers() -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env
     std.sys.Fs.make_dir_all(link)?
     if std.sys.Fs.exists("$link/libbcg_ts.a")? { std.sys.Fs.remove("$link/libbcg_ts.a")? }
     build_parsers(out, cache)?
+    std.sys.Fs.write_atomic("target/grammar-notices.txt", std.sys.Fs.read("$out/grammar-notices.txt")?.view_of())?
     std.sys.Fs.write_atomic("$link/api.h", std.sys.Fs.read("$out/include/tree_sitter/api.h")?.view_of())?
     std.sys.Fs.write_atomic("$link/libbcg_ts.a", std.sys.Fs.read("$out/libbcg_ts.a")?.view_of())?
     out

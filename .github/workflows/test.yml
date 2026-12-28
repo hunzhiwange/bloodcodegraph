@@ -1,0 +1,60 @@
+name: Native delivery
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [Linux, macOS, Windows]
+    runs-on: [self-hosted, blood-0.0.23, "${{ matrix.os }}"]
+    defaults:
+      run:
+        shell: bash
+    env:
+      BLOOD_NO_VERDICT_CACHE: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore locked local inputs
+        run: |
+          set -eu
+          blood --version | grep -F '0.0.23'
+          mkdir -p target
+          cp "$BCG_INPUTS/blood-6397dbfa7800c6ea624bf0cdf3f4ba4e861b9e18.tar" "$BCG_INPUTS/libsqlite3-sys-0.35.0.crate" target/
+          boot=$(mktemp -d)
+          trap 'rm -rf "$boot"' EXIT
+          cp -R tools "$boot/"
+          echo 'Workspace { toolchain: "0.0.23", members: ["tools"] }' > "$boot/workspace.blood"
+          (cd "$boot" && blood build --dev bcgprep.main -o prep)
+          "$boot/prep" packages
+          blood run bcgprep.main -- packages
+          blood run bcgprep.main -- sqlite
+          if [ "$RUNNER_OS" = macOS ]; then export MACOSX_DEPLOYMENT_TARGET=15.0; fi
+          blood run bcgprep.main -- grammars
+          blood check src tools
+      - name: Build and test native delivery
+        run: |
+          set -eu
+          exe=bloodcodegraph
+          if [ "$RUNNER_OS" = Windows ]; then exe=bloodcodegraph.exe; fi
+          blood build --release bloodcodegraph.main -o "target/$exe"
+          "target/$exe" --version
+          blood run bcgprep.main -- dist
+          blood test --engine native tools/distribution_tests.blood
+          blood test --engine native src/daemon/transport_tests.blood
+          home=$(mktemp -d)
+          trap 'rm -rf "$home"' EXIT
+          cp -R target/dist "$home/local"
+          cd "$home"
+          export HOME="$home" USERPROFILE="$home" BLOODCODEGRAPH_NO_DAEMON=1
+          mkdir example
+          echo 'def delivery_probe(): return 42' > example/main.py
+          bin="$home/local/bin/$exe"
+          "$bin" init -i -q example
+          "$bin" query delivery_probe -j -p example | grep -F delivery_probe
+          printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
+            '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bloodcodegraph_search","arguments":{"query":"delivery_probe"}}}' |
+            "$bin" serve --mcp --no-watch -p example | grep -F delivery_probe
+      - name: Lint both packages
+        run: blood lint src tools

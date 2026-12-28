@@ -1,0 +1,53 @@
+namespace bcgprep.tests
+
+test "dist stages only the native executable and required documents" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let exe = bcgprep.dist_executable()
+        let bin = "$root/target/$exe"
+        std.sys.Fs.make_dir_all("$root/target/sqlite")?
+        std.sys.Fs.make_dir_all("$root/pkg")?
+        std.sys.write_text(bin, "native fixture")?
+        if !(std.os.target() is .Windows) {
+            let cmd = std.sys.command("chmod")
+            std.sys.arg(mut cmd, "755")
+            std.sys.arg(mut cmd, bin)
+            assert std.sys.Process.run_status(cmd)?.status is .Code { code: 0 }
+        }
+        for file in ["LICENSE", "README.md", "CHANGELOG.md", "THIRD-PARTY-NOTICES.md",
+            "pkg/LICENSE", "pkg/UNICODE-LICENSE.txt", "target/sqlite/LICENSE"] {
+            std.sys.write_text("$root/$file", file)?
+        }
+        assert (try bcgprep.distribute(root)).is_err()
+        assert !std.sys.Fs.exists("$root/target/dist")?
+        std.sys.write_text("$root/target/grammar-notices.txt", "target/grammar-notices.txt")?
+        bcgprep.distribute(root)?
+        let out = "$root/target/dist"
+        assert std.sys.Fs.list("$out/bin")?.len() == 1
+        assert std.sys.Fs.read_text("$out/bin/$exe")? == "native fixture"
+        if !(std.os.target() is .Windows) { assert (std.sys.Fs.stat("$out/bin/$exe")?.mode & 64) != 0 }
+        assert std.sys.Fs.list("$out/licenses")?.len() == 4
+        assert std.sys.Fs.read_text("$out/licenses/grammars.txt")? == "target/grammar-notices.txt"
+        assert std.sys.Fs.read_text("$out/LICENSE")? == "LICENSE"
+        assert std.sys.Fs.list(out)?.len() == 6
+        std.sys.write_text("$out/keep", "user")?
+        assert (try bcgprep.distribute(root)).is_err()
+        assert std.sys.Fs.read_text("$out/keep")? == "user"
+    }
+}
+
+test "dist refuses a legacy binary or incomplete inputs without publishing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("$root/target")?
+        std.sys.write_text("$root/target/rustcodegraph", "legacy")?
+        assert (try bcgprep.distribute(root)).is_err()
+        std.sys.write_text("$root/target/${bcgprep.dist_executable()}", "")?
+        assert (try bcgprep.distribute(root)).is_err()
+        assert !std.sys.Fs.exists("$root/target/dist")?
+    }
+}
