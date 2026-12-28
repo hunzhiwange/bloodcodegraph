@@ -1,0 +1,149 @@
+namespace bloodcodegraph.api
+
+test "current source respects inclusive lines, missing files and changed links" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = "${tmp.path()}/repo"
+        std.sys.Fs.make_dir_all(root)?
+        let g = CodeGraph.init_sync(root, "")?
+        defer g.destroy()
+        g.connection()?.exec(r#"
+            INSERT INTO nodes(id,kind,name,qualified_name,file_path,language,start_line,end_line,start_column,end_column,updated_at)
+            VALUES('a','function','render','render','a.ts','typescript',2,2,0,0,1)
+        "#)?
+        assert g.get_code("a").is_none()
+        std.sys.write_text("$root/a.ts", "first\n函数 render() {}\nnext")?
+        assert g.get_code("a") == .Some("函数 render() {}")
+        let graph = g.find_relevant_context("render", .None)
+        assert graph.roots == ["a"]
+        assert g.extract_code_blocks(graph, 1, 4)[0].content == "函\n... (truncated) ..."
+        std.sys.Fs.remove("$root/a.ts")?
+        std.sys.write_text("${tmp.path()}/out", "first\nprivate")?
+        std.sys.Fs.symlink("${tmp.path()}/out", "$root/a.ts")?
+        assert g.get_code("a").is_none()
+        assert g.extract_code_blocks(graph, 1, 100).is_empty()
+    }
+}
+
+test "hierarchy shares depth, node kind, edge and size limits with traversal" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let g = CodeGraph.init_sync(tmp.path(), "")?
+        defer g.destroy()
+        g.connection()?.exec(r#"
+            INSERT INTO nodes(id,kind,name,qualified_name,file_path,language,start_line,end_line,start_column,end_column,updated_at) VALUES
+            ('a','class','MainView','MainView','view.ts','typescript',1,1,0,0,1),
+            ('b','class','Base','Base','b.ts','typescript',1,1,0,0,1),
+            ('c','interface','Port','Port','c.ts','typescript',1,1,0,0,1),
+            ('d','class','Parent','Parent','d.ts','typescript',1,1,0,0,1);
+            INSERT INTO edges(source,target,kind) VALUES('a','c','implements'),('a','b','extends'),('b','d','extends'),('b','a','calls');
+        "#)?
+        let opt = FindRelevantContextOptions { search_limit: 1, max_nodes: 3, node_kinds: [.Class], edge_kinds: [.Extends,.Implements] }
+        let graph = g.find_relevant_context("MainView", .Some(opt.clone()))
+        assert graph.roots == ["a"] && graph.nodes.len() == 2 && graph.nodes.contains("b")
+        assert graph.edges.len() == 1 && graph.edges[0].kind == .Extends
+        opt.traversal_depth = 0
+        assert g.find_relevant_context("MainView", .Some(opt.clone())).nodes.len() == 1
+        opt.traversal_depth = 2
+        assert g.find_relevant_context("MainView", .Some(opt.clone())).nodes.contains("d")
+        opt.max_nodes = 1
+        assert g.find_relevant_context("MainView", .Some(opt.clone())).edges.is_empty()
+        opt.max_nodes = 0
+        assert g.find_relevant_context("MainView", .Some(opt.clone())).roots.is_empty()
+    }
+}
+
+test "project word does not displace matching directory or co-mentioned definition" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let g = CodeGraph.init_sync(tmp.path(), "")?
+        defer g.destroy()
+        std.sys.write_text("${tmp.path()}/go.mod", "module example.org/atlas")?
+        g.connection()?.exec(r#"
+            INSERT INTO files VALUES('atlas/load.ts','abc','typescript',1,10,NULL,42,1,NULL);
+            INSERT INTO nodes(id,kind,name,qualified_name,file_path,language,start_line,end_line,start_column,end_column,updated_at) VALUES
+            ('a','function','load','load','atlas/load.ts','typescript',1,1,0,0,1),
+            ('b','function','load','load','storage/load.ts','typescript',1,1,0,0,1),
+            ('c','function','flush','flush','storage/load.ts','typescript',2,2,0,0,1);
+        "#)?
+        assert g.find_relevant_context("atlas storage load", .None).roots[0] == "b"
+        assert g.find_relevant_context("load flush", .None).roots[0] == "b"
+    }
+}
+
+test "qualified terms, distinctive identifiers and project path scoring" {
+    assert extract_symbols_from_query("How does Foo.loadItem ... API foo_bar alpha alpha 文") ==
+        ["Foo.loadItem","Foo","loadItem","API","foo_bar","alpha"]
+    assert !is_distinctive_identifier("Flat") && is_distinctive_identifier("FLAT")
+    assert is_distinctive_identifier("v2") && is_distinctive_identifier("foo_bar")
+    assert bloodcodegraph.search.score_path_relevance("atlas/atlas.ts","atlas load",["atlas"]) == 0.0
+    assert bloodcodegraph.search.score_path_relevance("atlas/atlas.ts","atlas",["atlas"]) == 15.0
+}
+
+test "cap crowded files, drop dangling edges, and distinguish weak matches" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let g = CodeGraph.init_sync(tmp.path(), "")?
+        defer g.destroy()
+        let db = g.connection()?
+        db.exec(r#"
+            INSERT INTO nodes(id,kind,name,qualified_name,file_path,language,start_line,end_line,start_column,end_column,updated_at)
+            VALUES('r','function','captureFrame','captureFrame','a.ts','typescript',1,1,0,0,1);
+        "#)?
+        for i in 1..8 {
+            db.exec("INSERT INTO nodes(id,kind,name,qualified_name,file_path,language,start_line,end_line,start_column,end_column,updated_at) VALUES('n$i','function','other$i','other$i','a.ts','typescript',$i,$i,0,0,1); INSERT INTO edges(source,target,kind) VALUES('r','n$i','calls')")?
+        }
+        let graph = g.find_relevant_context("captureFrame screen", .Some(FindRelevantContextOptions { search_limit: 1 }))
+        assert graph.confidence == .Some(.High) && graph.roots == ["r"]
+        assert graph.nodes.len() == 5 && graph.edges.len() == 4
+        assert get_related_files(graph) == ["a.ts"]
+        for e in graph.edges { assert e.source == "r" && graph.nodes.contains(e.target) }
+        assert g.find_relevant_context("capture screen", .None).confidence == .Some(.Low)
+    }
+}
+
+test "definition replacement honors filters and configuration leaves use safe summaries" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let g = CodeGraph.init_sync(tmp.path(), "")?
+        defer g.destroy()
+        g.connection()?.exec(r#"
+            INSERT INTO nodes(id,kind,name,qualified_name,file_path,language,start_line,end_line,start_column,end_column,updated_at,signature) VALUES
+            ('i','import','cacheAlias','cacheAlias','a.ts','typescript',1,1,0,0,1,NULL),
+            ('d','class','Internal','Internal','b.ts','typescript',1,1,0,0,1,NULL),
+            ('k','constant','host','db.host','db.yml','yaml',1,1,0,0,1,NULL),
+            ('p','constant','password','db.password','db.yml','yaml',2,2,0,0,1,'password: hidden');
+            INSERT INTO edges(source,target,kind) VALUES('i','d','imports');
+        "#)?
+        let opt = FindRelevantContextOptions { node_kinds: [.Import], traversal_depth: 0 }
+        assert g.find_relevant_context("cacheAlias", .Some(opt.clone())).roots.is_empty()
+        opt.node_kinds.push(.Class)
+        assert g.find_relevant_context("cacheAlias", .Some(opt.clone())).roots == ["d"]
+        assert g.get_code("k") == .Some("db.host")
+        assert g.get_code("p") == .Some("password: [REDACTED]")
+    }
+}
+
+test "corroborated screen outranks the common FLAT constant" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let g = CodeGraph.init_sync(tmp.path(), "")?
+        defer g.destroy()
+        g.connection()?.exec(r#"
+            INSERT INTO nodes(id,kind,name,qualified_name,file_path,language,start_line,end_line,start_column,end_column,updated_at) VALUES
+            ('flat','constant','FLAT','FLAT','constants.ts','typescript',1,1,0,0,1),
+            ('screen','class','CaptureIntroScreen','CaptureIntroScreen','onboarding/view.ts','typescript',1,1,0,0,1);
+        "#)?
+        let graph = g.find_relevant_context("capture intro onboarding screen flat object", .None)
+        assert graph.roots[0] == "screen" && graph.confidence == .Some(.High)
+        let weak = g.find_relevant_context("flat object thing", .None)
+        assert weak.roots[0] == "flat" && weak.confidence == .Some(.Low)
+        assert g.find_relevant_context("CaptureIntroScreen", .Some(FindRelevantContextOptions { node_kinds: [.Constant] })).roots.is_empty()
+    }
+}

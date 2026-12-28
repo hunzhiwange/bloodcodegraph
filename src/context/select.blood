@@ -1,0 +1,502 @@
+namespace bloodcodegraph.api
+
+@derive(Copy, std.Eq)
+pub enum Confidence { High, Low }
+
+pub struct ContextSubgraph {
+    pub nodes: Map<str, bloodcodegraph.model.Node> = Map.new()
+    pub roots: Vec<str> = []
+    pub edges: Vec<bloodcodegraph.model.Edge> = []
+    pub confidence: Option<Confidence> = .None
+}
+
+pub struct FindRelevantContextOptions {
+    pub max_nodes: u64 = 20
+    pub search_limit: u64 = 3
+    pub traversal_depth: u64 = 1
+    pub min_score: f64 = 0.3
+    pub edge_kinds: Vec<bloodcodegraph.model.EdgeKind> = []
+    pub node_kinds: Vec<bloodcodegraph.model.NodeKind> = [.Function,.Method,.Class,.Interface,.TypeAlias,
+        .Struct,.Trait,.Component,.Route,.Variable,.Constant,.Enum,.Module,.Namespace]
+}
+
+priv fn source_order(a: bloodcodegraph.model.Node, b: bloodcodegraph.model.Node) -> std.Ordering {
+    if a.file_path != b.file_path { return std.text.cmp(a.file_path,b.file_path) }
+    if a.start_line != b.start_line { return a.start_line.cmp(b.start_line) }
+    if a.name != b.name { return std.text.cmp(a.name,b.name) }
+    std.text.cmp(a.id,b.id)
+}
+
+priv fn rank_hits(mut rows: Vec<bloodcodegraph.search.SearchResult>, limit: u64) {
+    rows.sort_by({ a,b =>
+        if a.score > b.score { return .Less }
+        if a.score < b.score { return .Greater }
+        source_order(a.node,b.node)
+    })
+    rows.truncate(limit)
+}
+
+pub fn is_distinctive_identifier(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 95 || std.text.is_ascii_digit(b) || (i > 0 && std.text.is_ascii_upper(b)) { return true }
+    }
+    false
+}
+
+priv fn letter(b: u8) -> bool { std.text.is_ascii_lower(b) || std.text.is_ascii_upper(b) }
+
+priv fn symbol_shape(s: str) -> bool {
+    if s.is_empty() { return false }
+    if s.contains(".") {
+        for part in s.split(".") { if part.is_empty() || !letter(part.byte(0)) { return false } }
+        return true
+    }
+    if s.contains("_") && s.len() >= 3 && letter(s.byte(0)) { return true }
+    let lower = s.len() >= 3 && std.text.is_ascii_lower(s.byte(0))
+    let upper = true
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if std.text.is_ascii_upper(b) && i > 0 && letter(s.byte(0)) &&
+            (std.text.is_ascii_lower(s.byte(i-1)) || std.text.is_ascii_digit(s.byte(i-1)) ||
+             (i+1 < s.len() && std.text.is_ascii_lower(s.byte(i+1)))) { return true }
+        if !std.text.is_ascii_upper(b) { upper = false }
+        if !std.text.is_ascii_lower(b) && !std.text.is_ascii_digit(b) { lower = false }
+    }
+    lower || upper || (s.contains("_") && s == s.ascii_upper_str())
+}
+
+priv fn add_symbol(mut out: Vec<str>, token: str) {
+    if token.len() < 2 || out.contains(token) { return }
+    let word = std.text.ascii_lower_str(token)
+    if common_symbol(word) { return }
+    out.push(token.clone())
+}
+
+pub fn extract_symbols_from_query(query: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..=query.len() {
+        if i < query.len() && (std.text.is_ascii_alnum(query.byte(i)) || query.byte(i) == 95 || query.byte(i) == 46) { continue }
+        let end = i
+        while start < end && query.byte(start) == 46 { start += 1 }
+        while end > start && query.byte(end-1) == 46 { end -= 1 }
+        if end > start {
+            let s = query[start..end].clone()
+            if symbol_shape(s) {
+                add_symbol(mut out,s)
+                if s.contains(".") { for part in s.split(".") { add_symbol(mut out,part) } }
+            }
+        }
+        start = i+1
+    }
+    move out
+}
+
+priv fn common_symbol(word: str) -> bool {
+    match word {
+        "the" | "and" | "for" | "with" | "from" | "this" | "that" | "have" |
+        "been" | "will" | "would" | "could" | "should" | "does" | "done" | "make" |
+        "made" | "use" | "used" | "using" | "work" | "works" | "find" | "found" |
+        "show" | "call" | "called" | "calling" | "get" | "set" | "add" | "all" |
+        "any" | "how" | "what" | "when" | "where" | "which" | "who" | "why" |
+        "not" | "but" | "are" | "was" | "were" | "has" | "had" | "its" |
+        "can" | "did" | "may" | "also" | "into" | "than" | "then" | "them" |
+        "each" | "other" | "some" | "such" | "only" | "same" | "about" | "after" |
+        "before" | "between" | "through" | "during" | "without" | "again" | "further" | "once" |
+        "here" | "there" | "both" | "just" | "more" | "most" | "very" | "being" |
+        "having" | "doing" | "system" | "need" | "needs" | "want" | "wants" | "like" |
+        "look" | "change" | "changes" | "changed" | "changing" | "layer" | "handle" | "handles" |
+        "handling" | "incoming" | "outgoing" | "data" | "flow" | "flows" | "level" | "levels" |
+        "request" | "requests" | "response" | "responses" | "implement" | "implements" | "implementation" | "interface" |
+        "interfaces" | "class" | "classes" | "method" | "methods" | "trigger" | "triggers" | "affected" |
+        "affect" | "affects" | "else" | "code" | "failing" | "failed" | "silently" | "decide" |
+        "decides" | "return" | "returns" | "returned" | "take" | "takes" | "taken" | "check" |
+        "checks" | "checked" | "create" | "creates" | "created" | "read" | "reads" | "write" |
+        "writes" | "written" | "start" | "starts" | "stop" | "stops" | "run" | "runs" |
+        "running" => true,
+        _ => false
+    }
+}
+
+priv fn dominant_dir(db: bloodcodegraph.db.Connection) -> str
+    needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let s = db.prepare(r#"
+        SELECT a.file_path, COUNT(*) FROM edges e
+        JOIN nodes a ON e.source=a.id JOIN nodes b ON e.target=b.id
+        WHERE a.file_path=b.file_path GROUP BY a.file_path ORDER BY COUNT(*) DESC LIMIT 20
+    "#)?
+    defer s.finalize()
+    let best: u64 = 0
+    let dir = ""
+    while s.step()? {
+        let file = s.graph_text(0)?
+        if bloodcodegraph.db.low_value_file(file) { continue }
+        let count = s.graph_uint(1)?
+        if best > 0 { return if best / 3 >= count { dir.clone() } else { "" } }
+        let slash = std.text.rfind(file,"/") ?? 0
+        if count < 20 || slash == 0 { return "" }
+        best = count
+        dir = file[0..slash+1].clone()
+    }
+    dir
+}
+
+priv fn concepts(terms: Vec<str>, group: bool) -> Vec<Vec<str>> {
+    let sorted = terms.clone()
+    sorted.sort_by({ a,b => if a.len() != b.len() { b.len().cmp(a.len()) } else { std.text.cmp(a,b) } })
+    let seen = Set.new<str>()
+    let out: Vec<Vec<str>> = []
+    for t in sorted {
+        if !seen.insert(t.clone()) { continue }
+        let words: Vec<str> = [t.clone()]
+        if group {
+            for w in sorted {
+                if t.contains(w) && seen.insert(w.clone()) { words.push(w.clone()) }
+            }
+        }
+        out.push(move words)
+    }
+    out
+}
+
+priv fn coverage(n: bloodcodegraph.model.Node, groups: Vec<Vec<str>>) -> u64 {
+    let name = std.text.ascii_lower_str(n.name)
+    let path = std.text.ascii_lower_str(n.file_path.replace("\\","/"))
+    let slash = std.text.rfind(path,"/") ?? 0
+    let dirs = path[0..slash].clone().split("/")
+    let count: u64 = 0
+    for group in groups {
+        for term in group {
+            if name.contains(term) || dirs.contains(term) { count += 1; break }
+        }
+    }
+    count
+}
+
+priv fn title(s: str) -> str {
+    if s.is_empty() { return "" }
+    let first = s[0..1].clone().ascii_upper_str()
+    first.push(std.text.ascii_lower_str(s[1..s.len()].clone()))
+    move first
+}
+
+priv struct Hits {
+    rows: Vec<bloodcodegraph.search.SearchResult> = []
+    index: Map<str,u64> = Map.new()
+    counts: Vec<u64> = []
+}
+
+priv fn Hits.add(mut h: Hits, hit: bloodcodegraph.search.SearchResult, keep_first: bool) {
+    if h.index.lookup(hit.node.id) is .Some(i) {
+        h.counts[i] += 1
+        if !keep_first && h.rows[i].score < hit.score { h.rows[i].score = hit.score }
+        return
+    }
+    h.index.insert(hit.node.id.clone(), h.rows.len())
+    h.counts.push(1)
+    h.rows.push(hit.clone())
+}
+
+priv fn definitions() -> Vec<bloodcodegraph.model.NodeKind> {
+    [.Class,.Interface,.Struct,.Trait,.Protocol,.Enum,.TypeAlias]
+}
+
+priv fn exact_hits(db: bloodcodegraph.db.Connection, symbols: Vec<str>, opt: FindRelevantContextOptions, mut files: Map<str,u64>)
+    -> Vec<bloodcodegraph.search.SearchResult> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let limit = opt.search_limit
+    let exact = bloodcodegraph.search.find_nodes_by_exact_name(db,symbols,
+        bloodcodegraph.search.SearchOptions { kinds: opt.node_kinds.clone(), limit: .Some(limit*5) })?
+    let seen = Set.new<str>()
+    for hit in exact {
+        let path = hit.node.file_path
+        if seen.insert("$path\n${std.text.ascii_lower_str(hit.node.name)}") {
+            let count = files.lookup(path) ?? 0
+            files.insert(path.clone(),count+1)
+        }
+    }
+    for i in 0..exact.len() {
+        let count = files.lookup(exact[i].node.file_path) ?? 1
+        exact[i].score += (count-1).to_f64()*20.0
+    }
+    rank_hits(mut exact,limit*2)
+    let pool = Hits {}
+    for hit in exact { pool.add(hit,true) }
+    let expanded = Set.new<str>()
+    for s in symbols {
+        let _ = expanded.insert(s.clone())
+        for v in bloodcodegraph.search.get_stem_variants(s) { let _ = expanded.insert(v.clone()) }
+    }
+    let ordered: Vec<str> = []
+    for s in expanded.items_view() { ordered.push(s.clone()) }
+    ordered.sort_by({ a,b => std.text.cmp(a,b) })
+    for s in ordered {
+        let prefix = title(s)
+        if prefix == s { continue }
+        let rows = bloodcodegraph.search.search_nodes(db,prefix,
+            bloodcodegraph.search.SearchOptions { kinds: definitions(), limit: .Some(30) })?
+        let matches: Vec<bloodcodegraph.search.SearchResult> = []
+        for hit in rows {
+            if !std.text.ascii_lower_str(hit.node.name).starts_with(std.text.ascii_lower_str(prefix)) { continue }
+            let bonus = 10.0 - (hit.node.name.len()-prefix.len()).to_f64()/3.0
+            matches.push(bloodcodegraph.search.SearchResult { node: hit.node.clone(),
+                score: hit.score + 15.0 + (if bonus > 0.0 { bonus } else { 0.0 }) })
+        }
+        rank_hits(mut matches,limit)
+        for hit in matches { pool.add(hit,true) }
+    }
+    rank_hits(mut pool.rows,limit*3)
+    pool.rows.clone()
+}
+
+priv fn extra_hits(db: bloodcodegraph.db.Connection, mut pool: Hits, query: str, symbols: Vec<str>,
+    project: Vec<str>, limit: u64, tests: bool, camel: bool)
+    needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let half = (limit+1)/2
+    let extra = Hits {}
+    let seen = Set.new<str>()
+    for s in symbols {
+        let word = title(s)
+        if word.len() < 3 || !seen.insert(word.clone()) { continue }
+        let rows = bloodcodegraph.search.find_nodes_by_name_substring(db,word,
+            bloodcodegraph.search.SearchOptions { kinds: definitions(), limit: .Some(200) },camel)?
+        let candidates: Vec<bloodcodegraph.search.SearchResult> = []
+        for hit in rows {
+            let n = hit.node
+            if pool.index.contains(n.id) || (!tests && bloodcodegraph.search.is_test_file(n.file_path)) { continue }
+            let cost = n.name.len().to_f64()/8.0
+            if camel {
+                let at = n.name.find(word) ?? 0
+                if at == 0 || !letter(n.name.byte(at-1)) { continue }
+                cost = (n.name.len()-word.len()).to_f64()/4.0
+            }
+            let path = bloodcodegraph.search.score_path_relevance(n.file_path,query,project)
+            let base = if camel { 8.0 } else { 10.0 }
+            candidates.push(bloodcodegraph.search.SearchResult { node: n.clone(),
+                score: base + path + (if cost < 6.0 { 6.0-cost } else { 0.0 }) })
+        }
+        if camel { rank_hits(mut candidates,half*4) }
+        for hit in candidates { extra.add(hit,true) }
+    }
+    let rows: Vec<bloodcodegraph.search.SearchResult> = []
+    for i in 0..extra.rows.len() {
+        let count = extra.counts[i].to_f64()
+        if !camel && count < 2.0 { continue }
+        let hit = extra.rows[i].clone()
+        if camel { hit.score = hit.score*(1.0+count)+(count-1.0)*30.0 }
+        else { hit.score += (count-1.0)*20.0 }
+        rows.push(move hit)
+    }
+    rank_hits(mut rows,if camel { limit } else { half })
+    for hit in rows { pool.add(hit,true) }
+}
+
+priv fn allowed(opt: FindRelevantContextOptions, n: bloodcodegraph.model.Node) -> bool {
+    opt.node_kinds.is_empty() || opt.node_kinds.contains(n.kind)
+}
+
+priv fn seed_nodes(db: bloodcodegraph.db.Connection, query: str, opt: FindRelevantContextOptions,
+    project: Vec<str>, tests: bool) -> ContextSubgraph needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let symbols = extract_symbols_from_query(query)
+    let distinct = Set.new<str>()
+    for s in symbols {
+        if is_distinctive_identifier(s) { let _ = distinct.insert(std.text.ascii_lower_str(s)) }
+    }
+    let limit = opt.search_limit
+    let pool = Hits {}
+    let mentions: Map<str,u64> = Map.new()
+    for hit in exact_hits(db,symbols,opt,mut mentions)? { pool.add(hit,true) }
+    let exact_count = pool.rows.len()
+    let terms = bloodcodegraph.search.extract_search_terms(query,true)
+    let text = Hits {}
+    let kinds = opt.node_kinds.clone()
+    if kinds.is_empty() {
+        kinds = [.File,.Module,.Class,.Struct,.Interface,.Trait,.Protocol,.Function,.Method,.Property,.Field,
+            .Variable,.Constant,.Enum,.EnumMember,.TypeAlias,.Namespace,.Export,.Route,.Component]
+    }
+    let search = bloodcodegraph.search.SearchOptions { kinds, limit: .Some(limit*2), project_name_tokens: project.clone() }
+    let meaningful: Vec<str> = []
+    for term in terms {
+        if !project.contains(term) { meaningful.push(term.clone()) }
+        for hit in bloodcodegraph.search.search_nodes(db,term,search)? { text.add(hit,false) }
+    }
+    for i in 0..text.rows.len() { text.rows[i].score += (text.counts[i]-1).to_f64()*5.0 }
+    rank_hits(mut text.rows,limit*2)
+    for hit in text.rows { pool.add(hit,false) }
+    let dir = dominant_dir(db) catch { _ => "" }
+    let groups = if meaningful.is_empty() { concepts(terms,true) } else { concepts(meaningful,true) }
+    for i in 0..pool.rows.len() {
+        let n = pool.rows[i].node
+        let score = pool.rows[i].score
+        if !tests && bloodcodegraph.search.is_test_file(n.file_path) { score *= 0.3 }
+        if !dir.is_empty() && n.file_path.starts_with(dir) { score += 25.0 }
+        if terms.len() >= 2 {
+            let hits = coverage(n,groups)
+            if hits >= 2 { score *= 1.0 + hits.to_f64()*0.5 }
+            else if i >= exact_count { score *= 0.6 }
+            else if !distinct.contains(std.text.ascii_lower_str(n.name)) { score *= 0.3 }
+        }
+        pool.rows[i].score = score
+    }
+    extra_hits(db,mut pool,query,symbols,project,limit,tests,true)?
+    if symbols.len() >= 2 { extra_hits(db,mut pool,query,symbols,project,limit,tests,false)? }
+
+    let rows: Vec<bloodcodegraph.search.SearchResult> = []
+    for hit in pool.rows {
+        if allowed(opt,hit.node) && hit.score >= opt.min_score { rows.push(hit.clone()) }
+    }
+    // A stronger text hit can replace the exact score. Preserve co-mentions on ties.
+    rows.sort_by({ a,b =>
+        if a.score > b.score { return .Less }
+        if a.score < b.score { return .Greater }
+        let left = mentions.lookup(a.node.file_path) ?? 1
+        let right = mentions.lookup(b.node.file_path) ?? 1
+        if left != right { return right.cmp(left) }
+        source_order(a.node,b.node)
+    })
+    rows.truncate(limit*3)
+    let graph = ContextSubgraph {}
+    let cap = std.num.min(limit,opt.max_nodes)
+    for hit in rows {
+        if graph.nodes.len() >= cap { break }
+        let n = hit.node
+        if n.kind == .Import || n.kind == .Export {
+            let edge: bloodcodegraph.model.EdgeKind = if n.kind == .Import { .Imports } else { .Exports }
+            for e in db.get_outgoing_edges(n.id,.Some([edge]),.None)? {
+                if graph.nodes.len() >= cap { break }
+                if graph.nodes.contains(e.target) { continue }
+                if db.get_node_by_id(e.target)? is .Some(target) && allowed(opt,target) {
+                    graph.nodes.insert(e.target.clone(),target.clone())
+                    graph.roots.push(e.target.clone())
+                }
+            }
+        } else if !graph.nodes.contains(n.id) {
+            graph.nodes.insert(n.id.clone(),n.clone())
+            graph.roots.push(n.id.clone())
+        }
+    }
+    let plain: Vec<str> = []
+    for term in bloodcodegraph.search.extract_search_terms(query,false) {
+        if term.len() >= 3 { plain.push(term.clone()) }
+    }
+    let evidence = concepts(plain,false)
+    let strong = plain.len() < 2 || graph.roots.is_empty()
+    for n in get_entry_points(graph) {
+        if distinct.contains(std.text.ascii_lower_str(n.name)) || coverage(n,evidence) >= 2 { strong = true }
+    }
+    graph.confidence = if strong { .Some(.High) } else { .Some(.Low) }
+    move graph
+}
+
+priv fn hierarchy(kind: bloodcodegraph.model.NodeKind) -> bool {
+    match kind { .Class | .Interface | .Struct | .Trait | .Protocol => true, _ => false }
+}
+
+priv fn cap_priority(n: bloodcodegraph.model.Node, roots: Vec<str>) -> u64 {
+    let base: u64 = if roots.contains(n.id) { 10 } else { 0 }
+    if hierarchy(n.kind) || n.kind == .Enum { return base+3 }
+    if n.kind == .Method || n.kind == .Function { return base+1 }
+    base
+}
+
+priv fn ceil_ratio(n: u64, d: u64) -> u64 {
+    if n == 0 { 0 } else { 1+(n-1)/d }
+}
+
+priv fn cap_nodes(mut graph: ContextSubgraph, max_nodes: u64, tests: bool) {
+    let rows: Vec<bloodcodegraph.model.Node> = []
+    for id in graph.nodes.keys() {
+        if graph.nodes.lookup(id) is .Some(n) { rows.push(n.clone()) }
+    }
+    let roots = graph.roots.clone()
+    rows.sort_by({ a,b =>
+        let x = cap_priority(a,roots)
+        let y = cap_priority(b,roots)
+        if x != y { return y.cmp(x) }
+        std.text.cmp(a.id,b.id)
+    })
+    let counts: Map<str,u64> = Map.new()
+    let per_file = std.num.max(5,ceil_ratio(max_nodes,5))
+    let non_prod: Vec<str> = []
+    for n in rows {
+        let count = counts.lookup(n.file_path) ?? 0
+        if count >= per_file {
+            let _ = graph.nodes.remove(n.id)
+            continue
+        }
+        counts.insert(n.file_path.clone(),count+1)
+        if !tests && bloodcodegraph.search.is_test_file(n.file_path) { non_prod.push(n.id.clone()) }
+    }
+    non_prod.sort_by({ a,b => std.text.cmp(a,b) })
+    let cap = std.num.max(3,ceil_ratio(max_nodes*3,20))
+    if cap < non_prod.len() {
+        for i in cap..non_prod.len() { let _ = graph.nodes.remove(non_prod[i]) }
+    }
+    graph.roots = []
+    for id in roots { if graph.nodes.contains(id) { graph.roots.push(id.clone()) } }
+}
+
+priv fn add_relation(mut graph: ContextSubgraph, e: bloodcodegraph.model.Edge) {
+    if !graph.nodes.contains(e.source) || !graph.nodes.contains(e.target) { return }
+    for old in graph.edges {
+        if old.source == e.source && old.target == e.target && old.kind == e.kind { return }
+    }
+    graph.edges.push(e.clone())
+}
+
+priv fn select_context(db: bloodcodegraph.db.Connection, query: str, opt: FindRelevantContextOptions, project: Vec<str>)
+    -> ContextSubgraph needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let lower = std.text.ascii_lower_str(query)
+    let tests = lower.contains("test") || lower.contains("spec")
+    let graph = seed_nodes(db,query,opt,project,tests)?
+    if graph.roots.is_empty() { return move graph }
+    let types: Vec<bloodcodegraph.model.EdgeKind> = []
+    for kind in [bloodcodegraph.model.EdgeKind.Extends,bloodcodegraph.model.EdgeKind.Implements] {
+        if opt.edge_kinds.is_empty() || opt.edge_kinds.contains(kind) { types.push(kind) }
+    }
+    let relations: Vec<bloodcodegraph.model.Edge> = []
+    let reserve = std.num.min(ceil_ratio(opt.max_nodes,4),opt.max_nodes-graph.nodes.len())
+    let quota = ceil_ratio(opt.max_nodes,graph.roots.len())
+    // Traverse hierarchy first. Discovery order preserves roots and early neighbors under clipping.
+    let entries = get_entry_points(graph)
+    for typed in [true,false] {
+        for root in entries {
+            if opt.traversal_depth == 0 { break }
+            if typed && (reserve == 0 || types.is_empty() || !hierarchy(root.kind)) { continue }
+            let walk = bloodcodegraph.graph.traverse_bfs(db,root.id,bloodcodegraph.graph.TraversalOptions {
+                max_depth: opt.traversal_depth, node_kinds: opt.node_kinds.clone(), direction: .Both,
+                edge_kinds: if typed { types.clone() } else { opt.edge_kinds.clone() },
+                limit: if typed { reserve } else { quota }, include_start: !typed })?
+            for e in walk.edges {
+                relations.push(e.clone())
+                for id in [e.source.clone(),e.target.clone()] {
+                    if graph.nodes.len() >= opt.max_nodes || graph.nodes.contains(id) { continue }
+                    if walk.nodes.lookup(id) is .Some(n) && allowed(opt,n) {
+                        graph.nodes.insert(id.clone(),n.clone())
+                        if typed { reserve -= 1 }
+                    }
+                }
+            }
+        }
+    }
+    cap_nodes(mut graph,opt.max_nodes,tests)
+    if opt.traversal_depth > 0 {
+        for e in relations { add_relation(mut graph,e) }
+        let kinds = opt.edge_kinds.clone()
+        if kinds.is_empty() { kinds = [.Calls,.Extends,.Implements,.References,.Overrides] }
+        let ids: Vec<str> = []
+        for id in graph.nodes.keys() { ids.push(id.clone()) }
+        for e in db.find_edges_between_nodes(ids,.Some(move kinds))? { add_relation(mut graph,e) }
+    }
+    move graph
+}
+
+pub fn CodeGraph.find_relevant_context(g: CodeGraph, query: str, options: Option<FindRelevantContextOptions>)
+    -> ContextSubgraph needs { bloodcodegraph.db.Sqlite, std.sys.Fs } {
+    let db = g.connection() catch { _ => return ContextSubgraph {} }
+    let opt = options.clone() ?? FindRelevantContextOptions {}
+    if query.trim().is_empty() || opt.max_nodes == 0 || opt.search_limit == 0 { return ContextSubgraph {} }
+    opt.search_limit = std.num.min(opt.search_limit,std.u64.MAX/5)
+    opt.max_nodes = std.num.min(opt.max_nodes,std.u64.MAX/3)
+    select_context(db,query,opt,g.get_project_name_tokens()) catch { _ => ContextSubgraph {} }
+}

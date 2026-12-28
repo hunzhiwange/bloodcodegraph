@@ -1,0 +1,78 @@
+namespace bloodcodegraph.api
+
+pub struct CodeBlock {
+    pub content: str
+    pub file_path: str
+    pub start_line: u64
+    pub end_line: u64
+    pub language: bloodcodegraph.model.Language
+    pub node: Option<bloodcodegraph.model.Node>
+}
+
+priv fn node_code(root: str, n: bloodcodegraph.model.Node) -> Option<str> needs { std.sys.Fs } {
+    if bloodcodegraph.project.is_config_leaf_node(n.kind.key(), n.language.key()) {
+        if bloodcodegraph.project.is_sensitive_file(n.file_path) { return .Some("[REDACTED]") }
+        if n.signature is .Some(sig) && !sig.is_empty() {
+            if sig.contains(":") || sig.contains("=") || sig.contains("\n") {
+                return .Some(bloodcodegraph.project.redact_snippet(n.file_path, sig))
+            }
+            return .Some(sig.clone())
+        }
+        if !n.qualified_name.is_empty() { return .Some(n.qualified_name.clone()) }
+        return .Some(n.name.clone())
+    }
+    // Revalidate the current target on every read, even for a previously selected graph.
+    let .Ready(code) = bloodcodegraph.project.read_snippet(root, n.file_path, n.start_line, n.end_line) else { return .None }
+    .Some(move code)
+}
+
+pub fn CodeGraph.get_code(g: CodeGraph, id: str) -> Option<str> needs { std.sys.Fs, bloodcodegraph.db.Sqlite } {
+    let .Some(n) = g.get_node(id) else { return .None }
+    node_code(g.get_project_root(), n)
+}
+
+pub fn get_entry_points(graph: ContextSubgraph) -> Vec<bloodcodegraph.model.Node> {
+    let out: Vec<bloodcodegraph.model.Node> = []
+    for id in graph.roots {
+        if graph.nodes.lookup(id) is .Some(n) { out.push(n.clone()) }
+    }
+    out
+}
+
+pub fn get_related_files(graph: ContextSubgraph) -> Vec<str> {
+    let files: Vec<str> = []
+    for id in graph.nodes.keys() {
+        if graph.nodes.lookup(id) is .Some(n) && !files.contains(n.file_path) { files.push(n.file_path.clone()) }
+    }
+    files.sort_by({ a,b => std.text.cmp(a,b) })
+    move files
+}
+
+pub fn CodeGraph.extract_code_blocks(g: CodeGraph, graph: ContextSubgraph, max_blocks: u64, max_block_size: u64)
+    -> Vec<CodeBlock> needs { std.sys.Fs } {
+    let priority = get_entry_points(graph)
+    let rest: Vec<bloodcodegraph.model.Node> = []
+    for id in graph.nodes.keys() {
+        if graph.roots.contains(id) { continue }
+        let .Some(n) = graph.nodes.lookup(id) else { continue }
+        if n.kind == .Function || n.kind == .Method || n.kind == .Class { rest.push(n.clone()) }
+    }
+    rest.sort_by({ a,b =>
+        if a.kind == .Class && b.kind != .Class { return .Greater }
+        if b.kind == .Class && a.kind != .Class { return .Less }
+        source_order(a,b)
+    })
+    priority.append_cloned(rest)
+    let out: Vec<CodeBlock> = []
+    for n in priority {
+        if out.len() >= max_blocks { break }
+        let .Some(code) = node_code(g.get_project_root(), n) else { continue }
+        let content = code.clone()
+        if code.len() > max_block_size {
+            content = "${bloodcodegraph.model.truncate_utf8_bytes(code, max_block_size)}\n... (truncated) ..."
+        }
+        out.push(CodeBlock { content, file_path: n.file_path.clone(), start_line: n.start_line,
+            end_line: n.end_line, language: n.language, node: .Some(n.clone()) })
+    }
+    out
+}

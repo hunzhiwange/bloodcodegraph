@@ -22,7 +22,7 @@ pub struct RoutingManifest {
 }
 
 // Route summaries use a narrower test-file filter than search ranking.
-priv fn low_value_file(path: str) -> bool {
+pub fn low_value_file(path: str) -> bool {
     let p = std.text.ascii_lower_str(path)
     for dir in ["test", "tests", "spec"] {
         if p.starts_with("$dir/") || p.contains("/$dir/") { return true }

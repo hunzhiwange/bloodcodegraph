@@ -420,3 +420,7 @@ pub fn find_nodes_by_name_substring(db: bloodcodegraph.db.Connection, term: str,
     }
     select_hits(db, f, sql, args, "ORDER BY length(name)", opt.limit ?? 30, 0, false)?
 }
+
+pub fn score_path_relevance(path: str, query: str, project: Vec<str>) -> f64 {
+    ranking(query, project).path_bonus(path)
+}
