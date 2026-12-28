@@ -1,0 +1,180 @@
+namespace bloodcodegraph.extract
+
+priv fn ts_sample(source: str, language: bloodcodegraph.model.Language)
+    -> bloodcodegraph.model.ExtractionResult needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    let path = if language == .Tsx { "view.tsx" } else { "app.ts" }
+    let r = extract_ts(path, source, language)
+    let again = extract_ts(path, source, language)
+    assert r.errors.is_empty() && r.nodes[0].language == language
+    r.duration_ms = 0
+    again.duration_ms = 0
+    assert std.json.encode(r) == std.json.encode(again)
+    r
+}
+
+priv fn ts_symbol(r: bloodcodegraph.model.ExtractionResult, name: str, kind: bloodcodegraph.model.NodeKind,
+    owner: u64, line: u64) -> u64 {
+    let index: u64 = 0
+    for i in 1..r.nodes.len() {
+        if r.nodes[i].name != name { continue }
+        assert index == 0 && r.nodes[i].kind == kind && r.nodes[i].start_line == line
+        index = i
+    }
+    assert index > 0
+    let count: u64 = 0
+    for edge in r.edges {
+        if edge.kind == .Contains && edge.target == r.nodes[index].id {
+            assert edge.source == r.nodes[owner].id
+            count += 1
+        }
+    }
+    assert count == 1
+    index
+}
+
+test "TS class fields, decorated methods and callback bodies" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = ts_sample("@service()\nclass App {\n public fonts: Fonts;\n private static n = 0;\n click = throttle(() => run(), 5);\n @log()\n save() { flush() }\n}", .TypeScript)
+        assert r.nodes.len() == 6
+        let app = ts_symbol(r, "App", .Class, 0, 1)
+        let fonts = ts_symbol(r, "fonts", .Property, app, 3)
+        assert r.nodes[fonts].signature == .Some("Fonts fonts") && r.nodes[fonts].visibility == .Some(.Public)
+        let n = ts_symbol(r, "n", .Property, app, 4)
+        assert r.nodes[n].visibility == .Some(.Private) && r.nodes[n].is_static == .Some(true)
+        let click = ts_symbol(r, "click", .Method, app, 5)
+        assert r.nodes[click].qualified_name == "app.ts::App::click"
+        let save = ts_symbol(r, "save", .Method, app, 7)
+        expect_ref(r, app, .Decorates, "service", 1, 0)
+        expect_ref(r, fonts, .TypeOf, "Fonts", 3, 15)
+        expect_ref(r, click, .Calls, "run", 5, 24)
+        expect_ref(r, save, .Decorates, "log", 6, 1)
+        expect_ref(r, save, .Calls, "flush", 7, 10)
+        assert r.unresolved_references.len() == 5
+    }
+}
+
+test "TSX exported arrow owns type and call sites without JSX tag symbols" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = ts_sample("export type Props = Model;\nexport const Card = (p: Props) => <div>{render(p)}</div>;", .Tsx)
+        assert r.nodes.len() == 3 && r.unresolved_references.len() == 3
+        let props = ts_symbol(r, "Props", .TypeAlias, 0, 1)
+        let card = ts_symbol(r, "Card", .Function, 0, 2)
+        assert r.nodes[card].qualified_name == "view.tsx::Card" && r.nodes[card].is_exported == .Some(true)
+        assert r.nodes[card].start_column == 20 && r.nodes[card].end_column == 56 && r.nodes[card].end_line == 2
+        expect_ref(r, props, .TypeOf, "Model", 1, 20)
+        expect_ref(r, card, .TypeOf, "Props", 2, 24)
+        expect_ref(r, card, .Calls, "render", 2, 40)
+    }
+}
+
+test "TS tuple contracts accept direct generic literal identifiers only" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = ts_sample("type API = [Rpc<'ping', Data>, Rpc<'not-valid'>, Other<Foo<'hidden'>>];", .TypeScript)
+        assert r.nodes.len() == 3
+        let api = ts_symbol(r, "API", .TypeAlias, 0, 1)
+        let ping = ts_symbol(r, "ping", .Method, api, 1)
+        assert r.nodes[ping].qualified_name == "API::ping" && r.nodes[ping].signature == .Some("Rpc<'ping', Data>")
+        expect_ref(r, api, .TypeOf, "Data", 1, 24)
+    }
+}
+
+test "TS exported literal and wrapped store promote only returned functions" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = ts_sample("const local = { noise(){ ignored() } };\nexport const a = { load(){ hit() }, reset: () => clear() };\nexport const store = create(persist(() => { return { bump: () => inc() } }));\nconst {x} = a;", .TypeScript)
+        assert r.nodes.len() == 7 && r.unresolved_references.len() == 3
+        let load = ts_symbol(r, "load", .Function, 0, 2)
+        let reset = ts_symbol(r, "reset", .Function, 0, 2)
+        let bump = ts_symbol(r, "bump", .Function, 0, 3)
+        expect_ref(r, load, .Calls, "hit", 2, 27)
+        expect_ref(r, reset, .Calls, "clear", 2, 49)
+        expect_ref(r, bump, .Calls, "inc", 3, 65)
+    }
+}
+
+test "RTK matches renamed imports and destructured query hooks to one endpoint" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = ts_sample("import {createApi as make} from '@reduxjs/toolkit/query/react';\nconst api = make({endpoints: b => ({user: b.query({query: () => get()})})});\nexport const {useUserQuery: read, useLazyUserQuery, useUserMutation} = api;", .TypeScript)
+        assert r.nodes.len() == 6
+        let user = ts_symbol(r, "user", .Function, 0, 2)
+        let read = ts_symbol(r, "read", .Function, 0, 3)
+        let lazy = ts_symbol(r, "useLazyUserQuery", .Function, 0, 3)
+        assert r.nodes[read].signature == .Some("= RTK Query generated hook")
+        assert r.nodes[lazy].is_exported == .Some(true) && r.nodes[user].is_exported == .Some(false)
+        expect_ref(r, user, .Calls, "get", 2, 64)
+    }
+}
+
+test "Vue store resolves module shorthand and ignores mutated collections" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = ts_sample("import {defineStore as store} from 'pinia';\nconst actions = { save(){ post() } };\nconst getters = { bad: () => ignored() };\ngetters.bad = other;\nexport const useA = store('a', { actions, getters });", .TypeScript)
+        assert r.nodes.len() == 6
+        let save = ts_symbol(r, "save", .Function, 0, 2)
+        assert r.nodes[save].signature == .Some("= Vue store actions")
+        expect_ref(r, save, .Calls, "post", 2, 26)
+        for item in r.unresolved_references { assert item.reference_name != "ignored" }
+    }
+}
+
+test "TS properties retain callback reads and methods exclude local bindings" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = ts_sample("function onSave() {}\nexport class Registry {\n static handlers = { save: onSave };\n submit = function work() { const local = send(); };\n}", .TypeScript)
+        assert r.nodes.len() == 5
+        let registry = ts_symbol(r, "Registry", .Class, 0, 2)
+        let handlers = ts_symbol(r, "handlers", .Property, registry, 3)
+        let submit = ts_symbol(r, "submit", .Method, registry, 4)
+        expect_ref(r, handlers, .FunctionRef, "onSave", 3, 27)
+        expect_ref(r, submit, .Calls, "send", 4, 42)
+    }
+}
+
+test "TSX Vuex namespaced config owns only callable mutations and getters" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = ts_sample("export default {namespaced: true,\n mutations: { 'save': () => write(), n: 1 },\n getters: { read() { return pick() } }, state: { noise() {} }}", .Tsx)
+        assert r.nodes.len() == 3 && r.unresolved_references.len() == 2
+        let save = ts_symbol(r, "save", .Function, 0, 2)
+        let read = ts_symbol(r, "read", .Function, 0, 3)
+        assert r.nodes[save].signature == .Some("= Vue store mutations")
+        assert r.nodes[read].signature == .Some("= Vue store getters")
+        expect_ref(r, save, .Calls, "write", 2, 28)
+        expect_ref(r, read, .Calls, "pick", 3, 28)
+    }
+}
+
+test "RTK rejects reassignment, duplicate endpoint keys and unrelated factories" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let source = "import {createApi} from '@reduxjs/toolkit/query/react';\n"
+        for init in ["createApi({endpoints:b=>({a:b.query({query:()=>1})})}); api.x=other",
+            "createApi({endpoints:b=>({a:b.query({query:()=>1}),a:b.query({query:()=>2})})})",
+            "other({endpoints:b=>({a:b.query({query:()=>1})})})"] {
+            let r = ts_sample("${source}const api=$init;\nexport const {useAQuery}=api;", .TypeScript)
+            assert r.nodes.len() == 3 && r.nodes[2].name == "api"
+            for item in r.unresolved_references { assert item.reference_name != "useAQuery" }
+        }
+    }
+}
+
+test "TS RTK method syntax binds mutations and preserves the factory call" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = ts_sample("import {createApi} from '@reduxjs/toolkit/query/react';\nconst api = createApi({endpoints(b){ return {\n save: b.mutation({queryFn(){ send() }})\n} }});\nconst {useSaveMutation, useLazySaveQuery} = api;", .TypeScript)
+        assert r.nodes.len() == 5
+        let save = ts_symbol(r, "save", .Function, 0, 3)
+        let hook = ts_symbol(r, "useSaveMutation", .Function, 0, 5)
+        assert r.nodes[hook].is_exported == .Some(false)
+        expect_ref(r, save, .Calls, "send", 3, 30)
+        expect_ref(r, 0, .Calls, "createApi", 2, 12)
+    }
+}
+
+test "TS enum members stay under their enum and private stores expose no actions" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = ts_sample("interface Shape {}\nexport enum Mode { Fast, Slow = 2 }\nconst cache = create(() => ({ hidden: () => 1 }));\nconst [a, b] = list;", .TypeScript)
+        assert r.nodes.len() == 6 && r.unresolved_references.len() == 1
+        let _ = ts_symbol(r, "Shape", .Interface, 0, 1)
+        let mode = ts_symbol(r, "Mode", .Enum, 0, 2)
+        let _ = ts_symbol(r, "Fast", .EnumMember, mode, 2)
+        let slow = ts_symbol(r, "Slow", .EnumMember, mode, 2)
+        assert r.nodes[slow].qualified_name == "app.ts::Mode::Slow"
+        let _ = ts_symbol(r, "cache", .Constant, 0, 3)
+        expect_ref(r, 0, .Calls, "create", 3, 14)
+    }
+}

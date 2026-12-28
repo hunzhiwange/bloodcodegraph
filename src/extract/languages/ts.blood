@@ -1,0 +1,502 @@
+namespace bloodcodegraph.extract
+
+priv fn ts_rules() -> LanguageExtractor {
+    LanguageExtractor { declarations: [
+        SyntaxRule { kind: "class_declaration", symbol: .Class },
+        SyntaxRule { kind: "abstract_class_declaration", symbol: .Class },
+        SyntaxRule { kind: "interface_declaration", symbol: .Interface },
+        SyntaxRule { kind: "enum_declaration", symbol: .Enum },
+        SyntaxRule { kind: "enum_assignment", symbol: .EnumMember },
+        SyntaxRule { kind: "type_alias_declaration", symbol: .TypeAlias },
+        SyntaxRule { kind: "method_definition", symbol: .Method },
+        SyntaxRule { kind: "public_field_definition", symbol: .Property },
+        SyntaxRule { kind: "function_declaration", symbol: .Function },
+        SyntaxRule { kind: "variable_declarator", symbol: .Variable }
+    ] }
+}
+
+pub fn extract_ts(path: str, source: str, language: bloodcodegraph.model.Language)
+    -> bloodcodegraph.model.ExtractionResult needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    let rules = ts_rules()
+    let state = TsState {}
+    extract_with_hook(path, source, language, rules) { ctx, tree, node, kind =>
+        ts_visit(mut ctx, tree, node, kind, rules, mut state)
+    }
+}
+
+priv struct TsAction {
+    priv name: str
+    priv signature: Option<str> = .None
+    priv endpoint: bool = false
+}
+
+@derive(Copy, std.Eq)
+priv enum TsRoute { SelectedChildren, CallbackBody, FactoryCall }
+
+priv struct TsState {
+    priv actions: Map<u64, TsAction> = Map.new<u64, TsAction>()
+    priv routes: Map<u64, TsRoute> = Map.new<u64, TsRoute>()
+    priv hooks: Vec<TsHook> = []
+}
+
+priv fn ts_children(tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node) -> Vec<bloodcodegraph.syntax.Node>
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    let children: Vec<bloodcodegraph.syntax.Node> = []
+    for i in 0..tree.named_child_count(node) {
+        if tree.named_child(node, i) is .Some(child) { children.push(child) }
+    }
+    children
+}
+
+priv fn ts_text(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node, field: str) -> str
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    if tree.field(node, field) is .Some(child) { return tree.text(child) }
+    ""
+}
+
+priv fn ts_key(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node) -> str
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    let part = tree.field(node, "name") ?? node
+    let key = tree.field(node, "key") ?? part
+    match tree.kind(key) {
+        "property_identifier" | "identifier" | "string" | "shorthand_property_identifier" =>
+            declaration_name(tree.text(key)),
+        _ => ""
+    }
+}
+
+priv fn ts_span(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node) -> u64
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    // Both byte offsets are u32. The end distinguishes a call from its callee.
+    let span = tree.range(node)
+    span.start_byte.to_u64() * 4294967296 + span.end_byte.to_u64()
+}
+
+/// Follow only the paths leading to selected callbacks. The shared walker
+/// enters each callback once and restores its scope after the body.
+priv fn ts_action(mut state: TsState, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node, action: TsAction)
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    let key = ts_span(tree, node)
+    if state.actions.contains(key) { return }
+    state.actions.insert(key, action.clone())
+    let current = node
+    while tree.parent(current) is .Some(parent) {
+        let kind = tree.kind(parent)
+        if kind == "variable_declarator" || kind == "export_statement" { break }
+        let id = ts_span(tree, parent)
+        if state.routes.contains(id) { break }
+        if kind == "call_expression" && (action.endpoint || action.signature is .Some(_)) {
+            state.routes.insert(id, .FactoryCall)
+        } else { state.routes.insert(id, .SelectedChildren) }
+        current = parent
+    }
+}
+
+priv fn ts_methods(mut state: TsState, tree: bloodcodegraph.syntax.Tree,
+    object: bloodcodegraph.syntax.Node, signature: Option<str>)
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    for member in ts_children(tree, object) {
+        let name = ts_key(tree, member)
+        if name.is_empty() { continue }
+        let value = tree.field(member, "value") ?? member
+        if tree.kind(value) == "method_definition" || callable_value(tree.kind(value)) {
+            ts_action(mut state, tree, value, TsAction { name, signature: signature.clone() })
+        }
+    }
+}
+
+priv fn ts_returned(tree: bloodcodegraph.syntax.Tree,
+    fn_node: bloodcodegraph.syntax.Node) -> Option<bloodcodegraph.syntax.Node>
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(body) = tree.field(fn_node, "body") else { return .None }
+    let values: Vec<bloodcodegraph.syntax.Node> = []
+    if tree.kind(body) == "statement_block" {
+        for statement in ts_children(tree, body) {
+            if tree.kind(statement) == "return_statement" {
+                for child in ts_children(tree, statement) { values.push(child) }
+            }
+        }
+    } else { values.push(body) }
+    for value in values {
+        let cursor = value
+        while tree.kind(cursor) == "parenthesized_expression" {
+            let .Some(inner) = tree.named_child(cursor, 0) else { break }
+            cursor = inner
+        }
+        if tree.kind(cursor) == "object" { return .Some(cursor) }
+    }
+    .None
+}
+
+priv fn ts_factory(tree: bloodcodegraph.syntax.Tree,
+    call: bloodcodegraph.syntax.Node, depth: u64) -> Option<bloodcodegraph.syntax.Node>
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    if depth > 4 { return .None }
+    let .Some(args) = tree.field(call, "arguments") else { return .None }
+    for arg in ts_children(tree, args) {
+        if callable_value(tree.kind(arg)) {
+            if ts_returned(tree, arg) is .Some(obj) { return .Some(obj) }
+        } else if tree.kind(arg) == "call_expression" {
+            if ts_factory(tree, arg, depth + 1) is .Some(obj) { return .Some(obj) }
+        }
+    }
+    .None
+}
+
+priv fn ts_contracts(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree, tuple: bloodcodegraph.syntax.Node)
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    let alias = ctx.result.nodes[ctx.owner()].name.clone()
+    for entry in ts_children(tree, tuple) {
+        let generic = entry
+        match tree.kind(entry) {
+            "generic_type" => (),
+            "required_parameter" | "optional_parameter" | "optional_type" | "rest_type" => {
+                for part in ts_children(tree, entry) {
+                    if tree.kind(part) == "generic_type" { generic = part; break }
+                }
+            },
+            _ => continue
+        }
+        let .Some(args) = tree.field(generic, "type_arguments") else { continue }
+        for arg in ts_children(tree, args) {
+            if tree.kind(arg) != "literal_type" { continue }
+            let name = declaration_name(tree.text(arg))
+            if name.is_empty() || std.text.is_ascii_digit(name.byte(0)) { continue }
+            let valid = true
+            for i in 0..name.len() {
+                let b = name.byte(i)
+                if !std.text.is_ascii_alnum(b) && b != 95 && b != 36 { valid = false; break }
+            }
+            if !valid { continue }
+            let signature = ""
+            let length: u64 = 0
+            for ch in std.text.join(std.text.split_whitespace(tree.text(generic)), " ").chars() {
+                if length == 120 { break }
+                std.text.push_scalar(mut signature, ch)
+                length += 1
+            }
+            if ctx.create_node(tree, generic, .Method, name, NodeExtra { signature: .Some(signature) }) is .Some(i) {
+                ctx.result.nodes[i].qualified_name = "$alias::$name"
+            }
+        }
+    }
+}
+
+priv struct TsHook {
+    priv binding: bloodcodegraph.syntax.Node
+    priv name: str
+    priv endpoint: str
+    priv callback: bloodcodegraph.syntax.Node
+}
+
+priv fn ts_visit(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node, kind: str,
+    rules: LanguageExtractor, mut state: TsState) -> Visit needs { bloodcodegraph.syntax.TreeSitter } {
+    if kind == "program" {
+        if ctx.source.contains("pinia") || ctx.source.contains("vuex") || ctx.source.contains("namespaced") ||
+            ctx.source.contains("@reduxjs/toolkit/query/react") { ts_register(mut state, tree, node) }
+        return .Children
+    }
+    let id = ts_span(tree, node)
+    if state.actions.get_view(id) is .Some(action) {
+        let extra = NodeExtra { exported: !action.endpoint && exported_decl(tree, node) }
+        callable_signature(tree, node, mut extra)
+        if action.signature is .Some(sig) { extra.signature = .Some(sig.clone()) }
+        let decorators: Vec<bloodcodegraph.syntax.Node> = []
+        declaration_modifiers(tree, node, mut extra, mut decorators)
+        if ctx.create_node(tree, node, .Function, action.name, extra) is .Some(index) { ctx.push_scope(index) }
+        return .Children
+    }
+    if state.routes.get_cloned(id) is .Some(route) {
+        if route == .CallbackBody { return .Only("body") }
+        if route == .FactoryCall { collect_call(mut ctx, tree, node) }
+        return .Children
+    }
+    if !state.routes.is_empty() && tree.parent(node) is .Some(parent) {
+        if state.routes.get_cloned(ts_span(tree, parent)) is .Some(route) && route != .CallbackBody { return .Skip }
+    }
+    let owner = ctx.result.nodes[ctx.owner()].kind
+    if owner == .Property {
+        // Keep callback reads in field initializers without treating a
+        // constructor or ordinary factory as a call made by the property.
+        if kind == "identifier" || kind == "property_identifier" || kind == "type_identifier" { return .Delegate }
+        return .Children
+    }
+    if kind == "variable_declarator" {
+        if owner == .Function || owner == .Method { return .Children }
+        let .Some(key) = tree.field(node, "name") else { return .Skip }
+        if tree.kind(key) == "object_pattern" {
+            for hook in state.hooks {
+                if ts_span(tree, hook.binding) == id {
+                    let extra = NodeExtra { signature: .Some("= RTK Query generated hook"), exported: exported_decl(tree, node) }
+                    let _ = ctx.create_node(tree, node, .Function, hook.name, extra)
+                }
+            }
+            return .Skip
+        }
+        if tree.kind(key) != "identifier" { return .Skip }
+        if tree.field(node, "value") is .Some(value) && exported_decl(tree, node) {
+            if tree.kind(value) == "object" {
+                ts_methods(mut state, tree, value, .None)
+            } else if tree.kind(value) == "call_expression" && ts_factory(tree, value, 0) is .Some(obj) {
+                state.routes.insert(ts_span(tree, value), .SelectedChildren)
+                ts_methods(mut state, tree, obj, .None)
+            }
+        }
+    }
+    if kind == "object" && tree.parent(node) is .Some(p) && tree.kind(p) == "variable_declarator" {
+        return .Skip
+    }
+    if kind == "property_identifier" && owner == .Enum {
+        let _ = ctx.create_node(tree, node, .EnumMember, tree.text(node), NodeExtra {})
+        return .Skip
+    }
+    if kind == "tuple_type" && owner == .TypeAlias {
+        let cursor = node
+        for depth in 0..7 {
+            let .Some(parent) = tree.parent(cursor) else { break }
+            if tree.kind(parent) == "type_alias_declaration" {
+                ts_contracts(mut ctx, tree, node)
+                break
+            }
+            cursor = parent
+        }
+    }
+    if kind == "public_field_definition" {
+        let decision = visit_declaration(mut ctx, tree, node, kind, rules)
+        if tree.field(node, "value") is .Some(value) && field_callable(tree, value) is .Some(callback) {
+            if tree.kind(value) == "call_expression" {
+                state.routes.insert(ts_span(tree, value), .SelectedChildren)
+                if tree.field(value, "arguments") is .Some(args) { state.routes.insert(ts_span(tree, args), .SelectedChildren) }
+                // Only the wrapped function body belongs to the method.
+                state.routes.insert(ts_span(tree, callback), .CallbackBody)
+            }
+        }
+        return decision
+    }
+    .Delegate
+}
+
+/// Module bindings can follow their uses. Index declarations and writes before
+/// deciding whether a factory registration is unambiguous.
+priv struct TsModule {
+    priv declarations: Vec<bloodcodegraph.syntax.Node> = []
+    priv calls: Vec<bloodcodegraph.syntax.Node> = []
+    priv writes: Vec<bloodcodegraph.syntax.Node> = []
+    priv factories: Map<str, str> = Map.new<str, str>()
+}
+
+priv fn ts_import(mut module: TsModule, tree: bloodcodegraph.syntax.Tree, statement: bloodcodegraph.syntax.Node)
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    let package_name = declaration_name(ts_text(tree, statement, "source"))
+    let factory = match package_name {
+        "pinia" => "defineStore",
+        "vuex" => "createStore",
+        "@reduxjs/toolkit/query/react" => "createApi",
+        _ => return
+    }
+    for clause in ts_children(tree, statement) {
+        for group in ts_children(tree, clause) {
+            if tree.kind(group) != "named_imports" { continue }
+            for spec in ts_children(tree, group) {
+                if ts_text(tree, spec, "name") != factory { continue }
+                let alias = ts_text(tree, spec, "alias")
+                if alias.is_empty() { alias = factory.clone() }
+                module.factories.insert(alias, factory.clone())
+            }
+        }
+    }
+}
+
+priv fn ts_unique(module: TsModule, tree: bloodcodegraph.syntax.Tree, name: str) -> Option<bloodcodegraph.syntax.Node>
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    let found: Option<bloodcodegraph.syntax.Node> = .None
+    for decl in module.declarations {
+        if ts_text(tree, decl, "name") != name { continue }
+        if found is .Some(_) { return .None }
+        found = .Some(decl)
+    }
+    for write in module.writes {
+        let left = ts_text(tree, write, "left")
+        if left == name || left.starts_with("$name.") || left.starts_with("$name[") { return .None }
+    }
+    found
+}
+
+priv fn ts_vue(mut state: TsState, module: TsModule, tree: bloodcodegraph.syntax.Tree,
+    config: bloodcodegraph.syntax.Node)
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    for member in ts_children(tree, config) {
+        let key = ts_key(tree, member)
+        if key != "actions" && key != "mutations" && key != "getters" { continue }
+        let value = tree.field(member, "value") ?? member
+        if tree.kind(value) == "identifier" || tree.kind(value) == "shorthand_property_identifier" {
+            let .Some(decl) = ts_unique(module, tree, tree.text(value)) else { continue }
+            let .Some(obj) = tree.field(decl, "value") else { continue }
+            value = obj
+        }
+        if tree.kind(value) == "object" { ts_methods(mut state, tree, value, .Some("= Vue store $key")) }
+    }
+}
+
+priv fn ts_register(mut state: TsState, tree: bloodcodegraph.syntax.Tree, root: bloodcodegraph.syntax.Node)
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    let module = TsModule {}
+    let configs: Vec<bloodcodegraph.syntax.Node> = []
+    for statement in ts_children(tree, root) {
+        let group = statement
+        if tree.kind(statement) == "import_statement" {
+            ts_import(mut module, tree, statement)
+            continue
+        }
+        if tree.kind(statement) == "export_statement" {
+            for part in ts_children(tree, statement) {
+                if tree.kind(part) == "object" {
+                    for member in ts_children(tree, part) {
+                        if ts_key(tree, member) == "namespaced" && ts_text(tree, member, "value") == "true" {
+                            configs.push(part)
+                            break
+                        }
+                    }
+                }
+                if tree.kind(part) == "call_expression" { module.calls.push(part) }
+            }
+            group = tree.field(statement, "declaration") ?? statement
+        }
+        if tree.kind(group) != "lexical_declaration" && tree.kind(group) != "variable_declaration" { continue }
+        for decl in ts_children(tree, group) {
+            if tree.kind(decl) != "variable_declarator" { continue }
+            module.declarations.push(decl)
+            if tree.field(decl, "value") is .Some(value) && tree.kind(value) == "call_expression" {
+                module.calls.push(value)
+            }
+        }
+    }
+    if module.factories.is_empty() && configs.is_empty() { return }
+    let stack: Vec<bloodcodegraph.syntax.Node> = [root]
+    while !stack.is_empty() {
+        let current = stack.pop() catch { std.NotFound {} => break }
+        let kind = tree.kind(current)
+        if kind == "assignment_expression" || kind == "augmented_assignment_expression" { module.writes.push(current) }
+        for child in ts_children(tree, current) { stack.push(child) }
+    }
+    let candidates: Vec<TsHook> = []
+    for call in module.calls {
+        let .Some(factory) = module.factories.get_cloned(ts_text(tree, call, "function")) else { continue }
+        let .Some(args) = tree.field(call, "arguments") else { continue }
+        if factory == "createApi" {
+            ts_api(mut candidates, module, tree, call, args)
+        } else {
+            for arg in ts_children(tree, args) {
+                if tree.kind(arg) == "object" { ts_vue(mut state, module, tree, arg) }
+            }
+        }
+    }
+    for config in configs { ts_vue(mut state, module, tree, config) }
+    for hook in candidates {
+        let span = tree.range(hook.callback)
+        let ambiguous = false
+        for other in candidates {
+            let pos = tree.range(other.callback)
+            if other.endpoint == hook.endpoint && pos.start_row == span.start_row && pos.start_byte != span.start_byte {
+                ambiguous = true
+                break
+            }
+        }
+        if ambiguous { continue }
+        ts_action(mut state, tree, hook.callback, TsAction { name: hook.endpoint.clone(), endpoint: true })
+        state.hooks.push(hook.clone())
+    }
+}
+
+priv fn ts_api(mut hooks: Vec<TsHook>, module: TsModule, tree: bloodcodegraph.syntax.Tree,
+    call: bloodcodegraph.syntax.Node, args: bloodcodegraph.syntax.Node)
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(decl) = tree.parent(call) else { return }
+    if tree.kind(decl) != "variable_declarator" { return }
+    let api = ts_text(tree, decl, "name")
+    if ts_unique(module, tree, api) is .None { return }
+    let .Some(config) = tree.named_child(args, 0) else { return }
+    if tree.kind(config) != "object" { return }
+    let endpoints: Option<bloodcodegraph.syntax.Node> = .None
+    for member in ts_children(tree, config) {
+        if tree.kind(member) == "spread_element" { return }
+        if ts_text(tree, member, "key") == "endpoints" || ts_text(tree, member, "name") == "endpoints" {
+            if endpoints is .Some(_) { return }
+            endpoints = .Some(tree.field(member, "value") ?? member)
+        }
+    }
+    let .Some(fn_node) = endpoints else { return }
+    let params = tree.field(fn_node, "parameters") ?? tree.field(fn_node, "parameter") ?? fn_node
+    let builder = params
+    if tree.kind(params) == "formal_parameters" {
+        let .Some(first) = tree.named_child(params, 0) else { return }
+        builder = tree.field(first, "pattern") ?? first
+    }
+    if tree.kind(builder) != "identifier" { return }
+    let receiver = tree.text(builder)
+    let fn_range = tree.range(fn_node)
+    for write in module.writes {
+        let span = tree.range(write)
+        if span.start_byte >= fn_range.start_byte && span.end_byte <= fn_range.end_byte &&
+            ts_text(tree, write, "left") == receiver { return }
+    }
+    let .Some(obj) = ts_returned(tree, fn_node) else { return }
+    let entries = ts_children(tree, obj)
+    let seen = Map.new<str, bool>()
+    for entry in entries {
+        if tree.kind(entry) == "spread_element" { return }
+        let key = ts_text(tree, entry, "key")
+        let unique = !seen.contains(key)
+        seen.insert(key, unique)
+    }
+    for entry in entries {
+        let .Some(key) = tree.field(entry, "key") else { continue }
+        let name = tree.text(key)
+        if tree.kind(key) != "property_identifier" || name.is_empty() || seen.get_cloned(name) != .Some(true) { continue }
+        let .Some(value) = tree.field(entry, "value") else { continue }
+        if tree.kind(value) != "call_expression" { continue }
+        let .Some(member) = tree.field(value, "function") else { continue }
+        if tree.kind(member) != "member_expression" || ts_text(tree, member, "object") != receiver { continue }
+        let suffix = match ts_text(tree, member, "property") {
+            "query" => "Query",
+            "mutation" => "Mutation",
+            _ => continue
+        }
+        let .Some(opts) = tree.field(value, "arguments") else { continue }
+        let .Some(options) = tree.named_child(opts, 0) else { continue }
+        if tree.kind(options) != "object" { continue }
+        let callbacks: Vec<bloodcodegraph.syntax.Node> = []
+        for prop in ts_children(tree, options) {
+            let label = ts_text(tree, prop, "key")
+            if label.is_empty() { label = ts_text(tree, prop, "name") }
+            if label != "query" && label != "queryFn" { continue }
+            let cb = tree.field(prop, "value") ?? prop
+            if callable_value(tree.kind(cb)) || tree.kind(cb) == "method_definition" { callbacks.push(cb) }
+        }
+        if callbacks.len() != 1 { continue }
+        let first = std.text.decode_char(name, 0)
+        let title = ""
+        title.push_char(std.text.upper_char(first.c))
+        title.push(name[first.len..name.len()])
+        for binding in module.declarations {
+            let .Some(pattern) = tree.field(binding, "name") else { continue }
+            if tree.kind(pattern) != "object_pattern" || ts_text(tree, binding, "value") != api { continue }
+            for prop in ts_children(tree, pattern) {
+                let exported = tree.text(prop)
+                let local = exported.clone()
+                if tree.kind(prop) == "pair_pattern" {
+                    let .Some(target) = tree.field(prop, "value") else { continue }
+                    if tree.kind(target) != "identifier" { continue }
+                    exported = ts_text(tree, prop, "key")
+                    local = tree.text(target)
+                } else if tree.kind(prop) != "shorthand_property_identifier_pattern" { continue }
+                if exported == "use$title$suffix" || (suffix == "Query" && exported == "useLazy${title}Query") {
+                    hooks.push(TsHook { binding, name: local, endpoint: name.clone(), callback: callbacks[0] })
+                }
+            }
+        }
+    }
+}
