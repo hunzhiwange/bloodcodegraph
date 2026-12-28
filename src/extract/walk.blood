@@ -1,0 +1,205 @@
+namespace bloodcodegraph.extract
+
+priv fn declaration_prefix(line: str) -> bool {
+    let end = line.len()
+    while end > 0 && (line.byte(end - 1) == '=' || line.byte(end - 1) == ':' || line.byte(end - 1) == '(') {
+        end -= 1
+    }
+    let tokens = std.text.split_whitespace(line[0..end])
+    for token in tokens {
+        match token {
+            "export" | "default" | "declare" | "const" | "let" | "var" | "function" |
+            "class" | "interface" | "struct" | "enum" | "trait" | "pub" | "mut" | "async" |
+            "static" | "public" | "private" | "protected" | "readonly" | "final" => (),
+            _ => return false
+        }
+    }
+    !tokens.is_empty()
+}
+
+/// Some grammars omit comments from named siblings. Scan backwards only
+/// through the adjacent lines, without copying the entire source prefix.
+priv fn comment_lines(source: str, offset: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    let end = offset
+    while end > 0 {
+        let start = end
+        while start > 0 && source.byte(start - 1) != '\n' { start -= 1 }
+        let line = source[start..end].trim()
+        end = if start == 0 { 0 } else { start - 1 }
+        if lines.is_empty() && (line.is_empty() || declaration_prefix(line)) { continue }
+        if !line.starts_with("//") && !line.starts_with("#") && !line.starts_with("/*") &&
+            !line.starts_with("*") && !line.starts_with("--") && !line.starts_with("{") &&
+            !line.starts_with("(*") { break }
+        lines.push(line)
+    }
+    lines
+}
+
+priv fn preceding_doc(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node, source: str)
+    -> Option<str> needs { bloodcodegraph.syntax.TreeSitter } {
+    let anchor = node
+    while tree.parent(anchor) is .Some(parent) {
+        match tree.kind(parent) {
+            "export_statement" | "decorated_definition" | "lexical_declaration" |
+            "variable_declaration" | "variable_declarator" | "ambient_declaration" => anchor = parent,
+            _ => break
+        }
+    }
+    let comments: Vec<str> = []
+    while tree.prev_named_sibling(anchor) is .Some(prev) {
+        match tree.kind(prev) {
+            "comment" | "line_comment" | "block_comment" | "documentation_comment" => {
+                comments.push(tree.text(prev))
+                anchor = prev
+            },
+            _ => break
+        }
+    }
+    if comments.is_empty() { comments = comment_lines(source, tree.range(anchor).start_byte.to_u64()) }
+    let doc = ""
+    while !comments.is_empty() {
+        let comment = comments.pop() catch { std.NotFound {} => break }
+        let block = comment.trim()
+        for (open, close) in [("/*", "*/"), ("(*", "*)"), ("--[[", "]]"), ("{", "}")] {
+            if block.starts_with(open) && block.ends_with(close) && block.len() >= open.len() + close.len() {
+                block = block[open.len()..block.len() - close.len()].trim()
+                if block.starts_with("!") { block = block[1..block.len()].trim() }
+                break
+            }
+        }
+        let cleaned = ""
+        for raw in block.split("\n") {
+            let line = raw.trim()
+            for prefix in ["/**", "/*!", "/*", "///", "//!", "//", "--", "#", "*"] {
+                if line.starts_with(prefix) { line = line[prefix.len()..line.len()].trim(); break }
+            }
+            if line.ends_with("*/") { line = line[0..line.len() - 2].trim() }
+            cleaned.push(line)
+            cleaned.push("\n")
+        }
+        doc.push(cleaned.trim())
+        doc.push("\n")
+    }
+    let clean = doc.trim()
+    if clean.is_empty() { .None } else { .Some(clean) }
+}
+
+priv fn package_scope(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree, rules: LanguageExtractor)
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    let root = tree.root()
+    for kind in rules.packages {
+        for i in 0..tree.named_child_count(root) {
+            let .Some(node) = tree.named_child(root, i) else { continue }
+            if tree.kind(node) != kind { continue }
+            let .Some(part) = tree.named_child(node, 0) else { continue }
+            let name = tree.text(part)
+            if name.is_empty() || tree.has_error(node) { continue }
+            let span = tree.range(node)
+            let path = ctx.result.nodes[0].file_path.clone()
+            let language = ctx.result.nodes[0].language
+            let line = span.start_row.to_u64() + 1
+            let qualified_name = ctx.qualified("")
+            let id = bloodcodegraph.model.generate_node_id(path, .Namespace, name, line)
+            ctx.result.nodes.push(bloodcodegraph.model.Node {
+                id, name, qualified_name, kind: .Namespace, file_path: path, language,
+                start_line: line, end_line: span.end_row.to_u64() + 1,
+                start_column: span.start_column.to_u64(), end_column: span.end_column.to_u64(),
+                is_exported: .Some(false), is_static: .Some(false), is_async: .Some(false),
+                is_abstract: .Some(false), updated_at: 0
+            })
+            ctx.push_scope(1)
+            return
+        }
+    }
+}
+
+priv struct WalkFrame { priv node: bloodcodegraph.syntax.Node, priv depth: u64 }
+
+pub struct TreeWalk {
+    pub ctx: ExtractorContext
+    priv stack: Vec<WalkFrame>
+    priv current: Option<bloodcodegraph.syntax.Node> = .None
+    priv kind: str = ""
+    priv rules: LanguageExtractor
+}
+
+pub fn walk_tree(tree: bloodcodegraph.syntax.Tree, source: str, path: str,
+    language: bloodcodegraph.model.Language, rules: LanguageExtractor)
+    -> TreeWalk needs { bloodcodegraph.syntax.TreeSitter } {
+    let parts = path.split("/")
+    let file = bloodcodegraph.model.Node {
+        id: bloodcodegraph.model.file_node_id(path), kind: .File, name: parts[parts.len() - 1].clone(),
+        qualified_name: path.clone(), file_path: path.clone(), language,
+        start_line: 1, end_line: bloodcodegraph.model.LineIndex.new(source).file_line_count(),
+        start_column: 0, end_column: 0, updated_at: 0, is_exported: .Some(false),
+        is_static: .Some(false), is_async: .Some(false), is_abstract: .Some(false)
+    }
+    let ctx = ExtractorContext { source: source.clone(), scopes: [0], result: bloodcodegraph.model.ExtractionResult {
+        nodes: [file], edges: [], unresolved_references: [], errors: [], duration_ms: 0
+    } }
+    package_scope(mut ctx, tree, rules)
+    let stack: Vec<WalkFrame> = [WalkFrame { node: tree.root(), depth: ctx.depth() }]
+    TreeWalk { ctx, stack, rules: rules.clone() }
+}
+
+priv fn descend(mut walk: TreeWalk, tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    let i = tree.named_child_count(node)
+    while i > 0 {
+        i -= 1
+        if tree.named_child(node, i) is .Some(child) {
+            walk.stack.push(WalkFrame { node: child, depth: walk.ctx.depth() })
+        }
+    }
+}
+
+/// The decision applies to the previously returned node. Start with Delegate.
+/// Only the walker schedules children and restores the parent scope.
+pub fn TreeWalk.next(mut walk: TreeWalk, tree: bloodcodegraph.syntax.Tree, decision: Visit)
+    -> Option<bloodcodegraph.syntax.Node> needs { bloodcodegraph.syntax.TreeSitter } {
+    if walk.current is .Some(node) {
+        match decision {
+            .Skip => (),
+            .Only(field) => {
+                if tree.field(node, field) is .Some(child) {
+                    if tree.is_named(child) {
+                        walk.stack.push(WalkFrame { node: child, depth: walk.ctx.depth() })
+                    }
+                }
+            },
+            .Children => descend(mut walk, tree, node),
+            .Delegate => {
+                for rule in walk.rules.declarations {
+                    if rule.kind != walk.kind { continue }
+                    let .Some(part) = tree.field(node, rule.name_field) else { break }
+                    let name = tree.text(part)
+                    if name.is_empty() { break }
+                    if walk.ctx.create_node(tree, node, rule.symbol, name, NodeExtra {}) is .Some(index) {
+                        if rule.scoped { walk.ctx.push_scope(index) }
+                    }
+                    break
+                }
+                descend(mut walk, tree, node)
+            }
+        }
+    }
+    while !walk.stack.is_empty() {
+        let frame = walk.stack.pop() catch { std.NotFound {} => break }
+        walk.ctx.scopes.truncate(frame.depth)
+        let node = frame.node
+        if tree.is_missing(node) { continue }
+        if tree.is_error(node) {
+            descend(mut walk, tree, node)
+            continue
+        }
+        walk.current = .Some(node)
+        walk.kind = tree.kind(node)
+        return .Some(node)
+    }
+    walk.current = .None
+    walk.ctx.scopes.clear()
+    .None
+}
+
+pub fn TreeWalk.kind(walk: TreeWalk) -> str { walk.kind.clone() }

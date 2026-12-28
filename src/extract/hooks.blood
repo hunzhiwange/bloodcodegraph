@@ -1,0 +1,94 @@
+namespace bloodcodegraph.extract
+
+pub struct SyntaxRule {
+    pub kind: str
+    pub symbol: bloodcodegraph.model.NodeKind
+    pub name_field: str = "name"
+    pub scoped: bool = true
+}
+
+pub struct LanguageExtractor {
+    pub declarations: Vec<SyntaxRule> = []
+    pub packages: Vec<str> = []
+}
+
+/// Delegate uses the declaration table. Children bypasses it. Only replaces
+/// normal descent with a selected body, so that it is never visited twice.
+pub enum Visit { Delegate, Children, Only(str), Skip }
+
+pub struct NodeExtra {
+    pub qualified_name: Option<str> = .None
+    pub docstring: Option<str> = .None
+    pub signature: Option<str> = .None
+    pub visibility: Option<bloodcodegraph.model.Visibility> = .None
+    pub exported: bool = false
+    pub asynchronous: bool = false
+    pub is_static: bool = false
+    pub decorators: Option<Vec<str>> = .None
+    pub return_type: Option<str> = .None
+}
+
+pub struct ExtractorContext {
+    pub result: bloodcodegraph.model.ExtractionResult
+    pub source: str
+    priv scopes: Vec<u64>
+}
+
+pub fn ExtractorContext.depth(ctx: ExtractorContext) -> u64 { ctx.scopes.len() }
+
+pub fn ExtractorContext.owner(ctx: ExtractorContext) -> u64 {
+    ctx.scopes[ctx.depth() - 1]
+}
+
+/// Scopes opened by a hook expire automatically when its subtree ends.
+pub fn ExtractorContext.push_scope(mut ctx: ExtractorContext, index: u64) {
+    assert index < ctx.result.nodes.len()
+    ctx.scopes.push(index)
+}
+
+pub fn ExtractorContext.qualified(ctx: ExtractorContext, name: str) -> str {
+    let names: Vec<str> = []
+    for i in ctx.scopes { names.push(ctx.result.nodes[i].name.clone()) }
+    bloodcodegraph.model.build_qualified_name(names, name)
+}
+
+pub fn ExtractorContext.pending(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node, name: str, kind: bloodcodegraph.model.ReferenceKind)
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    let span = tree.range(node)
+    let owner = ctx.owner()
+    ctx.result.unresolved_references.push(bloodcodegraph.model.UnresolvedReference {
+        from_node_id: ctx.result.nodes[owner].id.clone(), reference_name: name.clone(),
+        reference_kind: kind, line: span.start_row.to_u64() + 1, column: span.start_column.to_u64(),
+        file_path: .Some(ctx.result.nodes[0].file_path.clone())
+    })
+}
+
+pub fn ExtractorContext.create_node(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node, kind: bloodcodegraph.model.NodeKind, name: str,
+    extra: NodeExtra) -> Option<u64> needs { bloodcodegraph.syntax.TreeSitter } {
+    if kind == .Function && name == "<anonymous>" { return .None }
+    let span = tree.range(node)
+    let line = span.start_row.to_u64() + 1
+    let path = ctx.result.nodes[0].file_path.clone()
+    let language = ctx.result.nodes[0].language
+    let id = bloodcodegraph.model.syntax_node_id(path, language, kind, name, line, extra.qualified_name)
+    let index = ctx.result.nodes.len()
+    let source = ctx.result.nodes[ctx.owner()].id.clone()
+    let qualified_name = extra.qualified_name.clone() ?? ctx.qualified(name)
+    let docstring = extra.docstring.clone()
+    if docstring is .None { docstring = preceding_doc(tree, node, ctx.source) }
+    ctx.result.nodes.push(bloodcodegraph.model.Node {
+        id: id.clone(), name: name.clone(), kind, qualified_name, language, file_path: path,
+        start_line: line, start_column: span.start_column.to_u64(),
+        end_line: span.end_row.to_u64() + 1, end_column: span.end_column.to_u64(),
+        docstring, signature: extra.signature.clone(), visibility: extra.visibility,
+        is_exported: .Some(extra.exported), is_async: .Some(extra.asynchronous),
+        is_static: .Some(extra.is_static), is_abstract: .Some(false),
+        decorators: extra.decorators.clone(), return_type: extra.return_type.clone(), updated_at: 0
+    })
+    ctx.result.edges.push(bloodcodegraph.model.Edge {
+        source, target: id, kind: .Contains, provenance: .Some(.TreeSitter)
+    })
+    .Some(index)
+}

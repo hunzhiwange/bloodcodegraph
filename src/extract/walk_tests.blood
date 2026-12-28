@@ -1,0 +1,183 @@
+namespace bloodcodegraph.extract
+
+priv struct WalkProbe { priv visits: Vec<str> = [] }
+
+priv fn probe_visit(mut probe: WalkProbe, mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node, kind: str) -> Visit needs { bloodcodegraph.syntax.TreeSitter } {
+    let span = tree.range(node)
+    probe.visits.push("$kind@${span.start_byte}-${span.end_byte}")
+    if kind == "call" {
+        ctx.pending(tree, node, tree.text(node), .Calls)
+        return .Skip
+    }
+    if kind == "function_definition" {
+        if tree.field(node, "name") is .Some(n) {
+            if tree.text(n) == "stop" {
+                if ctx.create_node(tree, node, .Function, "stop", NodeExtra {}) is .Some(index) {
+                    ctx.push_scope(index)
+                }
+                return .Skip
+            }
+        }
+    }
+    .Delegate
+}
+
+priv fn run_probe(tree: bloodcodegraph.syntax.Tree, source: str, path: str,
+    lang: bloodcodegraph.model.Language, rules: LanguageExtractor, mut probe: WalkProbe)
+    -> ExtractorContext needs { bloodcodegraph.syntax.TreeSitter } {
+    let walk = walk_tree(tree, source, path, lang, rules)
+    let decision: Visit = .Delegate
+    while walk.next(tree, decision) is .Some(node) {
+        let kind = walk.kind()
+        decision = probe_visit(mut probe, mut walk.ctx, tree, node, kind)
+    }
+    walk.ctx
+}
+
+test "delegation and early return restore file and nested scopes" {
+    provide { bloodcodegraph.syntax.TreeSitter } {
+        let parser = bloodcodegraph.syntax.new_parser()?
+        defer parser.close()
+        let source = "# outer\nclass C:\n    def stop(): hidden()\n    def run(): go()\ndef last(): done()\n"
+        let tree = parser.parse("python", source, 0)?
+        defer tree.close()
+        let probe = WalkProbe {}
+        let rules = LanguageExtractor { declarations: [
+            SyntaxRule { kind: "class_definition", symbol: .Class },
+            SyntaxRule { kind: "function_definition", symbol: .Function }
+        ] }
+        let ctx = run_probe(tree, source, "src/main.py", .Python, rules, mut probe)
+        assert ctx.depth() == 0
+        let r = ctx.result
+        assert r.nodes.len() == 5 && r.edges.len() == 4
+        assert r.nodes[0].id == "file:src/main.py" && r.nodes[0].end_line == 5
+        assert r.nodes[1].docstring == .Some("outer")
+        assert r.nodes[2].qualified_name == "main.py::C::stop"
+        assert r.nodes[3].qualified_name == "main.py::C::run"
+        assert r.nodes[4].qualified_name == "main.py::last"
+        let parents: Vec<u64> = [0, 1, 1, 0]
+        for i in 0..4 {
+            assert r.edges[i].kind == .Contains && r.edges[i].provenance == .Some(.TreeSitter)
+            assert r.edges[i].source == r.nodes[parents[i]].id
+            assert r.edges[i].target == r.nodes[i + 1].id
+        }
+        assert r.unresolved_references.len() == 2
+        assert r.unresolved_references[0].from_node_id == r.nodes[3].id
+        assert r.unresolved_references[0].reference_name == "go()"
+        assert r.unresolved_references[0].line == 4 && r.unresolved_references[0].column == 15
+        assert r.unresolved_references[1].from_node_id == r.nodes[4].id
+    }
+}
+
+test "empty file still has a single owner" {
+    provide { bloodcodegraph.syntax.TreeSitter } {
+        let parser = bloodcodegraph.syntax.new_parser()?
+        defer parser.close()
+        let tree = parser.parse("python", "", 0)?
+        defer tree.close()
+        let probe = WalkProbe {}
+        let ctx = run_probe(tree, "", "a.py", .Python, LanguageExtractor {}, mut probe)
+        assert ctx.depth() == 0 && ctx.result.nodes.len() == 1 && ctx.result.edges.is_empty()
+        assert ctx.result.nodes[0].kind == .File && ctx.result.nodes[0].language == .Python
+        assert ctx.result.nodes[0].end_line == 1
+        assert probe.visits.len() == 1
+    }
+}
+
+test "syntax errors do not replay valid siblings or expose punctuation" {
+    provide { bloodcodegraph.syntax.TreeSitter } {
+        let parser = bloodcodegraph.syntax.new_parser()?
+        defer parser.close()
+        let source = "@@@\nfn ok() { let x = 1 }"
+        let tree = parser.parse("rust", source, 0)?
+        defer tree.close()
+        assert tree.has_error(tree.root())
+        let probe = WalkProbe {}
+        let rules = LanguageExtractor { declarations: [SyntaxRule { kind: "function_item", symbol: .Function }] }
+        let ctx = run_probe(tree, source, "a.rs", .Rust, rules, mut probe)
+        assert ctx.depth() == 0 && ctx.result.nodes.len() == 2
+        assert ctx.result.nodes[1].qualified_name == "a.rs::ok"
+        let expected: Vec<str> = [
+            "source_file@0-25", "function_item@4-25", "identifier@7-9", "parameters@9-11",
+            "block@12-25", "let_declaration@14-23", "identifier@18-19", "integer_literal@22-23"
+        ]
+        assert probe.visits == expected
+    }
+}
+
+test "package scope and selected body keep byte positions and documentation" {
+    provide { bloodcodegraph.syntax.TreeSitter } {
+        let parser = bloodcodegraph.syntax.new_parser()?
+        defer parser.close()
+        let source = "package demo;\n/** 文档 */\nclass A { void run() {} }"
+        let tree = parser.parse("java", source, 0)?
+        defer tree.close()
+        let rules = LanguageExtractor { packages: ["package_declaration"], declarations: [
+            SyntaxRule { kind: "method_declaration", symbol: .Method }
+        ] }
+        let walk = walk_tree(tree, source, "A.java", .Java, rules)
+        let decision: Visit = .Delegate
+        let identifiers: Vec<str> = []
+        while walk.next(tree, decision) is .Some(node) {
+            decision = .Delegate
+            if walk.kind() == "identifier" { identifiers.push(tree.text(node)) }
+            if walk.kind() == "class_declaration" {
+                let .Some(index) = walk.ctx.create_node(tree, node, .Class, "A", NodeExtra {}) else { fail NotFound {} }
+                walk.ctx.push_scope(index)
+                decision = .Only("body")
+            }
+        }
+        assert walk.ctx.depth() == 0
+        let r = walk.ctx.result
+        assert r.nodes.len() == 4 && r.edges.len() == 2
+        assert r.nodes[1].kind == .Namespace && r.nodes[1].qualified_name == "A.java::"
+        assert r.nodes[2].docstring == .Some("文档")
+        assert r.nodes[3].qualified_name == "A.java::demo::A::run"
+        assert r.nodes[3].start_line == 3 && r.nodes[3].start_column == 10
+        assert r.edges[0].source == r.nodes[1].id && r.edges[0].target == r.nodes[2].id
+        assert r.edges[1].source == r.nodes[2].id && r.edges[1].target == r.nodes[3].id
+        assert identifiers.len() == 2 && identifiers[0] == "demo" && identifiers[1] == "run"
+    }
+}
+
+test "export wrappers preserve ordered documentation and file containment" {
+    provide { bloodcodegraph.syntax.TreeSitter } {
+        let parser = bloodcodegraph.syntax.new_parser()?
+        defer parser.close()
+        let source = "// first\n/**\n * second\n */\nexport function foo() {}\nexport function bar() {}\n"
+        let tree = parser.parse("typescript", source, 0)?
+        defer tree.close()
+        let probe = WalkProbe {}
+        let rules = LanguageExtractor { declarations: [
+            SyntaxRule { kind: "function_declaration", symbol: .Function }
+        ] }
+        let ctx = run_probe(tree, source, "fns.ts", .TypeScript, rules, mut probe)
+        assert ctx.depth() == 0
+        let r = ctx.result
+        assert r.nodes.len() == 3 && r.edges.len() == 2
+        assert r.nodes[1].docstring == .Some("first\nsecond")
+        assert r.nodes[2].docstring is .None
+        assert r.nodes[1].start_column == 7 && r.nodes[1].start_line == 5
+        for i in 0..2 {
+            assert r.edges[i].source == "file:fns.ts" && r.edges[i].target == r.nodes[i + 1].id
+        }
+    }
+}
+
+test "transparent ERROR retains its named identifier once" {
+    provide { bloodcodegraph.syntax.TreeSitter } {
+        let parser = bloodcodegraph.syntax.new_parser()?
+        defer parser.close()
+        let source = "fn broken("
+        let tree = parser.parse("rust", source, 0)?
+        defer tree.close()
+        let .Some(error) = tree.named_child(tree.root(), 0) else { fail NotFound {} }
+        assert tree.is_error(error)
+        let probe = WalkProbe {}
+        let ctx = run_probe(tree, source, "bad.rs", .Rust, LanguageExtractor {}, mut probe)
+        let expected: Vec<str> = ["source_file@0-10", "identifier@3-9"]
+        assert probe.visits == expected
+        assert ctx.depth() == 0 && ctx.result.nodes.len() == 1
+    }
+}
