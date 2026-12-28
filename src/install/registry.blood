@@ -1,0 +1,151 @@
+namespace bloodcodegraph.install
+
+// Keep every lookup, detection and write bound to the same environment.
+pub struct Registry {
+    pub home: str
+    pub cwd: str
+    pub env: CopilotEnv = CopilotEnv {}
+    pub kimi_code_home: str = ""
+    pub qoder_config_dir: str = ""
+    pub pi_coding_agent_dir: str = ""
+    pub qwen_home: str = ""
+    pub grok_home: str = ""
+    pub hermes_home: str = ""
+    pub dsh_home: str = ""
+}
+
+pub enum RegisteredTarget {
+    Agent(AgentTarget)
+    Toml(TomlTarget)
+    Editor(EditorTarget)
+    Profile(ProfileTarget)
+    Chat(ChatTarget)
+    Ide(IdeTarget)
+    Copilot(CopilotTarget)
+}
+
+pub fn get_target(key: str) -> Option<TargetId> {
+    TargetId.parse(key)
+}
+
+pub fn known_targets() -> Vec<TargetId> {
+    let ids: Vec<TargetId> = []
+    for id in TARGET_IDS { ids.push(id) }
+    ids
+}
+
+pub fn TargetId.display_name(id: TargetId) -> str {
+    match id {
+        .Kimi => "Kimi Code",
+        .Qoder => "Qoder CLI",
+        .Pi => "Pi",
+        .Grok => "Grok Build",
+        .Dsh => "DeepSeek Harness",
+        .Qwen => "Qwen Code",
+        .Bob => "IBM Bob",
+        .Droid => "Factory Droid",
+        .Windsurf => "Windsurf",
+        .Claude => "Claude Code",
+        .Cursor => "Cursor",
+        .Codex => "Codex CLI",
+        .Opencode => "opencode",
+        .Hermes => "Hermes Agent",
+        .Gemini => "Gemini CLI",
+        .Antigravity => "Antigravity IDE",
+        .Kiro => "Kiro",
+        .CopilotVscode => "VS Code (Copilot Chat)",
+        .CopilotCli => "GitHub Copilot CLI",
+        .CopilotJetbrains => "JetBrains IDEs (Copilot plugin)",
+    }
+}
+
+pub fn Registry.target(r: Registry, id: TargetId, loc: Location) -> RegisteredTarget fails { std.sys.IoError } {
+    match id {
+        .Kimi => .Agent(agent_target(id, loc, r.home, r.cwd, r.kimi_code_home)?),
+        .Qoder => .Agent(agent_target(id, loc, r.home, r.cwd, r.qoder_config_dir)?),
+        .Pi => .Agent(agent_target(id, loc, r.home, r.cwd, r.pi_coding_agent_dir)?),
+        .Qwen => .Agent(agent_target(id, loc, r.home, r.cwd, r.qwen_home)?),
+        .Grok => .Toml(grok_target(loc, r.home, r.cwd, r.grok_home)),
+        .Codex => .Toml(codex_target(loc, r.home)),
+        .Dsh => .Profile(dsh_target(loc, r.home, r.cwd, r.dsh_home)),
+        .Hermes => .Profile(hermes_target(loc, r.home, r.hermes_home)),
+        .Cursor => .Editor(cursor_target(loc, r.home, r.cwd)),
+        .Opencode => .Editor(opencode_target(loc, r.home, r.cwd, r.env.xdg_config_home, r.env.appdata)),
+        .Bob | .Droid | .Windsurf => .Ide(ide_target(id, loc, r.home, r.cwd)?),
+        .Claude | .Gemini | .Antigravity | .Kiro => .Chat(chat_target(id, loc, r.home, r.cwd)?),
+        .CopilotVscode | .CopilotCli | .CopilotJetbrains => .Copilot(copilot_target(id, loc, r.home, r.cwd, r.env)?),
+    }
+}
+
+pub fn RegisteredTarget.describe_paths(target: RegisteredTarget) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    match target {
+        .Agent(t) => t.describe_paths(),
+        .Toml(t) => t.describe_paths(),
+        .Editor(t) => t.describe_paths()?,
+        .Profile(t) => t.describe_paths(),
+        .Chat(t) => t.describe_paths()?,
+        .Ide(t) => t.describe_paths()?,
+        .Copilot(t) => t.describe_paths(),
+    }
+}
+
+pub fn RegisteredTarget.detect(target: RegisteredTarget) -> DetectionResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    match target {
+        .Agent(t) => t.detect()?,
+        .Toml(t) => t.detect()?,
+        .Editor(t) => t.detect()?,
+        .Profile(t) => t.detect()?,
+        .Chat(t) => t.detect()?,
+        .Ide(t) => t.detect()?,
+        .Copilot(t) => t.detect()?,
+    }
+}
+
+pub fn RegisteredTarget.print_config(target: RegisteredTarget) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    match target {
+        .Agent(t) => t.print_config(),
+        .Toml(t) => t.print_config(),
+        .Editor(t) => t.print_config()?,
+        .Profile(t) => t.print_config(),
+        .Chat(t) => t.print_config()?,
+        .Ide(t) => t.print_config()?,
+        .Copilot(t) => t.print_config()?,
+    }
+}
+
+pub fn RegisteredTarget.install(target: RegisteredTarget, opts: InstallOptions) -> WriteResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    match target {
+        .Agent(t) => t.install(opts)?,
+        .Toml(t) => t.install(opts)?,
+        .Editor(t) => t.install(opts)?,
+        .Profile(t) => t.install(opts)?,
+        .Chat(t) => t.install(opts)?,
+        .Ide(t) => t.install(opts)?,
+        .Copilot(t) => t.install(opts)?,
+    }
+}
+
+pub fn RegisteredTarget.uninstall(target: RegisteredTarget) -> WriteResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    match target {
+        .Agent(t) => t.uninstall()?,
+        .Toml(t) => t.uninstall()?,
+        .Editor(t) => t.uninstall()?,
+        .Profile(t) => t.uninstall()?,
+        .Chat(t) => t.uninstall()?,
+        .Ide(t) => t.uninstall()?,
+        .Copilot(t) => t.uninstall()?,
+    }
+}
+
+pub struct DetectedTarget {
+    pub id: TargetId
+    pub detection: DetectionResult
+}
+
+pub fn Registry.detect_all(r: Registry, loc: Location) -> Vec<DetectedTarget> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries: Vec<DetectedTarget> = []
+    for id in TARGET_IDS {
+        entries.push(DetectedTarget { id, detection: r.target(id, loc)?.detect()? })
+    }
+    entries
+}

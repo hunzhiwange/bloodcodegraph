@@ -1,0 +1,158 @@
+namespace bloodcodegraph.install
+
+priv fn registry_fixture(root: str) -> Registry {
+    Registry { home: "$root/home", cwd: "$root/project", env: CopilotEnv { xdg_config_home: "$root/config" } }
+}
+
+test "registry resolves exact ids, preserves requests and falls back only on empty detection" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let reg = registry_fixture(tmp.path())
+        let ids = reg.resolve_target_flag("all", .Global)?
+        assert ids.len() == 20
+        let names: Vec<str> = []
+        for id in ids {
+            names.push(id.key())
+            assert get_target(id.key()) == .Some(id)
+        }
+        assert std.json.encode(names) == r#"["kimi","qoder","pi","grok","dsh","qwen","bob","droid","windsurf","claude","cursor","codex","opencode","hermes","gemini","antigravity","kiro","copilot-vscode","copilot-cli","copilot-jetbrains"]"#
+        assert reg.resolve_target_flag("none", .Local)?.is_empty()
+        assert std.json.encode(reg.resolve_target_flag(" cursor, ,claude,cursor,", .Local)?) == r#"["cursor","claude","cursor"]"#
+        assert std.json.encode(reg.resolve_target_flag("auto", .Global)?) == r#"["claude"]"#
+        std.sys.Fs.make_dir_all("${reg.home}/.codex")?
+        std.sys.Fs.make_dir_all("${reg.home}/.kimi-code")?
+        assert std.json.encode(reg.resolve_target_flag("auto", .Global)?) == r#"["kimi","codex"]"#
+    }
+}
+
+test "all supported targets print without writing, install idempotently and uninstall" {
+    provide { std.sys.Host } {
+        let count: u64 = 0
+        for id in TARGET_IDS {
+            for loc in [Location.Local, Location.Global] {
+                if !id.supports_location(loc) { continue }
+                let tmp = std.r#test.TempDir.new()?
+                defer std.r#test.TempDir.close_quiet(move tmp)
+                let reg = registry_fixture(tmp.path())
+                let t = reg.target(id, loc)?
+                assert !t.describe_paths()?.is_empty()
+                assert !t.detect()?.already_configured
+                let print = reg.install_codegraph(InstallCommandOptions { location: .Some(loc), target: "invalid", print_config: .Some(id.key()) })?
+                assert print.targets.is_empty()
+                assert (print.printed_config ?? "").contains("bloodcodegraph")
+                assert !std.sys.Fs.exists(reg.home)? && !std.sys.Fs.exists(reg.cwd)? && !std.sys.Fs.exists(reg.env.xdg_config_home)?
+                let result = t.install(InstallOptions {})?
+                assert !result.files.is_empty()
+                for file in result.files {
+                    if file.action != .Unchanged && file.action != .NotFound { assert std.sys.Fs.exists(file.path)? }
+                }
+                assert t.detect()?.already_configured
+                for file in t.install(InstallOptions {})?.files { assert file.action == .Unchanged }
+                let reports = reg.uninstall_targets([id], loc)?
+                assert reports[0].id == id && reports[0].status == .Removed
+                assert !reports[0].removed_paths.is_empty()
+                assert !t.detect()?.already_configured
+                count += 1
+            }
+        }
+        assert count == 33
+    }
+}
+
+test "resolve before writing, skip unsupported locations, distinguish cancellation and empty choices" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let reg = registry_fixture(tmp.path())
+        assert (try reg.install_codegraph(InstallCommandOptions { target: "claude,bogus,unknown" })).is_err()
+        assert (try reg.install_codegraph(InstallCommandOptions { print_config: .Some("bogus") })).is_err()
+        let prompt = reg.prompt_targets(.Local)?
+        assert prompt.options.len() == 13
+        assert prompt.initial == [.Claude]
+        assert reg.install_selected(prompt, .None, true)?.is_none()
+        assert reg.install_selected(prompt, .Some([]), true)?.is_some()
+        assert !std.sys.Fs.exists(reg.cwd)?
+        let out = reg.install_codegraph(InstallCommandOptions { target: "codex,claude,claude", permissions: false })?
+        assert out.targets.len() == 2 && out.targets[0].display_name == "Claude Code"
+        assert out.targets[0].location == .Local && out.targets[1].files[0].action == .Unchanged
+        let removed = reg.uninstall_targets([.Codex, .Claude, .Claude], .Local)?
+        assert removed[0].status == .Unsupported && removed[0].notes[0] == "no local config - this agent is global-only"
+        assert removed[1].status == .Removed && removed[2].status == .NotConfigured
+        assert reg.install_codegraph(InstallCommandOptions { yes: true, target: "codex" })?.targets[0].location == .Global
+        assert reg.uninstall_codegraph(UninstallCommandOptions { yes: true, target: "codex" })?.targets[0].files[0].action == .Removed
+    }
+}
+
+test "preserve sibling MCP servers through installation and removal" {
+    provide { std.sys.Host } {
+        for id in TARGET_IDS {
+            for loc in [Location.Local, Location.Global] {
+                if !id.supports_location(loc) { continue }
+                let tmp = std.r#test.TempDir.new()?
+                defer std.r#test.TempDir.close_quiet(move tmp)
+                let t = registry_fixture(tmp.path()).target(id, loc)?
+                for path in t.describe_paths()? {
+                    if !path.ends_with(".json") && !path.ends_with(".jsonc") { continue }
+                    let key = match id {
+                        .CopilotVscode | .CopilotJetbrains => "servers",
+                        .Opencode => "mcp",
+                        _ => "mcpServers",
+                    }
+                    let sibling = if id == .Opencode { r#"{"type":"local","command":["x"],"enabled":true}"# }
+                        else { r#"{"command":"x"}"# }
+                    atomic_write_config(path, "{\"$key\":{\"other\":$sibling}}")?
+                    let installed = t.install(InstallOptions {})?
+                    assert !installed.files.is_empty()
+                    let servers = parse_jsonc(std.sys.Fs.read_text(path)?)?.get(key)?
+                    assert servers.get("other")? == parse_jsonc(sibling)?
+                    assert servers.get(SERVER_KEY)?.encode().contains("bloodcodegraph")
+                    let removed = t.uninstall()?
+                    assert !removed.files.is_empty()
+                    let after = parse_jsonc(std.sys.Fs.read_text(path)?)?.get(key)?
+                    assert after.get("other")? == parse_jsonc(sibling)?
+                    assert (try after.get(SERVER_KEY)).is_err()
+                    break
+                }
+            }
+        }
+    }
+}
+
+test "unknown IDs are reported together and malformed configs survive confirmed selection" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let reg = registry_fixture(tmp.path())
+        let message = match try reg.resolve_target_flag("claude, bad,auto, BAD", .Local) {
+            .Ok(_) => "",
+            .Err(e) => e.path.clone(),
+        }
+        assert message == "Unknown --target id(s): bad, auto, BAD. Known: kimi, qoder, pi, grok, dsh, qwen, bob, droid, windsurf, claude, cursor, codex, opencode, hermes, gemini, antigravity, kiro, copilot-vscode, copilot-cli, copilot-jetbrains, plus 'auto' / 'all' / 'none'."
+        let prompt = reg.prompt_targets(.Local)?
+        let path = "${reg.cwd}/.mcp.json"
+        atomic_write_config(path, "{invalid")?
+        assert (try reg.install_selected(prompt, .Some([.Claude]), false)).is_err()
+        assert std.sys.Fs.read_text(path)? == "{invalid"
+    }
+}
+
+test "interactive defaults follow detection and command reports retain location and skip reason" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let reg = Registry { home: tmp.path().clone(), cwd: tmp.path().clone(), kimi_code_home: "custom" }
+        std.sys.Fs.make_dir_all("${reg.home}/custom")?
+        let prompt = reg.prompt_targets(.Global)?
+        assert prompt.initial == [.Kimi]
+        let report = reg.install_selected(prompt, .Some([.Kimi]), false)? ?? InstallerReport {}
+        assert report.targets.len() == 1
+        assert report.targets[0].files[0].path == "${reg.home}/custom/mcp.json"
+        assert report.skipped_local_init_reason == .Some("Skipping automatic indexing - ${reg.cwd} looks like your home directory.")
+        let json = std.json.encode(report)
+        assert json.contains("\"targetId\":\"kimi\"") && json.contains("\"location\":\"global\"")
+        let removed = reg.uninstall_codegraph(UninstallCommandOptions { yes: true })?
+        assert removed.targets.len() == 20 && removed.targets[0].files[0].action == .Removed
+        assert removed.skipped_local_init_reason.is_none()
+    }
+}

@@ -1,0 +1,157 @@
+namespace bloodcodegraph.install
+
+pub fn Registry.resolve_target_flag(r: Registry, value: str, loc: Location) -> Vec<TargetId> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ids: Vec<TargetId> = []
+    if value == "none" { return ids }
+    if value == "all" { return known_targets() }
+    if value == "auto" { return r.prompt_targets(loc)?.initial }
+
+    let unknown: Vec<str> = []
+    for raw in value.split(",") {
+        let key = raw.trim()
+        if key.is_empty() { continue }
+        match get_target(key) {
+            .Some(id) => ids.push(id),
+            .None => unknown.push(key.clone()),
+        }
+    }
+    if !unknown.is_empty() {
+        let names: Vec<str> = []
+        for id in TARGET_IDS { names.push(id.key()) }
+        let bad = std.text.join(unknown, ", ")
+        let known = std.text.join(names, ", ")
+        fail std.sys.io(.Invalid, "Unknown --target id(s): $bad. Known: $known, plus 'auto' / 'all' / 'none'.")
+    }
+    ids
+}
+
+pub struct InstallCommandOptions {
+    pub target: str = "auto"
+    pub location: Option<Location> = .None
+    pub yes: bool = false
+    pub permissions: bool = true
+    pub print_config: Option<str> = .None
+}
+
+pub struct UninstallCommandOptions {
+    pub target: str = "all"
+    pub location: Option<Location> = .None
+    pub yes: bool = false
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct TargetInstallReport {
+    pub target_id: TargetId
+    pub display_name: str
+    pub location: Location
+    pub files: Vec<FileWrite>
+    @std.Json(omit_empty) pub notes: Option<Vec<str>>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct InstallerReport {
+    pub targets: Vec<TargetInstallReport> = []
+    pub printed_config: Option<str> = .None
+    pub skipped_local_init_reason: Option<str> = .None
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum UninstallStatus { Removed, NotConfigured, Unsupported }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct UninstallReport {
+    pub id: TargetId
+    pub display_name: str
+    pub status: UninstallStatus
+    pub removed_paths: Vec<str> = []
+    pub notes: Vec<str> = []
+}
+
+priv fn Registry.run_targets(r: Registry, ids: Vec<TargetId>, loc: Location, install: Option<InstallOptions>, yes: bool) -> InstallerReport needs { std.sys.Fs } fails { std.sys.IoError } {
+    let report = InstallerReport {}
+    for id in ids {
+        if !id.supports_location(loc) { continue }
+        let t = r.target(id, loc)?
+        let result = match install {
+            .Some(opts) => t.install(opts)?,
+            .None => t.uninstall()?,
+        }
+        report.targets.push(TargetInstallReport {
+            target_id: id, display_name: id.display_name(), location: loc,
+            files: move result.files, notes: move result.notes,
+        })
+    }
+    if install.is_some() && (loc == .Local || !yes) {
+        if bloodcodegraph.project.unsafe_index_root_reason(r.cwd, r.home) is .Some(reason) {
+            report.skipped_local_init_reason = .Some("Skipping automatic indexing - ${r.cwd} looks like $reason.")
+        }
+    }
+    report
+}
+
+pub fn Registry.install_codegraph(r: Registry, opts: InstallCommandOptions) -> InstallerReport needs { std.sys.Fs } fails { std.sys.IoError } {
+    let loc = opts.location ?? (if opts.yes { Location.Global } else { Location.Local })
+    if opts.print_config is .Some(key) {
+        let id = get_target(key) ?? fail std.sys.io(.Invalid, "Unknown target id: $key")
+        return InstallerReport { printed_config: .Some(r.target(id, loc)?.print_config()?) }
+    }
+    let ids = r.resolve_target_flag(opts.target, loc)?
+    r.run_targets(ids, loc, .Some(InstallOptions { auto_allow: opts.permissions }), opts.yes)?
+}
+
+pub fn Registry.uninstall_codegraph(r: Registry, opts: UninstallCommandOptions) -> InstallerReport needs { std.sys.Fs } fails { std.sys.IoError } {
+    let loc = opts.location ?? (if opts.yes { Location.Global } else { Location.Local })
+    r.run_targets(r.resolve_target_flag(opts.target, loc)?, loc, .None, opts.yes)?
+}
+
+pub fn Registry.uninstall_targets(r: Registry, ids: Vec<TargetId>, loc: Location) -> Vec<UninstallReport> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let reports: Vec<UninstallReport> = []
+    for id in ids {
+        if !id.supports_location(loc) {
+            reports.push(UninstallReport {
+                id, display_name: id.display_name(), status: .Unsupported,
+                notes: ["no local config - this agent is global-only"],
+            })
+            continue
+        }
+        let result = r.target(id, loc)?.uninstall()?
+        let paths: Vec<str> = []
+        for file in result.files {
+            if file.action == .Removed { paths.push(file.path.clone()) }
+        }
+        let status = if paths.is_empty() { UninstallStatus.NotConfigured } else { UninstallStatus.Removed }
+        reports.push(UninstallReport {
+            id, display_name: id.display_name(), status, removed_paths: move paths, notes: result.notes ?? [],
+        })
+    }
+    reports
+}
+
+// The UI owns rendering and input. None means cancelled, Some([]) is an explicit empty selection.
+pub struct TargetPrompt {
+    pub location: Location
+    pub options: Vec<DetectedTarget> = []
+    pub initial: Vec<TargetId> = []
+}
+
+pub fn Registry.prompt_targets(r: Registry, loc: Location) -> TargetPrompt needs { std.sys.Fs } fails { std.sys.IoError } {
+    let prompt = TargetPrompt { location: loc }
+    for entry in r.detect_all(loc)? {
+        if !entry.id.supports_location(loc) { continue }
+        if entry.detection.installed { prompt.initial.push(entry.id) }
+        prompt.options.push(entry.clone())
+    }
+    if prompt.initial.is_empty() { prompt.initial.push(.Claude) }
+    prompt
+}
+
+pub fn Registry.install_selected(r: Registry, prompt: TargetPrompt, answer: Option<Vec<TargetId>>, permissions: bool) -> Option<InstallerReport> needs { std.sys.Fs } fails { std.sys.IoError } {
+    match answer {
+        .None => .None,
+        .Some(ids) => .Some(r.run_targets(ids, prompt.location, .Some(InstallOptions { auto_allow: permissions }), false)?),
+    }
+}
