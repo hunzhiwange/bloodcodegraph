@@ -1,0 +1,103 @@
+namespace bloodcodegraph.extract
+
+priv fn module_text(raw: str) -> str {
+    if raw.len() >= 2 && (raw.starts_with("'") || raw.starts_with("\"")) {
+        return raw[1..raw.len() - 1].clone()
+    }
+    raw.clone()
+}
+
+priv fn binding_refs(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node, prefix: str) needs { bloodcodegraph.syntax.TreeSitter } {
+    let kind = tree.kind(node)
+    match kind {
+        "import_specifier" | "aliased_import" => {
+            let part = ref_part(tree, node, ["alias", "name"])
+            ctx.pending(tree, part, tree.text(part), .Imports)
+        },
+        "export_specifier" => {
+            let .Some(part) = tree.field(node, "name") else { return }
+            let name = tree.text(part)
+            if name == "default" { return }
+            if prefix.is_empty() {
+                let alias = tree.field(node, "alias") ?? part
+                ctx.pending(tree, alias, tree.text(alias), .Exports)
+            } else {
+                let i = ctx.result.unresolved_references.len()
+                ctx.pending(tree, part, name, .Imports)
+                ctx.result.unresolved_references[i].candidates = .Some([prefix.clone()])
+            }
+        },
+        "scoped_use_list" => {
+            let .Some(path) = tree.field(node, "path") else { return }
+            let .Some(list) = tree.field(node, "list") else { return }
+            binding_refs(mut ctx, tree, list, "$prefix${tree.text(path)}::")
+        },
+        "use_as_clause" => {
+            if tree.field(node, "path") is .Some(path) { binding_refs(mut ctx, tree, path, prefix) }
+        },
+        "identifier" | "scoped_identifier" | "dotted_name" => {
+            let name = "$prefix${tree.text(node)}"
+            if kind == "dotted_name" {
+                let parts = name.split(".")
+                name = parts[parts.len() - 1].clone()
+            }
+            ctx.pending(tree, node, name, .Imports)
+        },
+        "import_clause" | "named_imports" | "namespace_import" | "export_clause" |
+        "use_list" | "use_declaration" | "import_from_statement" => {
+            let module_node = tree.field(node, "module_name")
+            for i in 0..tree.named_child_count(node) {
+                let .Some(child) = tree.named_child(node, i) else { continue }
+                if module_node is .Some(m) {
+                    if tree.range(m).start_byte == tree.range(child).start_byte { continue }
+                }
+                binding_refs(mut ctx, tree, child, prefix)
+            }
+        },
+        _ => ()
+    }
+}
+
+/// Language hooks can supply the module and take ownership of all binding refs.
+pub fn collect_import(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node, name: str, handled_refs: bool) needs { bloodcodegraph.syntax.TreeSitter } {
+    if name.is_empty() { return }
+    let extra = NodeExtra { signature: .Some(tree.text(node)) }
+    let _ = ctx.create_node(tree, node, .Import, name, extra)
+    if handled_refs { return }
+    ctx.pending(tree, node, name, .Imports)
+    match tree.kind(node) {
+        "import_from_statement" | "use_declaration" => binding_refs(mut ctx, tree, node, ""),
+        _ => {
+            for i in 0..tree.named_child_count(node) {
+                let .Some(child) = tree.named_child(node, i) else { continue }
+                if tree.kind(child) == "import_clause" { binding_refs(mut ctx, tree, child, "") }
+            }
+        }
+    }
+}
+
+priv fn visit_module(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node) -> Visit needs { bloodcodegraph.syntax.TreeSitter } {
+    if tree.kind(node) == "export_statement" {
+        let name = ""
+        if tree.field(node, "source") is .Some(part) {
+            name = module_text(tree.text(part))
+            let _ = ctx.create_node(tree, node, .Export, name, NodeExtra {})
+            ctx.pending(tree, part, name, .Exports)
+        }
+        for i in 0..tree.named_child_count(node) {
+            let .Some(child) = tree.named_child(node, i) else { continue }
+            if tree.kind(child) == "export_clause" {
+                binding_refs(mut ctx, tree, child, name)
+                return .Skip
+            }
+        }
+        return .Delegate
+    }
+    let part = ref_part(tree, node, ["source", "module_name", "argument", "path"])
+    let path = tree.field(part, "path") ?? part
+    collect_import(mut ctx, tree, node, module_text(tree.text(path)), false)
+    .Skip
+}

@@ -1,0 +1,193 @@
+namespace bloodcodegraph.extract
+
+priv fn reference_probe(tree: bloodcodegraph.syntax.Tree, source: str, handled: bool)
+    -> bloodcodegraph.model.ExtractionResult needs { bloodcodegraph.syntax.TreeSitter } {
+    let rules = LanguageExtractor { declarations: [
+        SyntaxRule { kind: "function_declaration", symbol: .Function },
+        SyntaxRule { kind: "class_declaration", symbol: .Class },
+        SyntaxRule { kind: "variable_declarator", symbol: .Constant }
+    ] }
+    let walk = walk_tree(tree, source, "app.ts", .TypeScript, rules)
+    let refs = reference_collector(walk.ctx)
+    let decision: Visit = .Delegate
+    while walk.next(tree, decision) is .Some(node) {
+        if handled && walk.kind() == "import_statement" {
+            walk.ctx.pending(tree, node, "hook", .Imports)
+            collect_import(mut walk.ctx, tree, node, "pkg", true)
+            decision = .Skip
+        } else {
+            decision = refs.visit(mut walk.ctx, tree, node)
+        }
+    }
+    refs.finish(mut walk.ctx)
+    walk.ctx.result
+}
+
+priv fn expect_ref(r: bloodcodegraph.model.ExtractionResult, owner: u64, kind: bloodcodegraph.model.ReferenceKind,
+    name: str, line: u64, column: u64) {
+    let count: u64 = 0
+    for item in r.unresolved_references {
+        if item.reference_kind == kind && item.reference_name == name && item.line == line && item.column == column {
+            assert item.from_node_id == r.nodes[owner].id
+            count += 1
+        }
+    }
+    assert count == 1
+}
+
+test "calls retain sites, receiver chains and typed owners" {
+    provide { bloodcodegraph.syntax.TreeSitter } {
+        let parser = bloodcodegraph.syntax.new_parser()?
+        defer parser.close()
+        let source = "class C extends Base implements API {}\nfunction go(x: Input): Output {\n  f(); f(); api.read().done();\n  'fake()'; /* fake() */ return new ns.Box<string>();\n}"
+        let tree = parser.parse("typescript", source, 0)?
+        defer tree.close()
+        let r = reference_probe(tree, source, false)
+        expect_ref(r, 1, .Extends, "Base", 1, 16)
+        expect_ref(r, 1, .Implements, "API", 1, 32)
+        expect_ref(r, 2, .TypeOf, "Input", 2, 15)
+        expect_ref(r, 2, .Returns, "Output", 2, 23)
+        expect_ref(r, 2, .Calls, "f", 3, 2)
+        expect_ref(r, 2, .Calls, "f", 3, 7)
+        expect_ref(r, 2, .Calls, "api.read", 3, 12)
+        expect_ref(r, 2, .Calls, "done", 3, 12)
+        expect_ref(r, 2, .Instantiates, "Box", 4, 32)
+        assert r.unresolved_references.len() == 9
+    }
+}
+
+test "bindings belong to the hook or generic visitor exactly once" {
+    provide { bloodcodegraph.syntax.TreeSitter } {
+        let parser = bloodcodegraph.syntax.new_parser()?
+        defer parser.close()
+        let source = "import { X as Y } from 'pkg';\nexport { X as Z } from 'lib';"
+        let tree = parser.parse("typescript", source, 0)?
+        defer tree.close()
+        let r = reference_probe(tree, source, false)
+        assert r.nodes[1].kind == .Import && r.nodes[2].kind == .Export
+        expect_ref(r, 0, .Imports, "pkg", 1, 0)
+        expect_ref(r, 0, .Imports, "Y", 1, 14)
+        expect_ref(r, 0, .Exports, "lib", 2, 23)
+        expect_ref(r, 0, .Imports, "X", 2, 9)
+        assert r.unresolved_references.len() == 4
+        let .Some(paths) = r.unresolved_references[3].candidates else { assert false; return }
+        assert paths.len() == 1 && paths[0] == "lib"
+        let hook = reference_probe(tree, source, true)
+        expect_ref(hook, 0, .Imports, "hook", 1, 0)
+        assert hook.unresolved_references.len() == 3
+    }
+}
+
+test "value reads and callback candidates follow lexical owners" {
+    provide { bloodcodegraph.syntax.TreeSitter } {
+        let parser = bloodcodegraph.syntax.new_parser()?
+        defer parser.close()
+        let source = "function go(){ reg(cb); reg(cb); return LIMIT; }\nfunction other(cb){ reg(cb); }\nconst LIMIT = 4;"
+        let tree = parser.parse("typescript", source, 0)?
+        defer tree.close()
+        let r = reference_probe(tree, source, false)
+        expect_ref(r, 1, .FunctionRef, "cb", 1, 19)
+        assert r.unresolved_references.len() == 4
+        assert r.edges.len() == 4
+        let edge = r.edges[3]
+        assert edge.source == r.nodes[1].id && edge.target == r.nodes[3].id
+        assert edge.kind == .References && edge.line == .Some(1) && edge.column == .Some(40)
+        assert edge.metadata is .Some(_)
+    }
+}
+
+test "local declarations shadow callback candidates and ambiguous file constants" {
+    provide { bloodcodegraph.syntax.TreeSitter } {
+        let parser = bloodcodegraph.syntax.new_parser()?
+        defer parser.close()
+        let source = "const LIMIT = 4; function go(){ const LIMIT = 1; const cb = 0; reg(cb); return LIMIT; }"
+        let tree = parser.parse("typescript", source, 0)?
+        defer tree.close()
+        let r = reference_probe(tree, source, false)
+        expect_ref(r, 2, .Calls, "reg", 1, 63)
+        assert r.unresolved_references.len() == 1
+        assert r.edges.len() == 4
+    }
+}
+
+priv fn other_refs(tree: bloodcodegraph.syntax.Tree, source: str, lang: bloodcodegraph.model.Language)
+    -> bloodcodegraph.model.ExtractionResult needs { bloodcodegraph.syntax.TreeSitter } {
+    let rules = LanguageExtractor { declarations: [
+        SyntaxRule { kind: "class_declaration", symbol: .Class },
+        SyntaxRule { kind: "method_declaration", symbol: .Method }
+    ] }
+    let walk = walk_tree(tree, source, "sample", lang, rules)
+    let refs = reference_collector(walk.ctx)
+    let decision: Visit = .Delegate
+    while walk.next(tree, decision) is .Some(node) {
+        decision = refs.visit(mut walk.ctx, tree, node)
+    }
+    refs.finish(mut walk.ctx)
+    walk.ctx.result
+}
+
+test "Java static reads and qualified calls belong to the method" {
+    provide { bloodcodegraph.syntax.TreeSitter } {
+        let parser = bloodcodegraph.syntax.new_parser()?
+        defer parser.close()
+        let source = "class A { Result run() { return api.read(Config.MAX); } }"
+        let tree = parser.parse("java", source, 0)?
+        defer tree.close()
+        let r = other_refs(tree, source, .Java)
+        expect_ref(r, 2, .Returns, "Result", 1, 10)
+        expect_ref(r, 2, .Calls, "api.read", 1, 32)
+        expect_ref(r, 2, .References, "Config", 1, 41)
+        assert r.unresolved_references.len() == 3
+    }
+}
+
+test "Python aliases and grouped Rust paths keep binding positions" {
+    provide { bloodcodegraph.syntax.TreeSitter } {
+        let parser = bloodcodegraph.syntax.new_parser()?
+        defer parser.close()
+        let source = "from lib import fetch as get, send\n"
+        let tree = parser.parse("python", source, 0)?
+        defer tree.close()
+        let py = other_refs(tree, source, .Python)
+        expect_ref(py, 0, .Imports, "lib", 1, 0)
+        expect_ref(py, 0, .Imports, "get", 1, 25)
+        expect_ref(py, 0, .Imports, "send", 1, 30)
+        assert py.unresolved_references.len() == 3
+        let rust = "use api::{read, io::write as emit};"
+        let rt = parser.parse("rust", rust, 0)?
+        defer rt.close()
+        let r = other_refs(rt, rust, .Rust)
+        expect_ref(r, 0, .Imports, "api::read", 1, 10)
+        expect_ref(r, 0, .Imports, "api::io::write", 1, 16)
+        assert r.unresolved_references.len() == 3
+    }
+}
+
+test "nested callbacks respect captured parameters and explicit receivers" {
+    provide { bloodcodegraph.syntax.TreeSitter } {
+        let parser = bloodcodegraph.syntax.new_parser()?
+        defer parser.close()
+        let source = "function outer(cb){\n  function inner(){ reg(cb); reg(this.cb); }\n}\nexport { outer as start };"
+        let tree = parser.parse("typescript", source, 0)?
+        defer tree.close()
+        let r = reference_probe(tree, source, false)
+        expect_ref(r, 2, .Calls, "reg", 2, 20)
+        expect_ref(r, 2, .Calls, "reg", 2, 29)
+        expect_ref(r, 2, .FunctionRef, "this.cb", 2, 38)
+        expect_ref(r, 0, .Exports, "start", 4, 18)
+        assert r.unresolved_references.len() == 4
+    }
+}
+
+test "member keys and literal text never read a same-named file value" {
+    provide { bloodcodegraph.syntax.TreeSitter } {
+        let parser = bloodcodegraph.syntax.new_parser()?
+        defer parser.close()
+        let source = "const LIMIT = 4; function go(){ 'reg(cb)'; /* reg(cb) */ return obj.LIMIT; }"
+        let tree = parser.parse("typescript", source, 0)?
+        defer tree.close()
+        let r = reference_probe(tree, source, false)
+        assert r.unresolved_references.is_empty()
+        assert r.edges.len() == 2
+    }
+}

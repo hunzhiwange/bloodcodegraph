@@ -1,0 +1,261 @@
+namespace bloodcodegraph.extract
+
+priv fn ref_part(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node, fields: Vec<str>)
+    -> bloodcodegraph.syntax.Node needs { bloodcodegraph.syntax.TreeSitter } {
+    for key in fields {
+        if tree.field(node, key) is .Some(child) { return child }
+    }
+    tree.named_child(node, 0) ?? node
+}
+
+priv fn ref_simple_name(raw: str) -> str {
+    let end = raw.find("<") ?? raw.len()
+    let parts = raw[0..end].trim().split(".")
+    let tail = parts[parts.len() - 1].split("::")
+    tail[tail.len() - 1].clone()
+}
+
+priv fn collect_call(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node) needs { bloodcodegraph.syntax.TreeSitter } {
+    let callee = ref_part(tree, node, ["function", "name", "method"])
+    let name = tree.text(callee)
+    if tree.kind(callee) == "member_expression" {
+        if tree.field(callee, "property") is .Some(prop) { name = tree.text(prop) }
+        if tree.field(callee, "object") is .Some(obj) {
+            let receiver = tree.text(obj)
+            if tree.kind(obj) == "identifier" && receiver != "self" && receiver != "cls" &&
+                receiver != "super" && receiver != "this" { name = "${receiver}.$name" }
+        }
+    } else if tree.field(node, "object") is .Some(obj) {
+        name = "${tree.text(obj)}.$name"
+    } else if tree.field(node, "receiver") is .Some(receiver) {
+        name = "${tree.text(receiver)}.$name"
+    }
+    if !name.is_empty() { ctx.pending(tree, node, name, .Calls) }
+}
+
+priv fn field_contains(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node,
+    key: str, offset: u64) -> bool needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(child) = tree.field(node, key) else { return false }
+    let span = tree.range(child)
+    span.start_byte.to_u64() <= offset && offset < span.end_byte.to_u64()
+}
+
+priv fn type_position(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    -> Option<bloodcodegraph.model.ReferenceKind> needs { bloodcodegraph.syntax.TreeSitter } {
+    let offset = tree.range(node).start_byte.to_u64()
+    let cursor = node
+    while tree.parent(cursor) is .Some(parent) {
+        let kind = tree.kind(parent)
+        match kind {
+            "implements_clause" | "super_interfaces" => return .Some(.Implements),
+            "extends_clause" | "extends_type_clause" | "superclass" | "base_list" => return .Some(.Extends),
+            "type_arguments" => return .Some(.TypeOf),
+            "type_parameters" | "type_parameter" => return .None,
+            "type_annotation" | "type" | "generic_type" | "array_type" | "union_type" |
+            "nullable_type" | "reference_type" | "pointer_type" | "type_list" => cursor = parent,
+            _ => {
+                if field_contains(tree, parent, "return_type", offset) ||
+                    field_contains(tree, parent, "result", offset) { return .Some(.Returns) }
+                if kind == "new_expression" || kind == "object_creation_expression" ||
+                    kind == "struct_expression" || kind == "composite_literal" { return .None }
+                if field_contains(tree, parent, "type", offset) {
+                    if kind == "method_declaration" || kind == "function_definition" { return .Some(.Returns) }
+                    return .Some(.TypeOf)
+                }
+                if field_contains(tree, parent, "superclasses", offset) { return .Some(.Extends) }
+                if tree.kind(node) == "type_identifier" && !field_contains(tree, parent, "name", offset) {
+                    return .Some(.TypeOf)
+                }
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+priv struct RefRead {
+    priv name: str
+    priv owner: u64
+    priv line: u64
+    priv column: u64
+    priv callback: bool
+}
+
+pub struct ReferenceCollector {
+    priv candidates: Vec<FnRefCandidate>
+    priv cursor: u64 = 0
+    priv reads: Vec<RefRead> = []
+    priv locals: Map<str, bool>
+    priv ambiguous: Map<str, bool>
+    pub value_refs: bool
+}
+
+pub fn reference_collector(ctx: ExtractorContext) -> ReferenceCollector {
+    let lang = ctx.result.nodes[0].language
+    let enabled = match lang {
+        .TypeScript | .JavaScript | .Tsx | .Go | .Python | .Rust | .Ruby | .C |
+        .Java | .CSharp | .Php | .Scala | .Kotlin | .Swift | .Dart | .Pascal => true,
+        _ => false
+    }
+    ReferenceCollector { candidates: scan_function_refs(ctx.source, lang),
+        locals: Map.new<str, bool>(), ambiguous: Map.new<str, bool>(),
+        value_refs: enabled && !is_generated_file(ctx.result.nodes[0].file_path) }
+}
+
+priv fn value_name(name: str) -> bool {
+    if name.len() < 3 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '_' || (b >= 'A' && b <= 'Z') { return true }
+    }
+    false
+}
+
+priv fn capture_read(mut refs: ReferenceCollector, ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node) needs { bloodcodegraph.syntax.TreeSitter } {
+    let span = tree.range(node)
+    let offset = span.start_byte.to_u64()
+    let owner = ctx.owner()
+    let name = tree.text(node)
+    let .Some(parent) = tree.parent(node) else { return }
+    let kind = tree.kind(parent)
+    let parameter = match kind {
+        "required_parameter" | "optional_parameter" | "parameter" | "parameter_declaration" |
+        "formal_parameter" | "parameters" | "formal_parameters" | "lambda_parameters" => true,
+        _ => false
+    }
+    let binding = field_contains(tree, parent, "name", offset) ||
+        field_contains(tree, parent, "pattern", offset) ||
+        field_contains(tree, parent, "parameter", offset) ||
+        ((kind == "assignment" || kind == "short_var_declaration") && field_contains(tree, parent, "left", offset))
+    if parameter || binding {
+        let symbol = ctx.result.nodes[owner].kind
+        if parameter || symbol == .Function || symbol == .Method {
+            refs.locals.insert("${ctx.result.nodes[owner].id}:$name", true)
+            if !parameter && (kind == "variable_declarator" || kind == "let_declaration" ||
+                kind == "short_var_declaration") { refs.ambiguous.insert(name.clone(), true) }
+        }
+        return
+    }
+    while refs.cursor < refs.candidates.len() && refs.candidates[refs.cursor].offset < offset { refs.cursor += 1 }
+    let callback = refs.cursor < refs.candidates.len() && refs.candidates[refs.cursor].offset == offset
+    // A property can be an explicit callback (this.cb), but obj.LIMIT
+    // does not read the file binding LIMIT.
+    if !callback && (tree.kind(node) == "property_identifier" || tree.kind(node) == "field_identifier" ||
+        field_contains(tree, parent, "key", offset) || field_contains(tree, parent, "attribute", offset)) { return }
+    if callback || (refs.value_refs && value_name(name)) {
+        refs.reads.push(RefRead { name: if callback { refs.candidates[refs.cursor].name.clone() } else { name.clone() },
+            owner, line: span.start_row.to_u64() + 1, column: span.start_column.to_u64(), callback })
+    }
+}
+
+/// Called once per delegated node, before TreeWalk schedules its children.
+pub fn ReferenceCollector.visit(mut refs: ReferenceCollector, mut ctx: ExtractorContext,
+    tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    -> Visit needs { bloodcodegraph.syntax.TreeSitter } {
+    let kind = tree.kind(node)
+    match kind {
+        "import_statement" | "import_from_statement" | "import_declaration" | "use_declaration" |
+        "export_statement" => return visit_module(mut ctx, tree, node),
+        "call_expression" | "call" | "method_invocation" | "invocation_expression" |
+        "function_call_expression" | "member_call_expression" | "scoped_call_expression" =>
+            collect_call(mut ctx, tree, node),
+        "new_expression" | "object_creation_expression" | "instance_creation_expression" |
+        "composite_literal" | "struct_expression" | "instance_expression" => {
+            let part = ref_part(tree, node, ["constructor", "type", "name"])
+            let raw = tree.text(part)
+            let target = ref_simple_name(raw)
+            if kind == "composite_literal" {
+                let end = raw.find("[") ?? raw.len()
+                target = raw[0..end].trim()
+            }
+            if !target.is_empty() { ctx.pending(tree, node, target, .Instantiates) }
+        },
+        "member_access_expression" | "field_access" | "navigation_expression" |
+        "class_constant_access_expression" | "qualified_identifier" | "field_expression" |
+        "scoped_property_access_expression" => {
+            match ctx.result.nodes[0].language {
+                .Java | .CSharp | .Kotlin | .Swift | .Scala | .Dart | .Php | .Cpp => (),
+                _ => return .Delegate
+            }
+            if tree.named_child(node, 0) is .Some(part) {
+                let name = tree.text(part)
+                if !name.is_empty() && name.byte(0) >= 'A' && name.byte(0) <= 'Z' {
+                    ctx.pending(tree, node, name, .References)
+                }
+            }
+        },
+        "identifier" | "type_identifier" | "simple_identifier" | "constant" | "name" |
+        "property_identifier" | "field_identifier" => {
+            if type_position(tree, node) is .Some(role) {
+                ctx.pending(tree, node, tree.text(node), role)
+            } else if kind != "type_identifier" { capture_read(mut refs, ctx, tree, node) }
+        },
+        _ => ()
+    }
+    .Delegate
+}
+
+/// Resolve same-file values only after later declarations and shadowing are known.
+pub fn ReferenceCollector.finish(mut refs: ReferenceCollector, mut ctx: ExtractorContext) {
+    if refs.reads.is_empty() { return }
+    let targets = Map.new<str, u64>()
+    let parents = Map.new<str, str>()
+    for e in ctx.result.edges {
+        if e.kind == .Contains { parents.insert(e.target.clone(), e.source.clone()) }
+    }
+    if refs.value_refs || !refs.candidates.is_empty() {
+        let local = Map.new<str, bool>()
+        for n in ctx.result.nodes {
+            if n.kind == .Function || n.kind == .Method { local.insert(n.id.clone(), true) }
+        }
+        for i in 0..ctx.result.nodes.len() {
+            let n = ctx.result.nodes[i]
+            if n.kind != .Constant && n.kind != .Variable { continue }
+            let parent = parents.get_cloned(n.id) ?? ""
+            let nested = local.get_view(parent) is .Some(_)
+            if nested { refs.locals.insert("$parent:${n.name}", true) }
+            if !refs.value_refs || i > 20000 || (n.kind == .Variable && n.language == .Pascal) { continue }
+            if !value_name(n.name) { continue }
+            if nested || targets.get_view(n.name) is .Some(_) {
+                refs.ambiguous.insert(n.name.clone(), true)
+            } else { targets.insert(n.name.clone(), i) }
+        }
+    }
+    let seen = Map.new<str, bool>()
+    for read in refs.reads {
+        let key = "${read.owner}:${read.name}"
+        let source = ctx.result.nodes[read.owner]
+        let scope = source.id.clone()
+        let shadowed = false
+        // Includes captured parameters of an enclosing function. Bound the walk
+        // in case recovered syntax generated identical parent and child IDs.
+        for depth in 0..ctx.result.nodes.len() {
+            if refs.locals.get_view("$scope:${read.name}") is .Some(_) { shadowed = true; break }
+            let .Some(parent) = parents.get_cloned(scope) else { break }
+            if scope == parent { break }
+            scope = parent
+        }
+        if shadowed { continue }
+        if read.callback && seen.get_view(key) is .None {
+            seen.insert(key.clone(), true)
+            ctx.result.unresolved_references.push(bloodcodegraph.model.UnresolvedReference {
+                from_node_id: source.id.clone(), reference_name: read.name.clone(), reference_kind: .FunctionRef,
+                line: read.line, column: read.column, file_path: .Some(source.file_path.clone())
+            })
+        }
+        if source.kind != .Function && source.kind != .Method && source.kind != .Variable &&
+            source.kind != .Constant { continue }
+        let .Some(index) = targets.get_cloned(read.name) else { continue }
+        if index == read.owner || refs.ambiguous.get_view(read.name) is .Some(_) { continue }
+        let value_key = "value:$key"
+        if seen.get_view(value_key) is .Some(_) { continue }
+        seen.insert(value_key, true)
+        let metadata = Map.new<str, std.json.Value>()
+        metadata.insert("valueRef", .Bool(true))
+        ctx.result.edges.push(bloodcodegraph.model.Edge { source: source.id.clone(),
+            target: ctx.result.nodes[index].id.clone(), kind: .References, metadata: .Some(metadata),
+            line: .Some(read.line), column: .Some(read.column), provenance: .Some(.TreeSitter) })
+    }
+}
