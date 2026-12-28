@@ -1,0 +1,250 @@
+namespace bloodcodegraph.eval
+
+priv fn truncate(text: str, limit: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        if n == limit { break }
+        std.text.push_char(mut out, c)
+        n += 1
+    }
+    out
+}
+
+priv fn tool_detail(block: std.json.Value, name: str) -> str {
+    let input = block.get("input") ?? std.json.Value.Null
+    if name == "Task" {
+        let agent = (input.get("subagent_type") ?? std.json.Value.Null).as_str() ?? "?"
+        let description = truncate(field(input, "description"), 40)
+        return " [subagent_type=$agent] $description"
+    }
+    if name.contains("codegraph") {
+        for key in ["query", "task", "symbol"] {
+            if input.get_view(key) is .Some(value) { return " ${truncate(value.encode(), 60)}" }
+        }
+        return r#" """#
+    }
+    if name == "Bash" {
+        let cmd = truncate(field(input, "command"), 50)
+        return " $cmd"
+    }
+    if name == "Read" {
+        let file = std.path.file_name(field(input, "file_path").replace("\\", "/")) ?? ""
+        return " $file"
+    }
+    ""
+}
+
+priv fn output_text(block: std.json.Value) -> str {
+    let .Some(v) = block.get_view("content") else { return "" }
+    if v.as_str() is .Some(s) { return s.clone() }
+    if v is .List { items } {
+        let out = ""
+        for i in 0..items.len() { out.push(field(items.get(i), "text")) }
+        return out
+    }
+    v.encode()
+}
+
+priv fn parse_blocks(mut run: ParsedRun, mut ids: Map<str, u64>, message: std.json.Value, assistant: bool) {
+    let .Some(content) = message.get_view("content") else { return }
+    let .List { items } = content else { return }
+    for i in 0..items.len() {
+        let block = items.get(i)
+        let kind = field(block, "type")
+        if assistant && kind == "tool_use" {
+            let name = field(block, "name")
+            let id = (block.get("id") ?? std.json.Value.Null).as_str()
+            if id is .Some(key) && !ids.contains(key) { ids.insert(key.clone(), run.tool_calls.len()) }
+            let detail = tool_detail(block, name)
+            run.tool_calls.push(ToolCall { id, name, detail })
+        }
+        if !assistant && kind == "tool_result" {
+            let text = output_text(block)
+            if text.contains("No such tool available") { run.raced = true }
+            let .Some(id) = (block.get("tool_use_id") ?? std.json.Value.Null).as_str() else { continue }
+            if ids.lookup(id) is .Some(index) {
+                run.tool_calls[index].out_len = std.text.char_count(text)
+            }
+        }
+    }
+}
+
+pub fn parse_jsonl(text: str) -> ParsedRun {
+    let run = ParsedRun {}
+    let ids = Map.new<str, u64>()
+    for line in text.lines() {
+        let event = std.json.Value.parse(line) catch { std.json.Bad {} => continue }
+        let kind = field(event, "type")
+        if kind == "system" && field(event, "subtype") == "init" {
+            run.init_codegraph_tools = .None
+            if (event.get("tools") ?? std.json.Value.Null) is .List { items } {
+                let n: u64 = 0
+                for i in 0..items.len() {
+                    if (items.get(i).as_str() ?? "").contains("codegraph") { n += 1 }
+                }
+                run.init_codegraph_tools = .Some(n)
+            }
+        }
+        // Session usage covers every message, benchmark usage only assistant turns.
+        let message = event.get("message") ?? std.json.Value.Null
+        let tokens = usage(message)
+        run.session_tokens.add(tokens)
+        if kind == "assistant" {
+            run.turns.push(tokens)
+            run.tokens.add(tokens)
+        }
+        if kind == "assistant" || kind == "user" {
+            parse_blocks(mut run, mut ids, message, kind == "assistant")
+        }
+        if kind == "result" { run.result = move event }
+    }
+    run
+}
+
+priv fn checked(root: str, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Ready(real) = bloodcodegraph.project.within_root(root, path) else {
+        fail std.sys.io(.Invalid, "invalid evaluation path")
+    }
+    real.clone()
+}
+
+pub fn parse_run_file(root: str, file: str) -> ParsedRun needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = checked(root, file)?
+    if std.sys.Fs.stat(path)?.kind != .File { fail std.sys.io(.Invalid, "expected evaluation file") }
+    let bytes = std.sys.Fs.read(path)?
+    let text = bytes.to_str() catch {
+        std.Malformed {} => fail std.sys.io(.Invalid, "invalid evaluation UTF-8")
+    }
+    parse_jsonl(text)
+}
+
+priv fn tally(mut counts: Map<str, u64>, run: ParsedRun) {
+    for call in run.tool_calls {
+        let n = counts.get(call.name) ?? 0
+        counts.insert(call.name.clone(), n + 1)
+    }
+}
+
+priv fn names(counts: Map<str, u64>) -> Vec<str> {
+    let keys: Vec<str> = []
+    for key in counts.keys_view() { keys.push(key.clone()) }
+    keys.sort()
+    keys
+}
+
+pub fn format_run_report(file: str, run: ParsedRun) -> str {
+    let exposed = "?"
+    if run.init_codegraph_tools is .Some(n) { exposed = "$n" }
+    let counts = Map.new<str, u64>()
+    tally(mut counts, run)
+    let sorted = Map.new<str, u64>()
+    for key in names(counts) { sorted.insert(key.clone(), counts.get(key) ?? 0) }
+    let out = "\n=== $file ===\nbloodcodegraph tools exposed: $exposed\n"
+    out.push("\nTool calls (${run.tool_calls.len()}):\n  by type: ${std.json.encode(sorted)}\n")
+    for i in 0..run.tool_calls.len() {
+        let call = run.tool_calls[i]
+        out.push("  ${i + 1}. ${call.name}${call.detail}\n")
+    }
+    if !run.result.is_null() {
+        let result = run.result
+        let u = usage(result)
+        let total = u.fresh.saturating_add(u.cached)
+        let duration = std.text.fmt_f64_fixed_ties_even((number(result, "duration_ms") ?? 0.0) / 1000.0, 0)
+        let cost = std.text.fmt_f64_fixed_ties_even(number(result, "total_cost_usd") ?? 0.0, 3)
+        let turns = count(result, "num_turns")
+        let subtype = (result.get("subtype") ?? std.json.Value.Null).as_str() ?? "unknown"
+        out.push("\nResult: $subtype | duration ${duration}s | turns $turns\n")
+        out.push("  tokens: in=$total out=${u.generated} | cost $$$cost\n")
+    }
+    out
+}
+
+pub fn parse_run_report(root: str, file: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    format_run_report(std.path.file_name(file) ?? "", parse_run_file(root, file)?)
+}
+
+pub fn jsonl_files(root: str, dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let base = checked(root, dir)?
+    let files: Vec<str> = []
+    for entry in std.sys.Fs.list(base)? {
+        if entry.name.ends_with(".jsonl") && entry.name != ".jsonl" {
+            let file = std.path.join(base, entry.name)
+            let _ = checked(base, file)?
+            files.push(move file)
+        }
+    }
+    files.sort()
+    files
+}
+
+priv fn format_counts(counts: Map<str, u64>) -> str {
+    if counts.len() == 0 { return "    (none)" }
+    let keys = names(counts)
+    keys.sort_by({ a, b => (counts.get(b) ?? 0).cmp(counts.get(a) ?? 0) })
+    let rows: Vec<str> = []
+    for key in keys {
+        let n = counts.get(key) ?? 0
+        let pad = if n < 10 { "  " } else if n < 100 { " " } else { "" }
+        rows.push("    $pad$n  $key")
+    }
+    std.text.join(rows, "\n")
+}
+
+priv fn k_tokens(n: u64) -> str {
+    "${std.text.fmt_f64_fixed_ties_even(n.to_f64() / 1000.0, 1)}k"
+}
+
+/// The caller supplies a log home explicitly. Never discover a user's HOME.
+pub fn parse_session_report(project: str, home: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.stat(project)?.kind != .Dir { fail std.sys.io(.Invalid, "invalid project") }
+    let escaped = std.path.resolve(project)?.replace("/", "-")
+    let dir = checked(home, ".claude/projects/$escaped")?
+    if !std.sys.Fs.exists(dir)? { fail std.sys.io(.NotFound, "no session logs") }
+    let latest = ""
+    let modified: i64 = std.i64.MIN
+    for file in jsonl_files(dir, ".")? {
+        let time = std.sys.Fs.stat(file)?.modified.ns
+        if time > modified {
+            latest = file.clone()
+            modified = time
+        }
+    }
+    if latest.is_empty() { fail std.sys.io(.NotFound, "no .jsonl sessions") }
+    let name = std.path.file_name(latest) ?? ""
+    let id = name[0..name.len() - 6].clone()
+    let main = parse_run_file(dir, latest)?
+    let counts = Map.new<str, u64>()
+    tally(mut counts, main)
+    let tokens = main.session_tokens
+    let sub = Map.new<str, u64>()
+    let subdir = checked(dir, "$id/subagents")?
+    let files: u64 = 0
+    if std.sys.Fs.exists(subdir)? {
+        for file in jsonl_files(subdir, ".")? {
+            let child = parse_run_file(subdir, file)?
+            tally(mut sub, child)
+            tokens.add(child.session_tokens)
+            files += 1
+        }
+    }
+    let main_rows = format_counts(counts)
+    let sub_rows = format_counts(sub)
+    let explore: u64 = 0
+    let reads: u64 = 0
+    let greps: u64 = 0
+    for group in [counts, sub] {
+        for key in group.keys_view() {
+            if key.contains("codegraph") && key.contains("explore") { explore += group.get(key) ?? 0 }
+        }
+        reads += group.get("Read") ?? 0
+        greps += (group.get("Grep") ?? 0) + (group.get("Bash") ?? 0)
+    }
+    let suffix = if files == 1 { "" } else { "s" }
+    let out = "session: $id\n\nMAIN thread tools:\n$main_rows\n"
+    out.push("\nSUBAGENT tools ($files subagent transcript$suffix):\n$sub_rows\n")
+    out.push("\nVERDICT: bloodcodegraph_explore used ${explore}x | Read $reads | Grep/Bash $greps\n")
+    let billable = tokens.generated.saturating_add(tokens.fresh)
+    out.push("TOKENS: gen ${k_tokens(tokens.generated)} | fresh-in ${k_tokens(tokens.fresh)} | cached-in ${k_tokens(tokens.cached)} | billable≈ ${k_tokens(billable)}\n")
+    out
+}

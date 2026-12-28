@@ -1,0 +1,126 @@
+namespace bloodcodegraph.eval
+
+priv fn sample() -> str {
+    std.text.join([
+        r#"{"type":"system","subtype":"init","tools":["Read","bloodcodegraph_trace"]}"#,
+        r#"{"type":"assistant","message":{"usage":{"input_tokens":10,"cache_creation_input_tokens":2,"cache_read_input_tokens":3,"output_tokens":5},"content":[{"type":"tool_use","name":"Read","input":{"file_path":"/hidden/lib.rs"}},{"type":"tool_use","id":"a","name":"bloodcodegraph_trace","input":{"symbol":"入口"}}]}}"#,
+        "{broken", "",
+        r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a","content":[{"text":"图"},{"text":"🌱a"}]}]}}"#,
+        r#"{"type":"assistant","message":{"usage":{"input_tokens":7.9,"output_tokens":4,"cache_read_input_tokens":-1},"content":[{"type":"tool_use","name":"Glob"},{"type":"tool_use","name":"ToolSearch"}]}}"#,
+        r#"{"type":"result","subtype":"error"}"#,
+        r#"{"type":"result","subtype":"success","duration_ms":12400,"num_turns":2,"total_cost_usd":0.1234,"usage":{"input_tokens":100,"cache_read_input_tokens":20,"cache_creation_input_tokens":5,"output_tokens":9}}"#,
+    ], "\n")
+}
+
+test "assistant turns and benchmark exclude result usage and ToolSearch" {
+    let run = parse_jsonl(sample())
+    assert run.turns.len() == 2
+    assert run.turns[0].total() == 20 && run.turns[1].total() == 11
+    assert run.tokens.fresh == 19 && run.tokens.cached == 3 && run.tokens.generated == 9
+    let seq = seq_metrics(run)
+    assert seq.base.ok && seq.base.reads == 1 && seq.base.greps == 1
+    assert seq.base.codegraph_output == 3 && seq.base.trace_used
+    assert (seq.base.duration_seconds ?? 0.0) == 12.0
+    assert std.text.join(seq.sequence, ",") == "R,trace,Gl,TS"
+    let .Some(bench) = bench_metrics(run) else { assert false; return }
+    assert bench.tokens == 31 && bench.tools == 3 && bench.duration == 12.4
+}
+
+test "run file reports last result and ordered calls" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.write_text("${tmp.path()}/run.jsonl", sample())?
+        let report = parse_run_report(tmp.path(), "run.jsonl")?
+        assert report == std.text.join([
+            "", "=== run.jsonl ===", "bloodcodegraph tools exposed: 1", "", "Tool calls (4):",
+            r#"  by type: {"Glob":1,"Read":1,"ToolSearch":1,"bloodcodegraph_trace":1}"#,
+            "  1. Read lib.rs", r#"  2. bloodcodegraph_trace "入口""#, "  3. Glob", "  4. ToolSearch", "",
+            "Result: success | duration 12s | turns 2", r#"  tokens: in=125 out=9 | cost $0.123"#, "",
+        ], "\n")
+    }
+}
+
+test "empty malformed and incomplete runs have no success or measured duration" {
+    for text in ["", "garbage", r#"{"type":"assistant","message":{"content":null}}"#] {
+        let run = parse_jsonl(text)
+        assert !run_metrics(run).ok && run_metrics(run).duration_seconds.is_none()
+        assert bench_metrics(run).is_none()
+        assert !format_run_report("empty", run).contains("Result:")
+    }
+    let race = parse_jsonl(r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"No such tool available"}]}}"#)
+    assert race.raced
+}
+
+test "latest main and its two subagents use separate counters and combined tokens" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+        let project = std.path.resolve(home)?
+        let escaped = project.replace("/", "-")
+        let dir = "$home/.claude/projects/$escaped"
+        let sub = "$dir/new/subagents"
+        std.sys.Fs.make_dir_all(sub)?
+        assert (try parse_session_report(project, home)).is_err()
+        std.sys.write_text("$dir/old.jsonl", sample())?
+        std.sys.Fs.set_times("$dir/old.jsonl", .Omit, .At(std.time.Timestamp { ns: 1 }))?
+        std.sys.write_text("$dir/new.jsonl", r#"{"type":"assistant","message":{"usage":{"input_tokens":10000,"output_tokens":2000,"cache_read_input_tokens":3000,"cache_creation_input_tokens":500},"content":[{"type":"tool_use","name":"bloodcodegraph_explore"},{"type":"tool_use","name":"Read"},{"type":"tool_use","name":"Bash"}]}}"#)?
+        std.sys.write_text("$sub/a.jsonl", r#"{"type":"assistant","message":{"usage":{"input_tokens":5000,"output_tokens":1000,"cache_read_input_tokens":800,"cache_creation_input_tokens":200},"content":[{"type":"tool_use","name":"Read"},{"type":"tool_use","name":"Grep"},{"type":"tool_use","name":"bloodcodegraph_explore"}]}}"#)?
+        std.sys.write_text("$sub/b.jsonl", r#"{"type":"assistant","message":{"usage":{"input_tokens":2500,"output_tokens":500,"cache_read_input_tokens":400,"cache_creation_input_tokens":100},"content":[{"type":"tool_use","name":"Read"},{"type":"tool_use","name":"bloodcodegraph_explore"}]}}"#)?
+        std.sys.write_text("$sub/ignored.txt", sample())?
+        assert parse_session_report(project, home)? == std.text.join([
+            "session: new", "", "MAIN thread tools:", "      1  Bash", "      1  Read", "      1  bloodcodegraph_explore",
+            "", "SUBAGENT tools (2 subagent transcripts):", "      2  Read", "      2  bloodcodegraph_explore", "      1  Grep",
+            "", "VERDICT: bloodcodegraph_explore used 3x | Read 3 | Grep/Bash 2",
+            "TOKENS: gen 3.5k | fresh-in 18.3k | cached-in 4.2k | billable≈ 21.8k", "",
+        ], "\n")
+    }
+}
+
+test "logs cannot escape the supplied root by traversal or symlink" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let root = "$base/logs"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text("$base/out.jsonl", sample())?
+        std.sys.Fs.symlink("$base/out.jsonl", "$root/link.jsonl")?
+        assert (try parse_run_report(root, "../out.jsonl")).is_err()
+        assert (try parse_run_report(root, "link.jsonl")).is_err()
+    }
+}
+
+test "tool result IDs bind to first call and trace successors exclude filesystem tools" {
+    let run = parse_jsonl(std.text.join([
+        r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Task","input":{"description":"inspect"}},{"type":"tool_use","id":"x","name":"mcp__bloodcodegraph__bloodcodegraph_trace"},{"type":"tool_use","name":"Bash","input":{"command":"echo sample"}},{"type":"tool_use","id":"x","name":"bloodcodegraph_explore"},{"type":"tool_use","id":"y","name":"bloodcodegraph_explore"}]}}"#,
+        r#"{"type":"user","message":{"usage":{"output_tokens":13},"content":[{"type":"tool_result","tool_use_id":"y","content":{"n":1}},{"type":"tool_result","tool_use_id":"x","content":"结果"}]}}"#,
+    ], "\n"))
+    assert run.session_tokens.generated == 13 && run.tokens.generated == 0
+    assert run.tool_calls[0].detail == " [subagent_type=?] inspect"
+    assert run.tool_calls[2].detail == " echo sample"
+    let seq = seq_metrics(run)
+    let .Some(after) = seq.after_trace else { assert false; return }
+    assert std.text.join(after, ",") == "explore,explore"
+    assert seq.per_tool.get("trace")?.out == 2
+    assert seq.per_tool.get("explore")?.out == 7
+    assert seq.per_tool.get("explore")?.n == 2
+}
+
+test "a missing subagent directory is empty and a linked directory cannot leave the session" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+        let project = std.path.resolve(home)?
+        let escaped = project.replace("/", "-")
+        let dir = "$home/.claude/projects/$escaped"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/solo.jsonl", "")?
+        assert parse_session_report(project, home)?.contains("SUBAGENT tools (0 subagent transcripts):\n    (none)")
+        std.sys.Fs.make_dir_all("$dir/solo")?
+        std.sys.Fs.symlink(home, "$dir/solo/subagents")?
+        assert (try parse_session_report(project, home)).is_err()
+    }
+}

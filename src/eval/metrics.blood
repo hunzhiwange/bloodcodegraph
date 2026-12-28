@@ -1,0 +1,165 @@
+namespace bloodcodegraph.eval
+
+@derive(Copy)
+pub struct TokenTotals {
+    pub fresh: u64 = 0
+    pub cached: u64 = 0
+    pub generated: u64 = 0
+}
+
+pub fn TokenTotals.add(mut t: TokenTotals, u: TokenTotals) {
+    t.fresh = t.fresh.saturating_add(u.fresh)
+    t.cached = t.cached.saturating_add(u.cached)
+    t.generated = t.generated.saturating_add(u.generated)
+}
+
+pub fn TokenTotals.total(t: TokenTotals) -> u64 {
+    t.fresh.saturating_add(t.cached).saturating_add(t.generated)
+}
+
+pub struct ToolCall {
+    pub id: Option<str>
+    pub name: str
+    pub detail: str
+    pub out_len: u64 = 0
+}
+
+pub struct ParsedRun {
+    pub init_codegraph_tools: Option<u64> = .None
+    pub tool_calls: Vec<ToolCall> = []
+    pub turns: Vec<TokenTotals> = []
+    pub tokens: TokenTotals = TokenTotals {}
+    pub session_tokens: TokenTotals = TokenTotals {}
+    pub result: std.json.Value = .Null
+    pub raced: bool = false
+}
+
+pub struct RunMetrics {
+    pub init_codegraph_tools: u64
+    pub reads: u64 = 0
+    pub greps: u64 = 0
+    pub codegraph_calls: u64 = 0
+    pub codegraph_sequence: Vec<str> = []
+    pub codegraph_output: u64 = 0
+    pub trace_used: bool = false
+    pub turns: Option<f64>
+    pub duration_seconds: Option<f64>
+    pub cost: f64
+    pub ok: bool
+}
+
+@derive(Copy)
+pub struct ToolPayload {
+    pub n: u64 = 0
+    pub out: u64 = 0
+}
+
+pub struct SeqMetrics {
+    pub base: RunMetrics
+    pub per_tool: Map<str, ToolPayload>
+    pub sequence: Vec<str>
+    pub after_trace: Option<Vec<str>>
+}
+
+pub struct BenchRun {
+    pub duration: f64
+    pub tools: u64
+    pub tokens: u64
+    pub cost: f64
+    pub raced: bool
+}
+
+priv fn number(obj: std.json.Value, key: str) -> Option<f64> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    v.as_f64()
+}
+
+priv fn count(obj: std.json.Value, key: str) -> u64 {
+    let .Some(v) = obj.get_view(key) else { return 0 }
+    if v.as_u64() is .Some(n) { return n }
+    let f = v.as_f64() ?? 0.0
+    if f <= 0.0 { return 0 }
+    if f >= std.u64.MAX.to_f64() { return std.u64.MAX }
+    f.to_u64()
+}
+
+priv fn usage(obj: std.json.Value) -> TokenTotals {
+    let .Some(v) = obj.get_view("usage") else { return TokenTotals {} }
+    TokenTotals {
+        fresh: count(v, "input_tokens").saturating_add(count(v, "cache_creation_input_tokens")),
+        cached: count(v, "cache_read_input_tokens"), generated: count(v, "output_tokens"),
+    }
+}
+
+priv fn field(obj: std.json.Value, key: str) -> str {
+    let .Some(v) = obj.get_view(key) else { return "" }
+    v.as_str() ?? ""
+}
+
+priv fn short_name(name: str) -> str {
+    let s = name.clone()
+    for brand in ["bloodcodegraph", "rustcodegraph"] {
+        s = s.replace("mcp__${brand}__", "").replace("${brand}_", "")
+    }
+    s
+}
+
+pub fn run_metrics(run: ParsedRun) -> RunMetrics {
+    let seconds: Option<f64> = .None
+    if number(run.result, "duration_ms") is .Some(ms) {
+        seconds = .Some(std.f64.round(ms / 1000.0))
+    }
+    let m = RunMetrics {
+        init_codegraph_tools: run.init_codegraph_tools ?? 0,
+        turns: number(run.result, "num_turns"), duration_seconds: seconds,
+        cost: number(run.result, "total_cost_usd") ?? 0.0, ok: field(run.result, "subtype") == "success",
+    }
+    for call in run.tool_calls {
+        if call.name == "Read" { m.reads += 1 }
+        if call.name == "Grep" || call.name == "Glob" { m.greps += 1 }
+        if call.name.contains("codegraph") {
+            m.codegraph_calls += 1
+            m.codegraph_sequence.push(short_name(call.name))
+            m.codegraph_output += call.out_len
+            if call.name.contains("trace") { m.trace_used = true }
+        }
+    }
+    m
+}
+
+pub fn seq_metrics(run: ParsedRun) -> SeqMetrics {
+    let base = run_metrics(run)
+    let per_tool = Map.new<str, ToolPayload>()
+    let sequence: Vec<str> = []
+    let after: Vec<str> = []
+    let traced = false
+    for call in run.tool_calls {
+        if call.name.contains("codegraph") {
+            let key = short_name(call.name)
+            if traced { after.push(key.clone()) }
+            if call.name.contains("trace") { traced = true }
+            let p = per_tool.get(key) ?? ToolPayload {}
+            per_tool.insert(key.clone(), ToolPayload { n: p.n + 1, out: p.out + call.out_len })
+            sequence.push(move key)
+        } else {
+            sequence.push(match call.name {
+                "Read" => "R", "Grep" => "G", "Glob" => "Gl", "Bash" => "B",
+                "Task" => "Ag", "ToolSearch" => "TS", _ => call.name.clone(),
+            })
+        }
+    }
+    SeqMetrics { base, per_tool, sequence, after_trace: if traced { .Some(move after) } else { .None } }
+}
+
+pub fn bench_metrics(run: ParsedRun) -> Option<BenchRun> {
+    if field(run.result, "subtype") != "success" { return .None }
+    let tools: u64 = 0
+    for call in run.tool_calls {
+        if call.name != "ToolSearch" { tools += 1 }
+    }
+    .Some(BenchRun {
+        duration: (number(run.result, "duration_ms") ?? 0.0) / 1000.0,
+        tools, tokens: run.tokens.total(), cost: number(run.result, "total_cost_usd") ?? 0.0,
+        raced: run.raced,
+    })
+}
