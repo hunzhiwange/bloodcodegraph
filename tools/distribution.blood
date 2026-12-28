@@ -52,7 +52,7 @@ pub fn distribute(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("$stage/bin")?
     std.sys.Fs.make_dir_all("$stage/licenses")?
     dist_copy(input, "$stage/bin/$exe")?
-    for file in ["LICENSE", "README.md", "THIRD-PARTY-NOTICES.md", "CHANGELOG.md"] {
+    for file in ["LICENSE", "README.md", "README.zh-CN.md", "THIRD-PARTY-NOTICES.md", "CHANGELOG.md"] {
         dist_copy("$root/$file", "$stage/$file")?
     }
     dist_copy("$root/pkg/LICENSE", "$stage/licenses/Blood.txt")?

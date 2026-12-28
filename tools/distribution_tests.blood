@@ -16,7 +16,7 @@ test "dist stages only the native executable and required documents" {
             std.sys.arg(mut cmd, bin)
             assert std.sys.Process.run_status(cmd)?.status is .Code { code: 0 }
         }
-        for file in ["LICENSE", "README.md", "CHANGELOG.md", "THIRD-PARTY-NOTICES.md",
+        for file in ["LICENSE", "README.md", "README.zh-CN.md", "CHANGELOG.md", "THIRD-PARTY-NOTICES.md",
             "pkg/LICENSE", "pkg/UNICODE-LICENSE.txt", "target/sqlite/LICENSE"] {
             std.sys.write_text("$root/$file", file)?
         }
@@ -31,7 +31,9 @@ test "dist stages only the native executable and required documents" {
         assert std.sys.Fs.list("$out/licenses")?.len() == 4
         assert std.sys.Fs.read_text("$out/licenses/grammars.txt")? == "target/grammar-notices.txt"
         assert std.sys.Fs.read_text("$out/LICENSE")? == "LICENSE"
-        assert std.sys.Fs.list(out)?.len() == 6
+        assert std.sys.Fs.read_text("$out/README.md")? == "README.md"
+        assert std.sys.Fs.read_text("$out/README.zh-CN.md")? == "README.zh-CN.md"
+        assert std.sys.Fs.list(out)?.len() == 7
         std.sys.write_text("$out/keep", "user")?
         assert (try bcgprep.distribute(root)).is_err()
         assert std.sys.Fs.read_text("$out/keep")? == "user"

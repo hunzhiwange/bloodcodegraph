@@ -1,10 +1,14 @@
 # BloodCodeGraph
 
-用 Blood 实现的本地代码图谱，提供库、命令行和 MCP stdio 服务。索引写入项目的 `.bloodcodegraph/bloodcodegraph.db`，与 RustCodeGraph 分开。当前不迁移旧库，也不索引 Blood 源文件。
+**English** | [简体中文](README.zh-CN.md)
 
-## 安装本机制品
+BloodCodeGraph builds a local graph of your codebase. Written in Blood, it provides a library, a CLI, and an MCP server over stdio. Each project stores its index in `.bloodcodegraph/bloodcodegraph.db`, separate from RustCodeGraph. BloodCodeGraph does not currently migrate existing databases or index Blood source files.
 
-从源码构建后，在仓库根执行下列命令。已有制品时直接从包含 bin 和 licenses 的目录复制。选择全新的专用前缀，保留随附文档。无需管理员权限、Rust、Node、Blood 或系统 sqlite3。
+## Install the native bundle
+
+After [building from source](#build-from-source-offline), run the following commands from the repository root. If you already have a bundle, replace `target/dist/.` with the path to the directory containing `bin/` and `licenses/`, ending in `/.`. Use a new, dedicated installation directory and keep the bundled documentation.
+
+Running the binary requires no administrator privileges, Rust, Node.js, Blood, or system installation of SQLite.
 
 ```sh
 (
@@ -18,7 +22,9 @@
 export PATH="$HOME/.local/bloodcodegraph/bin:$PATH"
 ```
 
-## 索引与查询
+## Index and query a project
+
+Create a temporary Python project, index it, search for a function, and sync the index.
 
 ```sh
 project=$(mktemp -d)
@@ -28,29 +34,35 @@ bloodcodegraph query delivery_probe -j -p "$project"
 bloodcodegraph sync "$project"
 ```
 
-运行账户需要能读取源码并写入项目索引目录。索引可能含源码片段，请限制访问并排除版本控制。只向可信客户端开放需要的项目。默认监听模式可启动共享进程，使用本地套接字或 Windows 回环端口。
+The user running BloodCodeGraph needs read access to the source files and write access to the project’s index directory. The index may contain source snippets. Restrict access, exclude it from version control, and expose only the projects that trusted clients need. The default watch mode can start a shared process that uses a local socket or a loopback port on Windows.
 
-## MCP
+## Connect an MCP client
 
-在客户端的 stdio 配置中把 command 设为安装后的程序绝对路径，args 设为下例参数，并替换项目路径。直连模式不需要后台监听，标准输入输出用于逐行 JSON-RPC。
+In your client’s stdio configuration, set `command` to the absolute path of the installed executable. Set `args` to the arguments shown below, replacing `$project` with the project path. Direct mode uses newline-delimited JSON-RPC over standard input and output and requires no background watcher.
 
 ```sh
 bloodcodegraph serve --mcp --no-watch -p "$project"
 ```
 
-初始化后调用 `bloodcodegraph_search`，参数为 `{"query":"delivery_probe"}`。可用 `BLOODCODEGRAPH_MCP_TOOLS=search,node` 限定工具。CLI 的 install 和 uninstall 管理 Codex、Cursor、opencode 配置，会写入用户或项目设置。手工配置时无需运行这两个命令。
+After initialization, call `bloodcodegraph_search` with `{"query":"delivery_probe"}`. To expose only the search and node tools, set `BLOODCODEGRAPH_MCP_TOOLS=search,node`.
 
-## 卸载
+The CLI’s `install` and `uninstall` commands manage MCP configuration for Codex, Cursor, and opencode. They modify user or project settings. Skip both commands if you configure your client manually.
 
-先停止客户端及相关服务，移除自己添加的 MCP 条目和 PATH 设置。若需要删除示例索引，核对项目路径后执行 `bloodcodegraph uninit -f -p "$project"`。卸载程序本身只需删除上面创建的专用目录，其他项目的索引独立保留。没有在线发布或升级源。
+## Uninstall
 
-## 从源码离线构建
+Stop the clients and related services, then remove the MCP entries and `PATH` changes you added. To delete the example index, verify the project path before running `bloodcodegraph uninit -f -p "$project"`.
 
-以下路径相对源码根。准备 Blood 0.0.23 和随附 std-store、Clang 16+、系统开发头、cc、ar、tar。将 BLOOD 设为编译器绝对路径。准备阶段需要读取依赖、写入工作区和临时目录，并执行本机探测程序。
+To remove the program, delete the dedicated installation directory you created above. Other projects retain their indexes. There is no online distribution or update channel.
 
-1. 按 [Blood 包恢复](docs/dependencies.md) 将锁定 tar 放入 target，执行其中的“空缓存自举”。缺少 pkg 时直接运行工作区命令会装载失败。
-2. 将 [SQLite 归档](docs/sqlite.md) libsqlite3-sys-0.35.0.crate 放入 target。缺省位置没有文件时会尝试联网，离线时可显式指定 BLOODCODEGRAPH_SQLITE_ARCHIVE。
-3. 联网时运行 `git -c core.autocrlf=false submodule update --init`，检出 `vendor/` 下的 7 个语法仓库。准备 Node.js 18+ 和 Tree-sitter CLI 0.25.10，按[语法输入](docs/grammars.md)准备注册表包及 Nix 源码。默认从本仓库子模块生成语法，无需 RustCodeGraph。已有校验过的预生成缓存时，可按[原生构建](docs/native-build.md)指定缓存路径。
+## Build from source offline
+
+All paths are relative to the repository root. Install Blood 0.0.23 with its bundled `std-store`, Clang 16 or later, system development headers, `cc`, `ar`, and `tar`. Set `BLOOD` to the compiler’s absolute path. The preparation steps read dependencies, write to the workspace and temporary directory, and run native probes.
+
+Prepare the inputs before going offline. The linked build guides are in Chinese.
+
+1. Follow the [Blood package restoration guide](docs/dependencies.md) to place the pinned tar archive in `target/` and run the cold-cache bootstrap step (空缓存自举). Workspace commands fail to load if `pkg/` is missing.
+2. Place the [SQLite archive](docs/sqlite.md) `libsqlite3-sys-0.35.0.crate` in `target/`. If the file is missing from the default location, the preparation tool attempts a download. Set `BLOODCODEGRAPH_SQLITE_ARCHIVE` to an explicit local path for offline use.
+3. While online, run `git -c core.autocrlf=false submodule update --init` to check out the seven grammar repositories under `vendor/`. Install Node.js 18 or later and Tree-sitter CLI 0.25.10. Follow the [grammar input guide](docs/grammars.md) to prepare the registry packages and Nix sources. By default, the build generates grammars from this repository’s submodules without requiring RustCodeGraph. If you have a verified cache of generated grammars, see the [native build guide](docs/native-build.md) for how to specify its path.
 
 ```sh
 (
@@ -70,14 +82,16 @@ bloodcodegraph serve --mcp --no-watch -p "$project"
 )
 ```
 
-dist 只打包本机可执行文件、文档和许可证，拒绝覆盖 target/dist。重复构建前移走旧制品。缺少 target/grammar-notices.txt 时重新执行 grammars。版本见 src/main.blood。许可缺项见 [第三方声明](THIRD-PARTY-NOTICES.md)。
+The `dist` command packages only the native executable, documentation, and licenses. It refuses to overwrite `target/dist`. Move the previous bundle before rebuilding. If `target/grammar-notices.txt` is missing, rerun the `grammars` step. See `src/main.blood` for the version and the [third-party notices](THIRD-PARTY-NOTICES.md) for gaps in license documentation.
 
-## 平台范围
+## Platform coverage
 
-| 平台 | 本地验证范围 |
+| Platform | Local verification |
 | --- | --- |
-| macOS arm64 | 原生构建、Unix 长路径回退及端点清理 |
-| Linux | 尚无本次原生运行记录 |
-| Windows | 尚未实测。Blood 支持为实验状态，SQLite 探测与目录交换仍有限制。程序名使用 bloodcodegraph.exe，端口占用需在 Windows 验证 |
+| macOS arm64 | Native build, Unix socket fallback for long paths, and endpoint cleanup |
+| Linux | No native run recorded for this version |
+| Windows | Untested. Blood support is experimental. SQLite probing and directory swaps still have limitations. Use `bloodcodegraph.exe`. Port conflicts still need testing on Windows. |
 
-手动 CI 使用带 blood-0.0.23 标签的自托管原生运行器。仅运行可信分支，预装 Bash、Blood 和上述工具，设置 `BCG_INPUTS`（含两个归档的绝对目录）。运行器需提供 CLI 及注册表和 Nix 输入。CI 直接检出子模块并从源码重建，忽略外部 vendor 和语法缓存路径。检查不上传制品。差分范围见 [对照记录](docs/parity.md)。
+Manual CI uses self-hosted native runners labeled `blood-0.0.23`. Run it only on trusted branches. Preinstall Bash, Blood, and the tools listed above. Set `BCG_INPUTS` to the absolute path of the directory containing both archives. The runner must also provide the Tree-sitter CLI, registry packages, and Nix inputs.
+
+CI checks out the submodules and rebuilds from source, ignoring external vendor and grammar cache paths. It does not upload artifacts. See the [parity report](docs/parity.md) for the scope of differential testing.
