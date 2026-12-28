@@ -1,0 +1,141 @@
+namespace bloodcodegraph.project
+
+priv fn failed_write(root: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let .Held(owner) = acquire_project_lock(root, "") else { return }
+    defer release_project_lock(owner)
+    fail std.sys.io(.Invalid, root)
+}
+
+test "independent acquisitions exclude each other and errors release ownership" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        assert (try failed_write(root)).is_err()
+        let .Held(owner) = acquire_project_lock(root, "") else { assert false; return }
+        let path = "$root/.bloodcodegraph/bloodcodegraph.lock"
+        let pid = std.sys.Process.pid()
+        assert std.sys.Fs.read_text(path)? == "$pid"
+        std.sys.Fs.set_times(path, .Omit, .At(std.time.Timestamp { ns: 1 }))?
+        assert acquire_project_lock(root, "") is .Busy
+        assert std.sys.Fs.read_text(path)? == "$pid"
+        assert unlock_project(root, "") is .Removed
+        let .Held(next) = acquire_project_lock(root, "") else { assert false; return }
+        release_project_lock(owner)
+        assert std.sys.Fs.exists(path)?
+        release_project_lock(next)
+        assert unlock_project(root, "") is .Missing
+    }
+}
+
+test "dead PID and expired incomplete records can be reclaimed" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let path = "$root/.custom/bloodcodegraph.lock"
+        std.sys.Fs.make_dir_all("$root/.custom")?
+        std.sys.write_text("$root/sentinel", "keep")?
+        for text in ["2147483647", ""] {
+            std.sys.write_text(path, text)?
+            if text.is_empty() {
+                assert acquire_project_lock(root, ".custom") is .Busy
+                std.sys.Fs.set_times(path, .Omit, .At(std.time.Timestamp { ns: 1 }))?
+            }
+            let .Held(owner) = acquire_project_lock(root, ".custom") else { assert false; return }
+            assert std.sys.Fs.read_text(path)? == "${std.sys.Process.pid()}"
+            release_project_lock(owner)
+            assert !std.sys.Fs.exists(path)?
+        }
+        assert std.sys.Fs.read_text("$root/sentinel")? == "keep"
+    }
+}
+
+test "unreadable bytes and replacement owners survive automatic cleanup" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let path = "$root/.custom/bloodcodegraph.lock"
+        let .Held(owner) = acquire_project_lock(root, ".custom") else { assert false; return }
+        std.sys.write_text(path, "1")?
+        release_project_lock(owner)
+        assert std.sys.Fs.read_text(path)? == "1"
+        std.sys.Fs.write(path, [255])?
+        std.sys.Fs.set_times(path, .Omit, .At(std.time.Timestamp { ns: 1 }))?
+        assert acquire_project_lock(root, ".custom") is .Busy
+        assert std.sys.Fs.read(path)? == [255]
+        assert unlock_project(root, ".custom") is .Removed
+        assert unlock_project(root, ".custom") is .Missing
+    }
+}
+
+test "lock and private directory links cannot redirect cleanup" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.path.resolve(tmp.path())?
+        let root = "$base/project"
+        let dir = "$root/.custom"
+        let target = "$base/bloodcodegraph.lock"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(target, "2147483647")?
+        std.sys.Fs.symlink(target, "$dir/bloodcodegraph.lock")?
+        assert acquire_project_lock(root, ".custom") is .Unsafe
+        assert std.sys.Fs.stat("$dir/bloodcodegraph.lock")?.kind is .Symlink
+        assert unlock_project(root, ".custom") is .Removed
+        assert uninit_project(root, ".custom", true) is .Removed
+        std.sys.Fs.symlink(base, dir)?
+        assert acquire_project_lock(root, ".custom") is .Unsafe
+        assert unlock_project(root, ".custom") is .Denied
+        assert uninit_project(root, ".custom", true) is .Removed
+        assert !std.sys.Fs.exists(dir)?
+        assert std.sys.Fs.read_text(target)? == "2147483647"
+    }
+}
+
+test "forced uninit removes only the configured child and is idempotent" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        let dir = "$root/.custom"
+        std.sys.Fs.make_dir_all("$dir/nested")?
+        std.sys.Fs.make_dir_all("$root/.bloodcodegraph")?
+        std.sys.write_text("$root/.bloodcodegraph/sentinel", "keep")?
+        std.sys.Fs.symlink("$root/.bloodcodegraph", "$dir/nested/out")?
+        std.sys.write_text("$dir/bloodcodegraph.db", "data")?
+        assert uninit_project(root, ".custom", false) is .Denied
+        assert std.sys.Fs.read_text("$dir/bloodcodegraph.db")? == "data"
+        assert uninit_project(root, ".custom", true) is .Removed
+        assert uninit_project(root, ".custom", true) is .Missing
+        assert std.sys.Fs.read_text("$root/.bloodcodegraph/sentinel")? == "keep"
+    }
+}
+
+test "two concurrent writers have exactly one winner even during stale recovery" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("$root/.custom")?
+        for stale in [false, true] {
+            if stale { std.sys.write_text("$root/.custom/bloodcodegraph.lock", "2147483647")? }
+            let (first, second) = scope {
+                let worker = fork { acquire_project_lock(root, ".custom") }
+                let local = acquire_project_lock(root, ".custom")
+                (local, std.tasks.Task.join(move worker))
+            }
+            let .Ok(other) = second else { assert false; return }
+            if first is .Held(owner) {
+                assert other is .Busy
+                release_project_lock(owner)
+            } else {
+                assert first is .Busy
+                let .Held(owner) = other else { assert false; return }
+                release_project_lock(owner)
+            }
+            assert !std.sys.Fs.exists("$root/.custom/bloodcodegraph.lock")?
+        }
+    }
+}
