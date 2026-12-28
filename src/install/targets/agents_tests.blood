@@ -1,0 +1,139 @@
+namespace bloodcodegraph.install
+
+test "agent global overrides expand home and relative paths while local ignores them" {
+    for id in [TargetId.Kimi, TargetId.Qoder, TargetId.Pi, TargetId.Qwen] {
+        let file = if id == .Kimi || id == .Pi { "mcp.json" } else { "settings.json" }
+        let dir = match id { .Kimi => ".kimi-code", .Pi => ".pi", .Qoder => ".qoder", _ => ".qwen" }
+        let global = if id == .Pi { ".pi/agent" } else { dir.clone() }
+        let local = if id == .Qoder { "settings.local.json" } else { file.clone() }
+        assert agent_target(id, .Global, "/h", "/p", " ")?.describe_paths()[0] == "/h/$global/$file"
+        assert agent_target(id, .Global, "/h", "/p", " ~/cfg ")?.describe_paths()[0] == "/h/cfg/$file"
+        assert agent_target(id, .Global, "/h", "/p", "cfg")?.describe_paths()[0] == "/p/cfg/$file"
+        assert agent_target(id, .Global, "/h", "/p", "/cfg")?.describe_paths()[0] == "/cfg/$file"
+        assert agent_target(id, .Local, "/h", "/p", "/cfg")?.describe_paths()[0] == "/p/$dir/$local"
+    }
+}
+
+test "agent targets detect missing directories install once and clean empty wrappers" {
+    provide { std.sys.Host } {
+        for id in [TargetId.Kimi, TargetId.Qoder, TargetId.Pi, TargetId.Qwen] {
+            for loc in [Location.Local, Location.Global] {
+                let tmp = std.r#test.TempDir.new()?
+                defer std.r#test.TempDir.close_quiet(move tmp)
+                let t = agent_target(id, loc, "${tmp.path()}/home", "${tmp.path()}/project", "")?
+                let path = t.describe_paths()[0].clone()
+                let d = t.detect()?
+                assert !d.installed && !d.already_configured && d.config_path == .Some(path.clone())
+                assert t.uninstall()?.files[0].action == .NotFound
+                assert !std.sys.Fs.exists(std.path.parent(path) ?? "")?
+                let result = t.install(InstallOptions {})?
+                assert result.files[0].action == .Created && result.files[0].path == path
+                let notes = std.json.encode(result.notes)
+                if id != .Qwen {
+                    assert notes.contains("trusted") == (loc == .Local)
+                    assert notes.contains(match id { .Pi => "/reload", .Kimi => "new Kimi", _ => "Qoder CLI" })
+                }
+                let before = std.sys.Fs.read_text(path)?
+                let entry = parse_jsonc(before)?.get("mcpServers")?.get(SERVER_KEY)?
+                assert entry.get("command")?.encode() == "\"bloodcodegraph\""
+                assert entry.get("args")?.encode() == r#"["serve","--mcp"]"#
+                assert (try entry.get("type")).is_err()
+                if id == .Pi { assert entry.get("exposure")?.encode() == "\"direct\"" }
+                else { assert (try entry.get("exposure")).is_err() }
+                assert before.contains("mcp__bloodcodegraph") == (id == .Qwen)
+                let header = "# Add to $path\n\n"
+                let preview = t.print_config()
+                assert preview.starts_with(header)
+                assert parse_jsonc(preview[header.len()..preview.len()])?.get("mcpServers")?.get(SERVER_KEY)? == entry
+                assert t.detect()?.installed && t.detect()?.already_configured
+                assert t.install(InstallOptions {})?.files[0].action == .Unchanged
+                assert std.sys.Fs.read_text(path)? == before
+                assert t.uninstall()?.files[0].action == .Removed
+                assert parse_jsonc(std.sys.Fs.read_text(path)?)?.encode() == "{}"
+                assert t.detect()?.installed && !t.detect()?.already_configured
+            }
+        }
+    }
+}
+
+test "agent partial repair keeps custom commands comments and third party keys" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        for id in [TargetId.Kimi, TargetId.Qoder, TargetId.Pi, TargetId.Qwen] {
+            let t = agent_target(id, .Local, tmp.path(), tmp.path(), "")?
+            let path = t.describe_paths()[0].clone()
+            let body = r#""mcpServers":{"other":{},"bloodcodegraph":{"command":"custom","disabled":true}},"permissions":{"allow":[/* rule */"user",]}}"#
+            atomic_write_config(path, "{\r\n // keep\r\n$body")?
+            assert t.install(InstallOptions { auto_allow: false })?.files[0].action == .Updated
+            let repaired = std.sys.Fs.read_text(path)?
+            assert !repaired.contains("mcp__bloodcodegraph")
+            let entry = parse_jsonc(repaired)?.get("mcpServers")?.get(SERVER_KEY)?
+            assert entry.get("args")?.encode() == r#"["serve","--mcp"]"#
+            assert repaired.contains(r#""command":"custom","disabled":true"#)
+            if id == .Qwen { assert t.install(InstallOptions {})?.files[0].action == .Updated }
+            let before = std.sys.Fs.read_text(path)?
+            if id == .Qwen {
+                assert parse_jsonc(before)?.get("permissions")?.get("allow")?.encode() == r#"["user","mcp__bloodcodegraph"]"#
+            }
+            assert t.install(InstallOptions {})?.files[0].action == .Unchanged
+            assert std.sys.Fs.read_text(path)? == before
+            assert t.uninstall()?.files[0].action == .Removed
+            let after = std.sys.Fs.read_text(path)?
+            assert after.contains("// keep\r\n") && after.contains("/* rule */") && after.contains(r#""other":{}"#)
+            assert !after.contains("bloodcodegraph") && !after.replace("\r\n", "").contains("\n")
+            assert parse_jsonc(after)?.get("permissions")?.get("allow")?.encode() == r#"["user"]"#
+            assert t.uninstall()?.files[0].action == .NotFound
+            assert std.sys.Fs.read_text(path)? == after
+        }
+    }
+}
+
+test "qwen skips mixed allow lists and removes orphaned duplicate rules" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = agent_target(.Qwen, .Global, tmp.path(), tmp.path(), "")?
+        let path = t.describe_paths()[0].clone()
+        atomic_write_config(path, r#"{"permissions":{"allow":[false,"user"]}}"#)?
+        let _ = t.install(InstallOptions {})?
+        assert !std.sys.Fs.read_text(path)?.contains("mcp__bloodcodegraph")
+        atomic_write_config(path, r#"{"permissions":{"allow":["mcp__bloodcodegraph","u","mcp__bloodcodegraph"],"deny":[]}}"#)?
+        assert t.uninstall()?.files[0].action == .Removed
+        assert std.sys.Fs.read_text(path)? == r#"{"permissions":{"allow":["u"],"deny":[]}}"#
+        assert parse_jsonc(std.sys.Fs.read_text(path)?)?.get("permissions")?.encode() == r#"{"allow":["u"],"deny":[]}"#
+    }
+}
+
+test "invalid agent selection and scope are rejected before writing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = "${tmp.path()}/untouched"
+        assert Location.parse("workspace") is .None
+        assert (try agent_target(.Codex, .Local, root, root, "")).is_err()
+        assert !std.sys.Fs.exists(root)?
+    }
+}
+
+test "agent reinstall respects complete custom entries and refuses malformed JSONC" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        for id in [TargetId.Kimi, TargetId.Qoder, TargetId.Pi, TargetId.Qwen] {
+            let t = agent_target(id, .Global, tmp.path(), tmp.path(), "custom")?
+            let path = t.describe_paths()[0].clone()
+            let original = r#"{/*local*/"mcpServers":{"bloodcodegraph":{"command":"custom","args":[],"exposure":"direct","enabled":false},"rustcodegraph":{"command":"legacy"}}}"#
+            atomic_write_config(path, original)?
+            assert t.install(InstallOptions { auto_allow: false })?.files[0].action == .Unchanged
+            assert std.sys.Fs.read_text(path)? == original
+            assert t.uninstall()?.files[0].action == .Removed
+            assert std.sys.Fs.read_text(path)? == r#"{/*local*/"mcpServers":{"rustcodegraph":{"command":"legacy"}}}"#
+            atomic_write_config(path, "{broken")?
+            assert !t.detect()?.already_configured
+            assert (try t.install(InstallOptions {})).is_err()
+            assert (try t.uninstall()).is_err()
+            assert std.sys.Fs.read_text(path)? == "{broken"
+        }
+    }
+}
