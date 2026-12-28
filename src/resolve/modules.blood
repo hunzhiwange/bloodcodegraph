@@ -1,0 +1,350 @@
+namespace bloodcodegraph.resolve
+
+// A bound miss must not fall through to a project-wide name search.
+// Keep the dependency even when a requested member is unavailable.
+pub struct ModuleResolution {
+    pub bound: bool = true
+    pub file: Option<bloodcodegraph.model.Node> = .None
+    pub symbol: Option<bloodcodegraph.model.Node> = .None
+}
+
+priv fn module_signature(r: UnresolvedRef, mut ctx: ResolutionContext) -> str
+    needs { bloodcodegraph.db.Sqlite, std.sys.Fs } fails { bloodcodegraph.db.SqlError } {
+    for n in ctx.get_nodes_in_file(r.file_path)? {
+        if n.kind == .Import && n.start_line == r.line && n.name == r.reference_name &&
+            n.start_column == r.column { return (n.signature ?? "").clone() }
+    }
+    // Queued references can outlive the import node. A relative require
+    // must still be confined to the caller directory.
+    if r.language == .Ruby && r.line > 0 && ctx.read_file(r.file_path) is .Some(source) {
+        let lines = source.split("\n")
+        if r.line <= lines.len() {
+            let line = lines[r.line - 1].trim()
+            if line.starts_with("require") { return line }
+        }
+    }
+    ""
+}
+
+priv fn module_suffix(path: str, suffix: str) -> bool {
+    path == suffix || path.ends_with("/$suffix")
+}
+
+// Query indexed file nodes by basename once per suffix, never walk the disk.
+priv fn module_file(from: str, suffixes: Vec<str>, exact: bool, mut ctx: ResolutionContext)
+    -> ModuleResolution needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    for suffix in suffixes {
+        if suffix.starts_with("/") || suffix.starts_with("../") || suffix == ".." { continue }
+        let base = std.path.file_name(suffix) ?? continue
+        let best = ModuleResolution {}
+        let score: u64 = 0
+        for n in ctx.get_nodes_by_name(base)? {
+            if n.kind != .File || !module_suffix(n.file_path, suffix) || (exact && n.file_path != suffix) { continue }
+            let common: u64 = 0
+            while common < from.len() && common < n.file_path.len() && from.byte(common) == n.file_path.byte(common) {
+                common += 1
+            }
+            if best.file is .None || common > score {
+                best.file = .Some(n.clone())
+                score = common
+            }
+        }
+        if best.file is .Some(f) && f.file_path != from { return best }
+    }
+    ModuleResolution {}
+}
+
+priv fn relative_module(from: str, name: str) -> str {
+    let dir = std.path.parent(from) ?? ""
+    std.path.normalize(if dir.is_empty() { name.clone() } else { "$dir/$name" })
+}
+
+priv fn visible_module_node(n: bloodcodegraph.model.Node) -> bool {
+    // Native extractors for these languages do not set the JS export flag.
+    n.visibility != .Some(.Private) && n.visibility != .Some(.Protected) &&
+        n.kind != .Import && n.kind != .File && n.kind != .Namespace
+}
+
+priv fn python_file(from: str, spec: str, mut ctx: ResolutionContext)
+    -> ModuleResolution needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    if spec.is_empty() || spec.contains("/") || spec.contains("\\") { return ModuleResolution {} }
+    let dots: u64 = 0
+    while dots < spec.len() && spec.byte(dots) == '.' { dots += 1 }
+    let tail = spec[dots..spec.len()].clone()
+    if tail.contains("..") || tail.ends_with(".") { return ModuleResolution {} }
+    let base = tail.replace(".", "/")
+    if dots > 0 {
+        for i in 1..dots { base = "../$base" }
+        base = relative_module(from, base)
+        if tail.is_empty() {
+            return module_file(from, [std.path.normalize("$base/__init__.py")], true, mut ctx)?
+        }
+    }
+    module_file(from, ["$base.py", "$base/__init__.py"], dots > 0, mut ctx)?
+}
+
+priv fn python_module(r: UnresolvedRef, imports: Vec<ImportMapping>, mut ctx: ResolutionContext)
+    -> ModuleResolution needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let parts = r.reference_name.split(".")
+    for imp in imports {
+        if imp.local_name != parts[0] || imp.local_name.is_empty() { continue }
+        let spec = imp.source.clone()
+        let member = ""
+        if !imp.is_namespace && !imp.is_default {
+            let exported = if imp.exported_name.is_empty() { imp.local_name.clone() } else { imp.exported_name.clone() }
+            if parts.len() > 1 {
+                if !spec.ends_with(".") { spec = "$spec." }
+                spec = "$spec$exported"
+            } else { member = exported.clone() }
+        }
+        if parts.len() > 1 { member = parts[1].clone() }
+        let result = python_file(r.file_path, spec, mut ctx)?
+        if member.is_empty() { return result }
+        if result.file is .Some(f) && !member.starts_with("_") {
+            for n in ctx.get_nodes_in_file(f.file_path)? {
+                if n.name != member || n.language != .Python || !visible_module_node(n) { continue }
+                if n.qualified_name != "${f.name}::$member" && n.qualified_name != member { continue }
+                match n.kind {
+                    .Class | .Function | .Variable | .Constant => {
+                        result.symbol = .Some(n.clone())
+                        return result
+                    }
+                    _ => ()
+                }
+            }
+        }
+        if parts.len() == 1 && r.reference_kind == .Imports && !imp.is_namespace && !member.starts_with("_") {
+            if !spec.ends_with(".") { spec = "$spec." }
+            let child = python_file(r.file_path, "$spec$member", mut ctx)?
+            if child.file is .Some(_) { return child }
+        }
+        return result
+    }
+    if r.reference_kind == .Imports { return python_file(r.file_path, r.reference_name, mut ctx)? }
+    ModuleResolution { bound: false }
+}
+
+pub fn is_php_include_path_ref(r: UnresolvedRef) -> bool {
+    r.language == .Php && r.reference_kind == .Imports &&
+        (r.reference_name.contains("/") || r.reference_name.contains("."))
+}
+
+priv fn literal_argument(signature: str, name: str) -> bool {
+    let start = signature.find("(") ?? signature.len()
+    let arg = if start < signature.len() && signature.ends_with(")") {
+        signature[start + 1..signature.len() - 1].trim()
+    } else {
+        let space = signature.find(" ") ?? return false
+        signature[space + 1..signature.len()].trim()
+    }
+    arg == "'$name'" || arg == "\"$name\"" || arg == "[[$name]]"
+}
+
+priv fn script_require(r: UnresolvedRef, signature: str, mut ctx: ResolutionContext)
+    -> ModuleResolution needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let name = r.reference_name.trim()
+    if name.is_empty() || name.starts_with("/") || name.contains("$") || name.contains("#{") ||
+        name.contains("+") || name.contains("(") { return ModuleResolution {} }
+    if !signature.is_empty() && !literal_argument(signature, name) {
+        // The Luau extractor keeps only the last field of a script instance path.
+        if r.language != .Luau || !signature.starts_with("require(script.") ||
+            !signature.ends_with(".$name)") { return ModuleResolution {} }
+        name = signature[15..signature.len() - 1].clone()
+        if name.contains(" ") || name.contains("(") || name.contains("[") { return ModuleResolution {} }
+    }
+    if r.language == .Php {
+        let base = relative_module(r.file_path, name)
+        return module_file(r.file_path, [base.clone(), "$base.php"], true, mut ctx)?
+    }
+    if r.language == .Ruby {
+        if name.starts_with("./") { name = name[2..name.len()].clone() }
+        if name.ends_with(".rb") { name = name[0..name.len() - 3].clone() }
+        let relative = signature.starts_with("require_relative")
+        if relative { name = relative_module(r.file_path, name) }
+        return module_file(r.file_path, ["$name.rb", "$name/init.rb"], relative, mut ctx)?
+    }
+    if name.contains("..") { return ModuleResolution {} }
+    let base = name.replace(".", "/")
+    module_file(r.file_path, ["$base.lua", "$base.luau", "$base/init.lua", "$base/init.luau"], false, mut ctx)?
+}
+
+priv fn kotlin_set(path: str) -> str {
+    let parts = path.split("/")
+    for i in 1..parts.len() {
+        if parts[i - 1] == "src" { return parts[i].clone() }
+    }
+    ""
+}
+
+priv fn kotlin_target(set: str) -> str {
+    for suffix in ["InstrumentedTest", "UnitTest", "DeviceTest", "HostTest", "Main", "Test"] {
+        if set.ends_with(suffix) { return set[0..set.len() - suffix.len()].clone() }
+    }
+    set.clone()
+}
+
+priv fn kotlin_rank(from: str, path: str) -> u64 {
+    let caller = kotlin_set(from)
+    let candidate = kotlin_set(path)
+    if caller.is_empty() {
+        return if candidate.is_empty() || kotlin_target(candidate) == "common" { 1 } else { 0 }
+    }
+    if candidate.is_empty() || (candidate.ends_with("Test") && !caller.ends_with("Test")) { return 0 }
+    if kotlin_target(candidate) == kotlin_target(caller) { return 2 }
+    if kotlin_target(candidate) == "common" { 1 } else { 0 }
+}
+
+priv fn scala_package(mut ctx: ResolutionContext, path: str, pkg: str) -> bool needs { std.sys.Fs } {
+    let source = ctx.read_file(path) ?? return false
+    for line in source.split("\n") {
+        let s = line.trim()
+        if s.starts_with("package ") { return s == "package $pkg" || s == "package $pkg;" }
+    }
+    false
+}
+
+priv fn qualified_module(r: UnresolvedRef, source: str, member: str, mut ctx: ResolutionContext)
+    -> ModuleResolution needs { bloodcodegraph.db.Sqlite, std.sys.Fs } fails { bloodcodegraph.db.SqlError } {
+    let sep = if r.language == .Php { "\\" } else { "." }
+    let dot = std.text.rfind(source, sep) ?? return ModuleResolution {}
+    let pkg = source[0..dot].clone()
+    let name = source[dot + 1..source.len()].clone()
+    if pkg.is_empty() || name.is_empty() || name == "*" { return ModuleResolution {} }
+    let key = "$pkg::$name"
+    let nested = ""
+    let i = std.text.rfind(pkg, ".") ?? 0
+    if r.language != .Php && i > 0 {
+        nested = "${pkg[0..i]}::${pkg[i + 1..pkg.len()]}::$name"
+    }
+    let best = ModuleResolution {}
+    let rank: u64 = 0
+    let distance: u64 = 0
+    let prefer_expect = false
+    let dirs = r.file_path.split("/")
+    for n in ctx.get_nodes_by_name(name)? {
+        if n.file_path == r.file_path || !visible_module_node(n) { continue }
+        if r.language == .Php {
+            if n.language != .Php { continue }
+        } else if n.language != .Java && n.language != .Kotlin && n.language != .Scala { continue }
+        let filename = std.path.file_name(n.file_path) ?? ""
+        if n.qualified_name != key && n.qualified_name != "$filename::$key" &&
+            (nested.is_empty() || (n.qualified_name != nested && n.qualified_name != "$filename::$nested")) {
+            if n.language == .Scala {
+                if n.qualified_name != "$filename::$name" || !scala_package(mut ctx, n.file_path, pkg) { continue }
+            } else if r.language == .Php || r.reference_kind == .Imports { continue }
+            else {
+                // Imported Java static members may be indexed under the owner file.
+                let ext = if r.language == .Kotlin { ".kt" } else { ".java" }
+                let file = source.replace(".", "/")
+                let parent = pkg.replace(".", "/")
+                if n.language != r.language || n.qualified_name.contains("::") ||
+                    (!module_suffix(n.file_path, "$file$ext") && !module_suffix(n.file_path, "$parent$ext")) { continue }
+            }
+        }
+        let platform: u64 = if r.language == .Kotlin { kotlin_rank(r.file_path, n.file_path) } else { 1 }
+        if platform == 0 || platform < rank { continue }
+        let parts = n.file_path.split("/")
+        let shared: u64 = 0
+        while shared + 1 < parts.len() && shared + 1 < dirs.len() && parts[shared] == dirs[shared] { shared += 1 }
+        let expected = if n.decorators is .Some(tags) { tags.contains("expect") } else { false }
+        if platform > rank || shared > distance || (shared == distance && expected && !prefer_expect) {
+            best.symbol = .Some(n.clone())
+            rank = platform
+            distance = shared
+            prefer_expect = expected
+        }
+    }
+    if best.symbol is .Some(n) {
+        let nodes = ctx.get_nodes_in_file(n.file_path)?
+        let owner = n.qualified_name.clone()
+        if !member.is_empty() { best.symbol = .None }
+        for child in nodes {
+            if child.kind == .File { best.file = .Some(child.clone()) }
+            if !member.is_empty() && child.name == member && visible_module_node(child) &&
+                child.qualified_name == "$owner::$member" && best.symbol is .None {
+                best.symbol = .Some(child.clone())
+            }
+        }
+    }
+    best
+}
+
+pub fn resolve_module(r: UnresolvedRef, imports: Vec<ImportMapping>, mut ctx: ResolutionContext)
+    -> ModuleResolution needs { bloodcodegraph.db.Sqlite, std.sys.Fs } fails { bloodcodegraph.db.SqlError } {
+    if r.language == .Python { return python_module(r, imports, mut ctx)? }
+    if r.reference_kind == .Imports {
+        let signature = module_signature(r, mut ctx)?
+        match r.language {
+            .Ruby | .Lua | .Luau => return script_require(r, signature, mut ctx)?,
+            .Php if is_php_include_path_ref(r) => return script_require(r, signature, mut ctx)?,
+            .Java | .Kotlin | .Scala | .Php => {
+                if signature.contains(".*") { return ModuleResolution {} }
+                let source = r.reference_name.clone()
+                if r.language == .Scala && signature.starts_with("import ") {
+                    source = signature[7..signature.len()].trim()
+                }
+                return qualified_module(r, source, "", mut ctx)?
+            }
+            _ => ()
+        }
+    } else if r.language == .Java || r.language == .Kotlin || r.language == .Scala || r.language == .Php {
+        let parts = r.reference_name.split(".")
+        for imp in imports {
+            if imp.local_name != parts[0] { continue }
+            let member = if parts.len() > 1 { parts[1].clone() } else { "" }
+            return qualified_module(r, imp.source, member, mut ctx)?
+        }
+    }
+    ModuleResolution { bound: false }
+}
+
+// Build once per caller from indexed imports. Only read signatures of actual
+// declarations, so commented examples and strings cannot create bindings.
+pub fn module_imports(nodes: Vec<bloodcodegraph.model.Node>) -> Vec<ImportMapping> {
+    let out: Vec<ImportMapping> = []
+    for n in nodes {
+        if n.kind != .Import { continue }
+        let signature = (n.signature ?? "").trim().replace(";", "")
+        let source = n.name.clone()
+        let is_ns = false
+        let sep = "."
+        match n.language {
+            .Python => {
+                if signature.starts_with("from ") {
+                    let at = signature.find(" import ") ?? continue
+                    let list = signature[at + 8..signature.len()].trim().replace("(", "").replace(")", "")
+                    for item in list.split(",") {
+                        let fields = item.trim().split(" as ")
+                        let exported = fields[0].trim()
+                        if exported.is_empty() || exported == "*" { continue }
+                        out.push(ImportMapping { local_name: fields[fields.len() - 1].trim(),
+                            exported_name: exported.clone(), source: source.clone(), is_namespace: false, is_default: false })
+                    }
+                    continue
+                }
+                is_ns = true
+            }
+            .Scala => {
+                if !signature.starts_with("import ") || signature.contains("{") { continue }
+                source = signature[7..signature.len()].trim()
+            }
+            .Php => {
+                if !signature.starts_with("use ") { continue }
+                sep = "\\"
+            }
+            .Java | .Kotlin => ()
+            _ => continue
+        }
+        if signature.contains(".*") || source.ends_with("._") { continue }
+        let pieces = source.split(sep)
+        let leaf = pieces[pieces.len() - 1].clone()
+        let local = leaf.clone()
+        for item in signature.split(",") {
+            let fields = item.split(" as ")
+            if fields.len() == 2 && fields[0].trim().ends_with(leaf) { local = fields[1].trim() }
+        }
+        out.push(ImportMapping { local_name: local.clone(), exported_name: if is_ns { "*" } else { leaf.clone() },
+            source: source.clone(), is_namespace: is_ns, is_default: false })
+    }
+    move out
+}

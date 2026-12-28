@@ -1,0 +1,176 @@
+namespace bloodcodegraph.resolve
+
+priv fn module_fixture(db: bloodcodegraph.db.Connection, root: str, path: str, source: str)
+    needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { std.sys.IoError, bloodcodegraph.db.SqlError } {
+    std.sys.Fs.make_dir_all("$root/${std.path.parent(path) ?? ""}")?
+    std.sys.write_text("$root/$path", source)?
+    let lang = bloodcodegraph.extract.detect_language(path, .None)
+    let result = bloodcodegraph.extract.extract_native(path, source, lang)
+    assert result.errors.is_empty()
+    for n in result.nodes { db.insert_node(n)? }
+}
+
+priv fn module_ref(path: str, name: str, line: u64) -> UnresolvedRef {
+    UnresolvedRef { language: bloodcodegraph.extract.detect_language(path, .None), file_path: path.clone(),
+        from_node_id: bloodcodegraph.model.file_node_id(path), reference_name: name.clone(),
+        reference_kind: .Imports, line, column: 0 }
+}
+
+test "JVM imports use exact packages across filenames and preserve Scala package evidence" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        module_fixture(db, root, "a/Misc.java", "package lib.api; public class Task {}")?
+        module_fixture(db, root, "app/Main.java", "import lib.api.Tools;\nclass Main {}")?
+        module_fixture(db, root, "lib/api/Tools.java", "package lib.api; public class Tools { public static void run() {} private static void hide() {} }")?
+        module_fixture(db, root, "b/Task.java", "package xlib.api; public class Task {}")?
+        module_fixture(db, root, "lib/Base.scala", "package lib.api\ntrait Base")?
+        module_fixture(db, root, "Main.scala", "import lib.api.Base\nobject Main {}")?
+        let ctx = ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let imports = module_imports(ctx.get_nodes_in_file("app/Main.java")?)
+        let call = module_ref("app/Main.java", "Tools.run", 2)
+        call.reference_kind = .Calls
+        assert resolve_module(call, imports, mut ctx)?.symbol is .Some(n) && n.qualified_name == "Tools.java::lib.api::Tools::run"
+        let static_import = module_ref("app/Main.java", "lib.api.Tools.run", 3)
+        assert resolve_module(static_import, [], mut ctx)?.symbol is .Some(n) && n.name == "run"
+        call.reference_name = "Tools.hide"
+        let hidden = resolve_module(call, imports, mut ctx)?
+        assert hidden.bound && hidden.symbol is .None && hidden.file is .Some(f) && f.file_path == "lib/api/Tools.java"
+        call.reference_name = "Tool.run"
+        assert !resolve_module(call, imports, mut ctx)?.bound
+        let hit = resolve_module(module_ref("Main.kt", "lib.api.Task", 1), [], mut ctx)?
+        assert hit.symbol is .Some(n) && n.file_path == "a/Misc.java" && n.name == "Task"
+        assert resolve_module(module_ref("Main.java", "api.Task", 1), [], mut ctx)?.symbol is .None
+        assert resolve_module(module_ref("Main.kt", "lib.api.*", 1), [], mut ctx)?.symbol is .None
+        assert resolve_module(module_ref("Main.scala", "Base", 1), [], mut ctx)?.symbol is .Some(n) && n.file_path == "lib/Base.scala"
+        assert resolve_module(module_ref("Main.scala", "api.Base", 2), [], mut ctx)?.symbol is .None
+    }
+}
+
+test "Kotlin source sets exclude foreign platforms and test declarations" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        module_fixture(db, root, "src/commonMain/A.kt", "package demo\nclass Api")?
+        module_fixture(db, root, "src/iosMain/B.kt", "package demo\nclass Api")?
+        module_fixture(db, root, "src/iosTest/C.kt", "package demo\nclass OnlyTest")?
+        let ctx = ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let ios = resolve_module(module_ref("src/iosMain/App.kt", "demo.Api", 1), [], mut ctx)?
+        assert ios.symbol is .Some(n) && n.file_path == "src/iosMain/B.kt"
+        let android = resolve_module(module_ref("src/androidMain/App.kt", "demo.Api", 1), [], mut ctx)?
+        assert android.symbol is .Some(n) && n.file_path == "src/commonMain/A.kt"
+        assert resolve_module(module_ref("src/iosMain/App.kt", "demo.OnlyTest", 1), [], mut ctx)?.symbol is .None
+    }
+}
+
+test "Python packages retain file edges on private and nested member misses" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        module_fixture(db, root, "src/pkg/__init__.py", "def run():\n    def inner(): pass\ndef _secret(): pass\n")?
+        module_fixture(db, root, "src/notpkg/__init__.py", "def missing(): pass\n")?
+        module_fixture(db, root, "src/main.py", "import pkg as p\nfrom pkg import mod as m")?
+        module_fixture(db, root, "src/pkg/mod.py", "class Value: pass\n")?
+        let ctx = ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let imports = module_imports(ctx.get_nodes_in_file("src/main.py")?)
+        assert imports.len() == 2
+        let value = module_ref("src/main.py", "m.Value", 3)
+        value.reference_kind = .Calls
+        assert resolve_module(value, imports, mut ctx)?.symbol is .Some(n) && n.file_path == "src/pkg/mod.py"
+        let r = module_ref("src/main.py", "p.run", 1)
+        r.reference_kind = .Calls
+        assert resolve_module(r, imports, mut ctx)?.symbol is .Some(n) && n.qualified_name == "__init__.py::run"
+        for name in ["inner", "_secret", "missing"] {
+            r.reference_name = "p.$name"
+            let miss = resolve_module(r, imports, mut ctx)?
+            assert miss.bound && miss.symbol is .None && miss.file is .Some(f) && f.file_path == "src/pkg/__init__.py"
+        }
+        assert resolve_module(module_ref("src/pkg/use.py", ".mod", 1), [], mut ctx)?.file is .Some(f) && f.file_path == "src/pkg/mod.py"
+        assert resolve_module(module_ref("main.py", "kg.mod", 1), [], mut ctx)?.file is .None
+        assert resolve_module(module_ref("src/pkg/mod.py", "pkg.mod", 1), [], mut ctx)?.file is .None
+    }
+}
+
+test "PHP includes stay relative and namespace imports require exact declarations" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        module_fixture(db, root, "app/main.php", "<?php use Core\\User as Account;\nrequire_once('lib/boot');")?
+        module_fixture(db, root, "app/lib/boot.php", "<?php namespace Core; class User {}")?
+        module_fixture(db, root, "lib/boot.php", "<?php namespace NotCore; class User {}")?
+        let ctx = ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let alias = module_ref("app/main.php", "Account", 3)
+        alias.reference_kind = .Calls
+        let imports = module_imports(ctx.get_nodes_in_file("app/main.php")?)
+        assert resolve_module(alias, imports, mut ctx)?.symbol is .Some(n) && n.name == "User"
+        let hit = resolve_module(module_ref("app/main.php", "lib/boot", 2), [], mut ctx)?
+        assert hit.file is .Some(f) && f.file_path == "app/lib/boot.php" && hit.symbol is .None
+        assert resolve_module(module_ref("app/main.php", "Core\\User", 1), [], mut ctx)?.symbol is .Some(n) && n.file_path == "app/lib/boot.php"
+        assert resolve_module(module_ref("app/main.php", "ore\\User", 1), [], mut ctx)?.symbol is .None
+        assert resolve_module(module_ref("app/main.php", "lib/boot.php", 3), [], mut ctx)?.file is .Some(f) && f.file_path == "app/lib/boot.php"
+        assert resolve_module(module_ref("other/main.php", "lib/boot.php", 1), [], mut ctx)?.file is .None
+        assert resolve_module(module_ref("app/main.php", "../../lib/boot.php", 1), [], mut ctx)?.file is .None
+    }
+}
+
+test "Ruby relative requires never fall through to a different load directory" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        module_fixture(db, root, "app/use.rb", "require_relative 'boot'\nrequire 'boot'\nrequire_relative 'local'")?
+        module_fixture(db, root, "lib/boot.rb", "class Boot; end")?
+        std.sys.write_text("$root/app/plain.rb", "require_relative 'boot'")?
+        module_fixture(db, root, "app/local/init.rb", "class Local; end")?
+        let ctx = ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        assert resolve_module(module_ref("app/plain.rb", "boot", 1), [], mut ctx)?.file is .None
+        assert resolve_module(module_ref("app/use.rb", "boot", 1), [], mut ctx)?.file is .None
+        assert resolve_module(module_ref("app/use.rb", "boot", 2), [], mut ctx)?.file is .Some(f) && f.file_path == "lib/boot.rb"
+        assert resolve_module(module_ref("app/use.rb", "local", 3), [], mut ctx)?.file is .Some(f) && f.file_path == "app/local/init.rb"
+        assert resolve_module(module_ref("app/use.rb", "oot", 4), [], mut ctx)?.file is .None
+    }
+}
+
+test "Lua and Luau resolve static names only and rank exact path segments" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        module_fixture(db, root, "lua/app/config.lua", "return {}")?
+        module_fixture(db, root, "other/app/config.lua", "return {}")?
+        module_fixture(db, root, "src/helper.luau", "return {}")?
+        module_fixture(db, root, "src/Util/helper.luau", "return {}")?
+        module_fixture(db, root, "src/init.luau", "local h = require(script.Util.helper)")?
+        module_fixture(db, root, "lua/main.lua", "require('app.config')\nrequire('app.config' .. suffix)")?
+        let ctx = ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        assert resolve_module(module_ref("lua/main.lua", "app.config", 1), [], mut ctx)?.file is .Some(f) && f.file_path == "lua/app/config.lua"
+        let instance = module_ref("src/init.luau", "helper", 1)
+        instance.column = 10
+        assert resolve_module(instance, [], mut ctx)?.file is .Some(f) && f.file_path == "src/Util/helper.luau"
+        assert resolve_module(module_ref("lua/main.lua", "app.config", 2), [], mut ctx)?.file is .None
+        assert resolve_module(module_ref("lua/main.lua", "pp.config", 3), [], mut ctx)?.file is .None
+    }
+}
