@@ -1,0 +1,107 @@
+namespace bloodcodegraph.extract
+
+priv fn rust_sample(source: str, owners: Vec<u64>) -> bloodcodegraph.model.ExtractionResult
+    needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    let r = extract_rust("demo.rs", source)
+    let again = extract_rust("demo.rs", source)
+    r.duration_ms = 0
+    again.duration_ms = 0
+    assert std.json.encode(r) == std.json.encode(again)
+    assert r.errors.is_empty() && r.nodes.len() == owners.len() + 1
+    assert r.nodes[0].kind == .File && r.nodes[0].language == .Rust
+    assert r.edges.len() == owners.len()
+    for i in 0..owners.len() {
+        assert r.edges[i].kind == .Contains && r.edges[i].source == r.nodes[owners[i]].id
+        assert r.edges[i].target == r.nodes[i + 1].id
+    }
+    r
+}
+
+test "Rust nested modules and same-name impl functions preserve qualified calls" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let source = "mod outer { mod inner { pub struct A;\nimpl A { fn get(&self) -> Self { Self::new() } } } }\nstruct B;\nimpl B { fn get(&self) { self.read(); A::get(); } }\nmod external;"
+        let r = rust_sample(source, [0, 0, 0, 0])
+        assert r.nodes[1].kind == .Struct && r.nodes[1].qualified_name == "demo.rs::A"
+        assert r.nodes[1].visibility == .Some(.Public)
+        assert r.nodes[2].kind == .Function && r.nodes[2].qualified_name == "demo.rs::get"
+        assert r.nodes[2].return_type == .Some("self") && r.nodes[2].start_column == 9
+        assert r.nodes[4].qualified_name == r.nodes[2].qualified_name && r.nodes[4].id != r.nodes[2].id
+        expect_ref(r, 2, .Calls, "Self::new", 2, 33)
+        expect_ref(r, 4, .Calls, "self.read", 4, 25)
+        expect_ref(r, 4, .Calls, "A::get", 4, 38)
+        for item in r.unresolved_references {
+            assert item.reference_kind != .Implements
+            if item.reference_kind == .Calls { assert item.reference_name != "get" && item.reference_name != "read" }
+        }
+    }
+}
+
+test "Rust trait bounds and implementations attach to the declared owners" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let source = "pub trait Cache: Display + Read<Key> {\n    fn get(&self) -> Option<Value>;\n}\nstruct Store<T>(T);\nimpl<T> Cache for Store<T> {\n    fn get(&self) -> Option<Value> { None }\n}\nimpl Cache for Missing {}"
+        let r = rust_sample(source, [0, 1, 0, 0])
+        assert r.nodes[1].kind == .Trait && r.nodes[1].end_line == 3
+        assert r.nodes[2].kind == .Method && r.nodes[2].qualified_name == "demo.rs::Cache::get"
+        assert r.nodes[2].signature == .Some("(&self) -> Option<Value>")
+        assert r.nodes[2].start_line == 2 && r.nodes[2].start_column == 4 && r.nodes[2].end_column == 35
+        assert r.nodes[4].return_type == .Some("Option")
+        expect_ref(r, 1, .Extends, "Display", 1, 17)
+        expect_ref(r, 1, .Extends, "Read", 1, 27)
+        expect_ref(r, 3, .Implements, "Cache", 5, 8)
+        expect_ref(r, 2, .TypeOf, "Value", 2, 28)
+        assert r.unresolved_references.len() == 10
+    }
+}
+
+test "Rust grouped use expands original leaf paths and ignores unsupported roots" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let source = "pub use crate::io::{read, sub::{write as emit, *}};\nuse api::*;\nuse api::run as start;"
+        let r = rust_sample(source, [0])
+        assert r.nodes[1].kind == .Import && r.nodes[1].qualified_name == "demo.rs::crate"
+        assert r.nodes[1].visibility == .Some(.Public)
+        assert r.nodes[1].signature == .Some("pub use crate::io::{read, sub::{write as emit, *}};")
+        assert r.unresolved_references.len() == 3
+        expect_ref(r, 0, .Imports, "crate", 1, 0)
+        expect_ref(r, 0, .Imports, "crate::io::read", 1, 20)
+        expect_ref(r, 0, .Imports, "crate::io::sub::write", 1, 32)
+    }
+}
+
+test "Rust returns preserve signatures and discard non-nominal targets" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let source = "pub(crate) fn data() -> &mut api::Map<Key, Vec<V>> { fetch() }\nfn count() -> u32 { 0 }\nfn tuple() -> (A, B) { pair() }\nfn unit() -> () {}"
+        let r = rust_sample(source, [0, 0, 0, 0])
+        assert r.nodes[1].visibility == .Some(.Public) && r.nodes[1].return_type == .Some("Map")
+        assert r.nodes[1].signature == .Some("() -> &mut api::Map<Key, Vec<V>>")
+        for i in 2..5 {
+            assert r.nodes[i].return_type is .None && r.nodes[i].visibility == .Some(.Private)
+        }
+        expect_ref(r, 1, .Calls, "fetch", 1, 53)
+        for item in r.unresolved_references { assert item.reference_kind != .Returns }
+    }
+}
+
+test "Rust variants and aliases retain scope while local bindings only contribute calls" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let source = "enum Color { Red, Other(Value) }\ntype Colors = Vec<Color>;\nconst LIMIT: usize = 1;\nstatic SIZE: usize = 2;\nfn run() { let local = build(); }"
+        let r = rust_sample(source, [0, 1, 1, 0, 0, 0, 0])
+        assert r.nodes[1].kind == .Enum && r.nodes[2].kind == .EnumMember
+        assert r.nodes[3].qualified_name == "demo.rs::Color::Other"
+        assert r.nodes[4].kind == .TypeAlias && r.nodes[5].kind == .Constant && r.nodes[6].kind == .Constant
+        expect_ref(r, 4, .TypeOf, "Color", 2, 18)
+        expect_ref(r, 7, .Calls, "build", 5, 23)
+        assert r.unresolved_references.len() == 6
+    }
+}
+
+test "Rust inherent constructors instantiate structs without inventing trait relations" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let source = "pub struct Counter { count: u32 }\nimpl Counter {\n    pub fn new() -> Counter { Counter { count: 0 } }\n    fn increment(&mut self) { self.count += 1; }\n}"
+        let r = rust_sample(source, [0, 0, 0])
+        assert r.nodes[2].qualified_name == "demo.rs::new" && r.nodes[2].return_type == .Some("Counter")
+        assert r.nodes[3].signature == .Some("(&mut self)")
+        expect_ref(r, 2, .Instantiates, "Counter", 3, 30)
+        assert r.unresolved_references.len() == 5
+        for item in r.unresolved_references { assert item.reference_kind != .Implements }
+    }
+}

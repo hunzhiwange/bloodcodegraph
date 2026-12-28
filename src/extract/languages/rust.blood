@@ -1,0 +1,191 @@
+namespace bloodcodegraph.extract
+
+pub fn extract_rust(path: str, source: str) -> bloodcodegraph.model.ExtractionResult
+    needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    extract_with_hook(path, source, .Rust, LanguageExtractor {}) { ctx, tree, node, kind =>
+        let owner = ctx.result.nodes[ctx.owner()].kind
+        let local = owner == .Function || owner == .Method
+        match kind {
+            // In 2.9.13 mod_item is transparent. Ancestor stubs have no
+            // children, so get_receiver_type cannot see impl type identifiers.
+            "mod_item" => .Only("body"),
+            "impl_item" => {
+                rust_impl(mut ctx, tree, node)
+                .Only("body")
+            },
+            "use_declaration" => {
+                if !local { rust_use(mut ctx, tree, node) }
+                .Skip
+            },
+            "function_item" | "function_signature_item" =>
+                rust_item(mut ctx, tree, node, if owner == .Trait { .Method } else { .Function }),
+            "trait_item" => rust_item(mut ctx, tree, node, .Trait),
+            "struct_item" => rust_item(mut ctx, tree, node, .Struct),
+            "enum_item" => rust_item(mut ctx, tree, node, .Enum),
+            "enum_variant" if owner == .Enum => rust_item(mut ctx, tree, node, .EnumMember),
+            "type_item" if !local => rust_item(mut ctx, tree, node, .TypeAlias),
+            "static_item" | "const_item" if !local => rust_item(mut ctx, tree, node, .Constant),
+            "let_declaration" if !local => rust_item(mut ctx, tree, node, .Variable),
+            // Function annotations already include all body type identifiers.
+            "type_identifier" | "field_identifier" => .Skip,
+            _ => .Delegate
+        }
+    }
+}
+
+priv fn rust_visibility(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    -> bloodcodegraph.model.Visibility needs { bloodcodegraph.syntax.TreeSitter } {
+    for i in 0..tree.named_child_count(node) {
+        let .Some(child) = tree.named_child(node, i) else { continue }
+        if tree.kind(child) == "visibility_modifier" && tree.text(child).contains("pub") { return .Public }
+    }
+    .Private
+}
+
+priv fn rust_use(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    for i in 0..tree.named_child_count(node) {
+        let .Some(arg) = tree.named_child(node, i) else { continue }
+        match tree.kind(arg) {
+            "scoped_use_list" | "scoped_identifier" | "use_list" | "identifier" => (),
+            _ => continue
+        }
+        let root = tree.named_child(arg, 0) ?? arg
+        while tree.kind(root) == "scoped_identifier" {
+            let .Some(first) = tree.named_child(root, 0) else { break }
+            root = first
+        }
+        let index = ctx.result.nodes.len()
+        collect_import(mut ctx, tree, node, tree.text(root), false)
+        if index < ctx.result.nodes.len() {
+            ctx.result.nodes[index].visibility = .Some(rust_visibility(tree, node))
+        }
+        return
+    }
+}
+
+priv fn rust_impl(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(contract) = tree.field(node, "trait") else { return }
+    let .Some(target) = tree.field(node, "type") else { return }
+    for part in [contract, target] {
+        match tree.kind(part) {
+            "generic_type" | "type_identifier" | "scoped_type_identifier" => (),
+            _ => return
+        }
+    }
+    let name = ref_simple_name(tree.text(target))
+    let base = ref_simple_name(tree.text(contract))
+    if name.is_empty() || base.is_empty() { return }
+    for i in 0..ctx.result.nodes.len() {
+        if ctx.result.nodes[i].name == name {
+            // The impl body stays in its lexical scope.
+            let depth = ctx.depth()
+            ctx.push_scope(i)
+            ctx.pending(tree, contract, base, .Implements)
+            ctx.scopes.truncate(depth)
+            return
+        }
+    }
+}
+
+priv fn rust_bounds(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(bounds) = tree.field(node, "bounds") else { return }
+    for i in 0..tree.named_child_count(bounds) {
+        let .Some(bound) = tree.named_child(bounds, i) else { continue }
+        let target = bound
+        if tree.kind(bound) == "higher_ranked_trait_bound" { target = tree.field(bound, "type") ?? bound }
+        if tree.kind(target) == "generic_type" { target = tree.field(target, "type") ?? target }
+        if tree.kind(target) == "type_identifier" { ctx.pending(tree, target, tree.text(target), .Extends) }
+    }
+}
+
+priv fn rust_return(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    -> Option<str> needs { bloodcodegraph.syntax.TreeSitter } {
+    let target = node
+    if tree.kind(node) == "reference_type" {
+        if tree.field(node, "type") is .Some(inner) {
+            match tree.kind(inner) {
+                "type_identifier" | "scoped_type_identifier" | "generic_type" => target = inner,
+                _ => ()
+            }
+        }
+    }
+    match tree.kind(target) {
+        "primitive_type" | "unit_type" | "tuple_type" => return .None,
+        _ => ()
+    }
+    let depth: u64 = 0
+    let raw = ""
+    for c in tree.text(target).chars() {
+        if c == '<' { depth += 1 }
+        else if c == '>' { if depth > 0 { depth -= 1 } }
+        else if depth == 0 { std.text.push_scalar(mut raw, c) }
+    }
+    let parts = raw.split("::")
+    let name = parts[parts.len() - 1].trim()
+    if name.is_empty() { return .None }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') { continue }
+        if i == 0 || c < '0' || c > '9' { return .None }
+    }
+    if name == "Self" { return .Some("self") }
+    .Some(name.clone())
+}
+
+// Match the reference extractor's preorder scan, including the body and
+// nested definitions. The root itself is excluded for bare type aliases.
+priv fn rust_types(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    let stack: Vec<bloodcodegraph.syntax.Node> = [node]
+    while !stack.is_empty() {
+        let current = stack.pop() catch { std.NotFound {} => break }
+        let kind = tree.kind(current)
+        if kind == "identifier" || kind == "type_identifier" {
+            ctx.pending(tree, current, tree.text(current), .TypeOf)
+        }
+        let i = tree.named_child_count(current)
+        while i > 0 {
+            i -= 1
+            if tree.named_child(current, i) is .Some(child) { stack.push(child) }
+        }
+    }
+}
+
+priv fn rust_item(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node, symbol: bloodcodegraph.model.NodeKind)
+    -> Visit needs { bloodcodegraph.syntax.TreeSitter } {
+    let key = if symbol == .Variable { "pattern" } else { "name" }
+    let .Some(part) = tree.field(node, key) else { return .Children }
+    if tree.is_missing(part) || (symbol == .Variable && tree.kind(part) != "identifier") { return .Children }
+    let extra = NodeExtra { visibility: .Some(rust_visibility(tree, node)) }
+    if tree.field(node, "parameters") is .Some(params) {
+        let signature = tree.text(params)
+        if tree.field(node, "return_type") is .Some(ret) {
+            signature.push(" -> ")
+            signature.push(tree.text(ret))
+            extra.return_type = rust_return(tree, ret)
+        }
+        extra.signature = .Some(signature)
+        for i in 0..tree.child_count(node) {
+            if tree.child(node, i) is .Some(child) && tree.kind(child) == "async" { extra.asynchronous = true }
+        }
+    }
+    let .Some(index) = ctx.create_node(tree, node, symbol, tree.text(part), extra) else { return .Children }
+    ctx.push_scope(index)
+    match symbol {
+        .Function | .Method => rust_types(mut ctx, tree, node),
+        .Trait => rust_bounds(mut ctx, tree, node),
+        .Enum => (),
+        .TypeAlias => {
+            if tree.field(node, "type") is .Some(value) && tree.kind(value) != "type_identifier" {
+                rust_types(mut ctx, tree, value)
+            }
+            return .Skip
+        },
+        _ => return .Skip
+    }
+    .Only("body")
+}
