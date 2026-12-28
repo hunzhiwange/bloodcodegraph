@@ -1,0 +1,93 @@
+namespace bloodcodegraph.extract
+
+priv fn pascal_sample(path: str, source: str, owners: Vec<u64>) -> bloodcodegraph.model.ExtractionResult
+    needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    let r = extract_pascal(path, source)
+    let again = extract_pascal(path, source)
+    r.duration_ms = 0
+    again.duration_ms = 0
+    assert std.json.encode(r) == std.json.encode(again)
+    assert r.errors.is_empty() && r.nodes.len() == owners.len() + 1
+    assert r.nodes[0].kind == .File && r.edges.len() == owners.len()
+    for i in 0..owners.len() {
+        assert r.nodes[i + 1].language == .Pascal
+        assert r.edges[i].kind == .Contains && r.edges[i].source == r.nodes[owners[i]].id
+        assert r.edges[i].target == r.nodes[i + 1].id
+    }
+    r
+}
+
+test "Delphi matches qualified bodies before short names and reuses interface declarations" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = pascal_sample("src/UI.pas", "unit UI;\ninterface\nuses Forms, SysUtils;\ntype\n TA = class procedure Run; end;\n TB = class(TBase, IView)\n private FId: Integer;\n published procedure Run;\n property Id: Integer read FId;\n end;\nprocedure Start;\nimplementation\nprocedure tb.RUN;\nbegin\n Button.OnClick := @Clicked;\n Log(ReadId());\nend;\nprocedure Start;\nbegin\n Form.Show;\nend;\nend.", [0,0,0,0,4,0,6,6,6,0])
+        assert r.nodes[1].kind == .Module && r.nodes[1].qualified_name == "UI.pas::UI"
+        assert r.nodes[2].kind == .Import && r.nodes[3].signature == .Some("uses Forms, SysUtils;")
+        assert r.nodes[4].kind == .Class && r.nodes[5].qualified_name == "UI.pas::TA::Run"
+        assert r.nodes[6].start_line == 6 && r.nodes[6].end_line == 10
+        assert r.nodes[7].kind == .Field && r.nodes[7].visibility == .Some(.Private)
+        let m = r.nodes[8]
+        assert m.kind == .Method && m.qualified_name == "UI.pas::TB::Run"
+        assert m.start_line == 8 && m.start_column == 11 && m.end_line == 8 && m.end_column == 25
+        assert m.visibility == .Some(.Public) && r.nodes[9].kind == .Property
+        assert r.nodes[10].kind == .Function && r.nodes[10].start_line == 11
+        assert r.unresolved_references.len() == 8
+        expect_ref(r, 0, .Imports, "Forms", 3, 5)
+        expect_ref(r, 0, .Imports, "SysUtils", 3, 12)
+        expect_ref(r, 6, .Extends, "TBase", 6, 12)
+        expect_ref(r, 6, .Implements, "IView", 6, 19)
+        expect_ref(r, 8, .FunctionRef, "Clicked", 15, 20)
+        expect_ref(r, 8, .Calls, "Log", 16, 1)
+        expect_ref(r, 8, .Calls, "ReadId", 16, 5)
+        expect_ref(r, 10, .Calls, "Form.Show", 20, 1)
+    }
+}
+
+test "Pascal type sections preserve aliases, enum members, records and static methods" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = pascal_sample("Types.pas", "unit Types;\ninterface\ntype\n TId = Integer;\n TColor = (Red, Blue);\n TPoint = record X: Double; end;\n IView = interface procedure Show; end;\n TFactory = class\n protected class function Create: TFactory; static;\n end;\nconst Limit = 42;\nvar Current: TId;\nimplementation\nend.", [0,0,0,3,3,0,6,0,8,0,10,0,0])
+        assert r.nodes[2].kind == .TypeAlias && r.nodes[2].name == "TId"
+        assert r.nodes[3].kind == .Enum && r.nodes[4].kind == .EnumMember
+        assert r.nodes[5].qualified_name == "Types.pas::TColor::Blue"
+        assert r.nodes[6].kind == .Class && r.nodes[7].kind == .Field
+        assert r.nodes[8].kind == .Interface && r.nodes[9].kind == .Method
+        let make = r.nodes[11]
+        assert make.visibility == .Some(.Protected) && make.is_static == .Some(true)
+        assert make.signature == .Some(": TFactory") && make.return_type == .Some("TFactory")
+        assert r.nodes[12].kind == .Constant && r.nodes[12].name == "Limit"
+        assert r.nodes[13].kind == .Variable && r.nodes[13].name == "Current"
+        assert r.unresolved_references.is_empty()
+    }
+}
+
+test "Pascal program retains type chains and ignores comments, strings and data reads" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = pascal_sample("Demo.dpr", "program Demo;\nprocedure Work;\nbegin\n TForm.Create().Show;\n GetForm().Hide();\n X := Form.Value;\n WriteLn('Fake()'); { Nope() }\nend;\nbegin\n Work();\nend.", [0,0])
+        assert r.nodes[1].kind == .Module && r.nodes[1].name == "Demo"
+        assert r.nodes[2].kind == .Function && r.nodes[2].qualified_name == "Demo.dpr::Work"
+        assert r.unresolved_references.len() == 5
+        expect_ref(r, 2, .Calls, "TForm.Create", 4, 1)
+        expect_ref(r, 2, .Calls, "TForm.Create().Show", 4, 1)
+        expect_ref(r, 2, .Calls, "Hide", 5, 1)
+        expect_ref(r, 2, .Calls, "WriteLn", 7, 1)
+        expect_ref(r, 0, .Calls, "Work", 10, 1)
+    }
+}
+
+test "Delphi unmatched qualified definitions leave calls on the file" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = pascal_sample("Orphan.pas", "unit Orphan;\ninterface\nimplementation\nprocedure TMissing.Save;\nbegin\n Flush();\nend;\nend.", [0])
+        assert r.nodes[1].kind == .Module && r.unresolved_references.len() == 1
+        expect_ref(r, 0, .Calls, "Flush", 6, 1)
+    }
+}
+
+test "Delphi event assignments and callback arguments stay with the implementing function" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = pascal_sample("Events.pas", "unit Events;\ninterface\nimplementation\nprocedure Bind;\nbegin\n Button.OnClick := HandleClick;\n RegisterHandler(@HandleClose);\nend;\nend.", [0,0])
+        assert r.nodes[2].kind == .Function && r.nodes[2].name == "Bind"
+        assert r.unresolved_references.len() == 3
+        expect_ref(r, 2, .FunctionRef, "HandleClick", 6, 19)
+        expect_ref(r, 2, .Calls, "RegisterHandler", 7, 1)
+        expect_ref(r, 2, .FunctionRef, "HandleClose", 7, 18)
+    }
+}

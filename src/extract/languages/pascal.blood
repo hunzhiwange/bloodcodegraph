@@ -1,0 +1,239 @@
+namespace bloodcodegraph.extract
+
+pub fn extract_pascal(path: str, source: str) -> bloodcodegraph.model.ExtractionResult
+    needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    let methods = Map.new<str, u64>()
+    extract_with_hook(path, source, .Pascal, LanguageExtractor {}) { ctx, tree, node, kind =>
+        if tree.parent(node) is .Some(parent) {
+            // Only the executable block belongs to a definition. Its header
+            // was already matched against the declaration at defProc.
+            if tree.kind(parent) == "defProc" && kind != "block" { return .Skip }
+            if tree.kind(parent) == "exprCall" && kind != "exprArgs" { return .Skip }
+        }
+        match kind {
+            "unit" | "program" | "library" => {
+                let file = ctx.result.nodes[0].name.clone()
+                let name = file[0..(std.text.rfind(file, ".") ?? file.len())].clone()
+                if pas_child(tree, node, "moduleName") is .Some(key) && !tree.text(key).trim().is_empty() {
+                    name = tree.text(key)
+                }
+                let _ = ctx.create_node(tree, node, .Module, name, NodeExtra {})
+                .Children
+            },
+            "declUses" => {
+                let extra = NodeExtra { signature: .Some(tree.text(node).trim()) }
+                for i in 0..tree.named_child_count(node) {
+                    let .Some(unit) = tree.named_child(node, i) else { continue }
+                    if tree.kind(unit) != "moduleName" { continue }
+                    let name = tree.text(unit)
+                    let _ = ctx.create_node(tree, unit, .Import, name, extra)
+                    ctx.pending(tree, unit, name, .Imports)
+                }
+                .Skip
+            },
+            "declType" => pas_type(mut ctx, tree, node),
+            "declProc" | "defProc" => pas_proc(mut ctx, tree, node, kind, mut methods),
+            "declField" | "declProp" | "declConst" | "declVar" | "declEnumValue" => {
+                let .Some(key) = tree.field(node, "name") else { return .Skip }
+                let symbol: bloodcodegraph.model.NodeKind = match kind {
+                    "declField" => .Field,
+                    "declProp" => .Property,
+                    "declConst" => .Constant,
+                    "declVar" => .Variable,
+                    _ => .EnumMember
+                }
+                let extra = pas_extra(tree, node)
+                if kind == "declConst" && pas_child(tree, node, "defaultValue") is .Some(value) {
+                    extra.signature = .Some(tree.text(value))
+                }
+                let _ = ctx.create_node(tree, node, symbol, tree.text(key), extra)
+                .Skip
+            },
+            "exprCall" => {
+                pas_call(mut ctx, tree, node)
+                .Children
+            },
+            "exprDot" => {
+                if tree.parent(node) is .Some(parent) && tree.kind(parent) == "statement" {
+                    pas_parenless(mut ctx, tree, node)
+                    return .Skip
+                }
+                .Children
+            },
+            // Class bases have already produced Extends and Implements.
+            "typeref" => .Skip,
+            "identifier" => .Delegate,
+            _ => .Children
+        }
+    }
+}
+
+priv fn pas_child(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node, kind: str)
+    -> Option<bloodcodegraph.syntax.Node> needs { bloodcodegraph.syntax.TreeSitter } {
+    for i in 0..tree.named_child_count(node) {
+        if tree.named_child(node, i) is .Some(child) && tree.kind(child) == kind { return .Some(child) }
+    }
+    .None
+}
+
+priv fn pas_extra(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    -> NodeExtra needs { bloodcodegraph.syntax.TreeSitter } {
+    let extra = NodeExtra {}
+    let sig = ""
+    if tree.field(node, "args") is .Some(args) { sig = tree.text(args) }
+    if pas_child(tree, node, "typeref") is .Some(ret) {
+        sig.push(": ")
+        sig.push(tree.text(ret))
+        let name = tree.text(pas_child(tree, ret, "identifier") ?? ret).trim()
+        if pas_identifier(name) { extra.return_type = .Some(name) }
+    }
+    if !sig.is_empty() { extra.signature = .Some(sig) }
+    for i in 0..tree.child_count(node) {
+        if tree.child(node, i) is .Some(part) && tree.kind(part) == "kClass" { extra.is_static = true }
+    }
+    let cursor = node
+    while tree.parent(cursor) is .Some(parent) {
+        cursor = parent
+        if tree.kind(parent) != "declSection" { continue }
+        for i in 0..tree.child_count(parent) {
+            let .Some(part) = tree.child(parent, i) else { continue }
+            extra.visibility = match tree.kind(part) {
+                "kPublic" | "kPublished" => .Some(.Public),
+                "kPrivate" => .Some(.Private),
+                "kProtected" => .Some(.Protected),
+                _ => continue
+            }
+            return extra
+        }
+    }
+    extra
+}
+
+priv fn pas_type(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    -> Visit needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(key) = tree.field(node, "name") else { return .Skip }
+    let symbol: bloodcodegraph.model.NodeKind = .TypeAlias
+    let body = pas_child(tree, node, "declClass")
+    if body is .Some(_) { symbol = .Class }
+    else if pas_child(tree, node, "declIntf") is .Some(_) { symbol = .Interface }
+    else if pas_child(tree, node, "type") is .Some(t) && pas_child(tree, t, "declEnum") is .Some(_) {
+        symbol = .Enum
+    }
+    let .Some(index) = ctx.create_node(tree, node, symbol, tree.text(key), pas_extra(tree, node)) else { return .Skip }
+    if symbol == .TypeAlias { return .Skip }
+    ctx.push_scope(index)
+    if body is .Some(decl) {
+        let role: bloodcodegraph.model.ReferenceKind = .Extends
+        for i in 0..tree.named_child_count(decl) {
+            let .Some(base) = tree.named_child(decl, i) else { continue }
+            if tree.kind(base) != "typeref" { continue }
+            ctx.pending(tree, base, tree.text(base), role)
+            role = .Implements
+        }
+    }
+    .Children
+}
+
+priv fn pas_proc(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node,
+    kind: str, mut methods: Map<str, u64>) -> Visit needs { bloodcodegraph.syntax.TreeSitter } {
+    let header = node
+    if kind == "defProc" {
+        let .Some(decl) = pas_child(tree, node, "declProc") else { return .Skip }
+        header = decl
+    }
+    let .Some(key) = tree.field(header, "name") else { return .Skip }
+    let name = tree.text(key).trim()
+    if name.is_empty() { return .Skip }
+    let full = std.text.ascii_lower_str(name)
+    if kind == "defProc" {
+        let parts = full.split(".")
+        let found = methods.get_cloned(full)
+        if found is .None { found = methods.get_cloned(parts[parts.len() - 1]) }
+        if found is .Some(index) {
+            ctx.push_scope(index)
+            return .Children
+        }
+        // Unmatched qualified implementations keep the enclosing caller.
+        if parts.len() > 1 { return .Children }
+    }
+    let owner = ctx.result.nodes[ctx.owner()].kind
+    let symbol: bloodcodegraph.model.NodeKind = if owner == .Class || owner == .Interface { .Method } else { .Function }
+    let .Some(index) = ctx.create_node(tree, header, symbol, name, pas_extra(tree, header)) else { return .Skip }
+    if methods.get_view(full) is .None { methods.insert(full.clone(), index) }
+    if symbol == .Method {
+        let parts = ctx.result.nodes[index].qualified_name.split("::")
+        let suffix = full.clone()
+        let i = parts.len() - 1
+        while i > 0 {
+            i -= 1
+            suffix = "${std.text.ascii_lower_str(parts[i])}.$suffix"
+            methods.insert(suffix.clone(), index)
+        }
+    }
+    if kind == "declProc" { return .Skip }
+    ctx.push_scope(index)
+    .Children
+}
+
+priv fn pas_identifier(name: str) -> bool {
+    if name.is_empty() || std.text.is_ascii_digit(name.byte(0)) { return false }
+    for i in 0..name.len() {
+        if name.byte(i) != '_' && !std.text.is_ascii_alnum(name.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn pas_prefix(name: str) -> bool {
+    name.len() >= 2 && (name.byte(0) == 'T' || name.byte(0) == 'I') && std.text.is_ascii_upper(name.byte(1))
+}
+
+priv fn pas_ids(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    -> Vec<str> needs { bloodcodegraph.syntax.TreeSitter } {
+    let names: Vec<str> = []
+    for i in 0..tree.named_child_count(node) {
+        if tree.named_child(node, i) is .Some(part) && tree.kind(part) == "identifier" {
+            names.push(tree.text(part))
+        }
+    }
+    names
+}
+
+priv fn pas_receiver(tree: bloodcodegraph.syntax.Tree, call: bloodcodegraph.syntax.Node)
+    -> str needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(first) = tree.named_child(call, 0) else { return "" }
+    match tree.kind(first) {
+        "identifier" => tree.text(first),
+        "exprDot" => std.text.join(pas_ids(tree, first), "."),
+        _ => ""
+    }
+}
+
+priv fn pas_call(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(first) = tree.named_child(node, 0) else { return }
+    let name = pas_receiver(tree, node)
+    if tree.kind(first) == "exprDot" && pas_child(tree, first, "exprCall") is .Some(inner) && pas_identifier(name) {
+        let receiver = pas_receiver(tree, inner)
+        if pas_prefix(receiver) { name = "$receiver().$name" }
+    }
+    if !name.is_empty() { ctx.pending(tree, node, name, .Calls) }
+}
+
+priv fn pas_parenless(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(first) = tree.named_child(node, 0) else { return }
+    let names = pas_ids(tree, node)
+    if names.is_empty() { return }
+    let name = std.text.join(names, ".")
+    let call = tree.kind(first) == "exprCall"
+    if (call || tree.kind(first) == "exprDot") && pas_identifier(names[names.len() - 1]) {
+        name = names[names.len() - 1].clone()
+        let receiver = if call { pas_receiver(tree, first) } else { std.text.join(pas_ids(tree, first), ".") }
+        if pas_prefix(receiver) {
+            if call { pas_call(mut ctx, tree, first) }
+            else { pas_parenless(mut ctx, tree, first) }
+            name = "$receiver().$name"
+        }
+    }
+    ctx.pending(tree, node, name, .Calls)
+}
