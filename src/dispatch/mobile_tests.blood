@@ -1,0 +1,201 @@
+namespace bloodcodegraph.dispatch
+
+priv fn mobile_index(db: bloodcodegraph.db.Connection, active: bloodcodegraph.framework.DetectedFrameworks,
+    root: str, path: str, source: str) -> bloodcodegraph.model.ExtractionResult
+    needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, bloodcodegraph.framework.FrameworkHooks }
+    fails { std.sys.IoError, bloodcodegraph.db.SqlError } {
+    std.sys.write_text("$root/$path", source)?
+    let lang = bloodcodegraph.extract.detect_language(path, .None)
+    let result = bloodcodegraph.extract.extract_native(path, source, lang)
+    assert result.errors.is_empty()
+    let _ = active.extract(path, source, lang, mut result.nodes)
+    db.replace_file_nodes(bloodcodegraph.model.FileRecord { path: path.clone(), content_hash: source.clone(),
+        language: lang, size: source.len(), modified_at: 1, indexed_at: 1, node_count: result.nodes.len() }, .None, result.nodes)?
+    move result
+}
+
+test "RN native events match literal listeners, deduplicate and withdraw on rename" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, bloodcodegraph.framework.MobileHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root,
+            bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        std.sys.write_text("$root/package.json", r#"{"dependencies":{"react-native":"*", "expo-modules-core":"*"}}"#)?
+        let rules = bloodcodegraph.framework.FrameworkRegistry.new()
+        bloodcodegraph.framework.register_mobile(mut rules)
+        let active = rules.detect(mut ctx)
+        let _ = mobile_index(db, active, root, "GPS.m", r#"@implementation GPS
+- (void)publish {
+    [self sendEventWithName:@"gps" body:@{}];
+    [self sendEventWithName:@"gps" body:@{}];
+    [self sendEventWithName:@"changed" + suffix body:@{}];
+}
+@end"#)?
+        let _ = mobile_index(db, active, root, "app.js", "function receive() {}\nemitter.addListener('gps', receive);\nemitter.on('other', wrong);")?
+        let calls = rn_event_edges(mut ctx)?
+        assert calls.len() == 1 && calls[0].kind == .Calls && calls[0].line == .None
+        assert calls[0].source == ctx.get_nodes_by_name("publish")?[0].id
+        assert calls[0].target == ctx.get_nodes_by_name("receive")?[0].id
+        assert calls[0].metadata_key() == .Some(r#"{"event":"gps","registeredAt":"app.js:2","synthesizedBy":"rn-event-channel"}"#)
+        let _ = mobile_index(db, active, root, "app.js", "function receive() {}\nemitter.once('changed', receive); // emitter.on('gps', receive);")?
+        ctx.clear_caches()
+        assert rn_event_edges(mut ctx)?.is_empty()
+    }
+}
+
+test "RN wrapper falls back to enclosing function and skips crowded events" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, bloodcodegraph.framework.MobileHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root,
+            bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        std.sys.write_text("$root/package.json", r#"{"dependencies":{"react-native":"*", "expo-modules-core":"*"}}"#)?
+        let rules = bloodcodegraph.framework.FrameworkRegistry.new()
+        bloodcodegraph.framework.register_mobile(mut rules)
+        let active = rules.detect(mut ctx)
+        let _ = mobile_index(db, active, root, "Power.java", r#"class Power {
+    void emitPower() {
+        sendEvent(getReactApplicationContext(),
+            "battery", body);
+    }
+}"#)?
+        let js = "function subscribe(listener) { emitter.on('battery', listener); }\n"
+        let _ = mobile_index(db, active, root, "power.ts", js)?
+        let calls = rn_event_edges(mut ctx)?
+        assert calls.len() == 1 && calls[0].source == ctx.get_nodes_by_name("emitPower")?[0].id
+        assert calls[0].target == ctx.get_nodes_by_name("subscribe")?[0].id
+        for i in 0..EVENT_FANOUT_CAP { js.push("function h$i() {}\nemitter.once('battery', h$i);\n") }
+        let _ = mobile_index(db, active, root, "power.ts", js)?
+        ctx.clear_caches()
+        assert rn_event_edges(mut ctx)?.is_empty()
+    }
+}
+
+test "RN resolved script call reaches exported Android sibling only while registered" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, bloodcodegraph.framework.MobileHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root,
+            bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        std.sys.write_text("$root/package.json", r#"{"dependencies":{"react-native":"*", "expo-modules-core":"*"}}"#)?
+        let rules = bloodcodegraph.framework.FrameworkRegistry.new()
+        bloodcodegraph.framework.register_mobile(mut rules)
+        let active = rules.detect(mut ctx)
+        let _ = mobile_index(db, active, root, "Maps.mm", "@implementation Maps\nRCT_EXPORT_MODULE()\nRCT_EXPORT_METHOD(load:(id)x) {}\n@end")?
+        let android = "class Maps extends ReactContextBaseJavaModule {\n @ReactMethod public void load() {}\n}"
+        let _ = mobile_index(db, active, root, "Maps.java", android)?
+        let _ = mobile_index(db, active, root, "Other.kt", "class Other {\n fun load() {}\n}")?
+        let app = mobile_index(db, active, root, "app.js", "function start() { NativeModules.Maps.load(); }")?
+        assert rn_cross_platform_edges(db, mut ctx)?.is_empty()
+        let call = app.unresolved_references[0]
+        let ref = bloodcodegraph.resolve.UnresolvedRef { from_node_id: call.from_node_id.clone(),
+            reference_name: call.reference_name.clone(), reference_kind: call.reference_kind,
+            line: call.line, column: call.column, file_path: "app.js", language: .JavaScript }
+        let hit = active.resolve(ref, mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
+        let ios = hit.target_node_id
+        assert ios == "rn-export:Maps.mm:Maps.load"
+        db.insert_edge(static_edge(call.from_node_id, ios, .Calls, .Some(call.line)))?
+        let calls = rn_cross_platform_edges(db, mut ctx)?
+        assert calls.len() == 2
+        let java = ctx.get_nodes_in_file("Maps.java")?
+        assert java[2].name == "load" && java[2].kind == .Method
+        for link in calls {
+            assert link.kind == .Calls && link.provenance == .Some(.Heuristic)
+            if link.source == ios {
+                assert link.target == java[2].id && link.line == .Some(3)
+                assert link.metadata_key() == .Some(r#"{"registeredAt":"Maps.java:2","synthesizedBy":"rn-cross-platform","via":"load"}"#)
+            } else { assert link.source == java[2].id && link.target == ios && link.line == .Some(2) }
+        }
+        for annotation in ["", "@ReactMethodExtra"] {
+            let _ = mobile_index(db, active, root, "Maps.java", android.replace("@ReactMethod", annotation))?
+            ctx.clear_caches()
+            assert rn_cross_platform_edges(db, mut ctx)?.is_empty()
+        }
+    }
+}
+
+test "Expo pairs only matching module and API across platforms and retracts deleted side" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, bloodcodegraph.framework.MobileHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root,
+            bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        std.sys.write_text("$root/package.json", r#"{"dependencies":{"react-native":"*", "expo-modules-core":"*"}}"#)?
+        let rules = bloodcodegraph.framework.FrameworkRegistry.new()
+        bloodcodegraph.framework.register_mobile(mut rules)
+        let active = rules.detect(mut ctx)
+        let _ = mobile_index(db, active, root, "Buzz.swift", "class Buzz: Module {\n func definition() {\n Name(\"Haptics\")\n Function(\"tap\") {}\n }\n}")?
+        let kt = "class Buzz : Module() {\n fun definition() {\n Name(\"Haptics\")\n AsyncFunction<Int>(\"tap\") {}\n }\n}"
+        let _ = mobile_index(db, active, root, "Buzz.kt", kt)?
+        let _ = mobile_index(db, active, root, "Other.kt", kt.replace("Haptics", "Other"))?
+        let app = mobile_index(db, active, root, "app.js", "function touch() { Haptics.tap(); }")?
+        let call = app.unresolved_references[0]
+        assert call.reference_kind == .Calls && call.from_node_id == app.nodes[1].id
+        assert call.reference_name == "Haptics.tap"
+        let parts = call.reference_name.split(".")
+        let entry = ctx.resolve_by_name_and_kind(parts[1], [.Method], ["Buzz.swift"])? ?? fail bloodcodegraph.db.bad_column(1)
+        assert entry == "expo-module:Buzz.swift:Haptics:tap:4"
+        let calls = expo_cross_platform_edges(db)?
+        assert calls.len() == 2
+        for link in calls {
+            let swift = "expo-module:Buzz.swift:Haptics:tap:4"
+            let kotlin = "expo-module:Buzz.kt:Haptics:tap:4"
+            assert link.line == .Some(4) && link.kind == .Calls
+            assert link.source == swift && link.target == kotlin || link.source == kotlin && link.target == swift
+            if link.source == swift {
+                assert link.metadata_key() == .Some(r#"{"registeredAt":"Buzz.kt:4","synthesizedBy":"expo-cross-platform","via":"tap"}"#)
+            }
+        }
+        db.delete_file("Buzz.kt")?
+        assert expo_cross_platform_edges(db)?.is_empty()
+    }
+}
+
+test "Fabric codegen component reaches only native implementation classes" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, bloodcodegraph.framework.MobileHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root,
+            bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        std.sys.write_text("$root/package.json", r#"{"dependencies":{"react-native":"*", "expo-modules-core":"*"}}"#)?
+        let rules = bloodcodegraph.framework.FrameworkRegistry.new()
+        bloodcodegraph.framework.register_mobile(mut rules)
+        let active = rules.detect(mut ctx)
+        let spec = "export default codegenNativeComponent<NativeProps>('Chart');"
+        let _ = mobile_index(db, active, root, "Chart.ts", spec)?
+        let _ = mobile_index(db, active, root, "Chart.java", "class ChartViewManager {}")?
+        let _ = mobile_index(db, active, root, "Other.ts", "class ChartViewManager {}")?
+        let app = mobile_index(db, active, root, "app.js", "function renderChart() { return Chart(); }")?
+        let call = app.unresolved_references[0]
+        assert call.reference_kind == .Calls && call.from_node_id == app.nodes[1].id
+        let entry = ctx.resolve_by_name_and_kind(call.reference_name, [.Component], [])? ?? fail bloodcodegraph.db.bad_column(2)
+        let calls = fabric_native_impl_edges(mut ctx)?
+        assert calls.len() == 1 && calls[0].source == "fabric-component:Chart.ts:Chart:1"
+        assert calls[0].source == entry && calls[0].target == ctx.get_nodes_in_file("Chart.java")?[1].id
+        assert calls[0].line == .None && calls[0].kind == .Calls
+        assert calls[0].metadata_key() == .Some(r#"{"componentName":"Chart","registeredAt":"Chart.ts:1","synthesizedBy":"fabric-native-impl","viaSuffix":"ViewManager"}"#)
+        let _ = mobile_index(db, active, root, "Chart.ts", spec.replace("Chart", "Plot"))?
+        ctx.clear_caches()
+        assert fabric_native_impl_edges(mut ctx)?.is_empty()
+    }
+}

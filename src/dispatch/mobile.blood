@@ -1,0 +1,209 @@
+namespace bloodcodegraph.dispatch
+
+priv fn mobile_script(lang: bloodcodegraph.model.Language) -> bool {
+    lang == .JavaScript || lang == .Jsx || lang == .TypeScript || lang == .Tsx
+}
+
+priv fn mobile_native(lang: bloodcodegraph.model.Language) -> bool {
+    lang == .ObjC || lang == .Java || lang == .Kotlin || lang == .Cpp
+}
+
+priv fn mobile_handler(mut ctx: bloodcodegraph.resolve.ResolutionContext, nodes: Vec<bloodcodegraph.model.Node>,
+    arg: str, line: u64) -> Option<bloodcodegraph.model.Node> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let parts = arg.split(".")
+    let name = parts[parts.len() - 1]
+    for node in nodes {
+        if node.name == name && (node.kind == .Function || node.kind == .Method) { return .Some(node.clone()) }
+    }
+    for node in ctx.get_nodes_by_name(name)? {
+        if mobile_script(node.language) && (node.kind == .Function || node.kind == .Method) { return .Some(node.clone()) }
+    }
+    enclosing_fn(nodes, line)
+}
+
+pub fn rn_event_edges(mut ctx: bloodcodegraph.resolve.ResolutionContext) -> Vec<bloodcodegraph.model.Edge>
+    needs { std.sys.Fs, bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let send = regex.Matcher.compile(r#"\bsendEvent(?:WithName\s*:\s*@|\s*\(\s*(?:withName\s*:\s*|[^;{}"']*?,\s*)?)["']([^"']+)["']\s*(?:body\s*:|,|\)|\])"#,
+        regex.CompileOptions { ucp: true, budget: .Runtime }) catch { _ => return [] }
+    let listen = regex.Matcher.compile(r#"\.(?:on|once|addListener)\s*\(\s*['"]([^'"]+)['"]\s*,\s*([A-Za-z_][\w.]*)"#,
+        regex.CompileOptions { ucp: true, budget: .Runtime }) catch { _ => return [] }
+    let dispatchers: Map<str, Set<str>> = Map.new()
+    let handlers: Map<str, Map<str, Registration>> = Map.new()
+    let lines = SourceLines.new()
+    for path in ctx.get_all_files()? {
+        let lang = bloodcodegraph.extract.detect_language(path, .None)
+        let script = mobile_script(lang)
+        if !script && lang != .ObjC && lang != .Swift && lang != .Java && lang != .Kotlin { continue }
+        if !lines.load(mut ctx, path) { continue }
+        if script && !lines.source.contains(".on") && !lines.source.contains(".addListener") { continue }
+        if !script && !lines.source.contains("sendEvent") { continue }
+        let code = bloodcodegraph.extract.strip_comments_for_regex(lines.source, lang)
+        let mask = bloodcodegraph.extract.mask_non_code(lines.source, lang)
+        let nodes = ctx.get_nodes_in_file(path)?
+        let matches = if script { listen.captures_all(code) } else { send.captures_all(code) }
+        for cap in matches {
+            let span = cap.get(0) ?? continue
+            if mask.byte(span.lo) == ' ' { continue }
+            let event = cap.text(code, 1) ?? continue
+            let row = lines.line_offset(span.lo) ?? continue
+            if script {
+                let arg = cap.text(code, 2) ?? continue
+                let handler = mobile_handler(mut ctx, nodes, arg, row + 1)? ?? continue
+                let site = lines.registration(row + 1) ?? continue
+                let group = handlers.remove(event) ?? Map.new()
+                if group.len() <= EVENT_FANOUT_CAP { group.insert(handler.id.clone(), move site) }
+                handlers.insert(event.clone(), move group)
+            } else {
+                let dispatcher = enclosing_fn(nodes, row + 1) ?? continue
+                let group = dispatchers.remove(event) ?? Set.new()
+                if group.len() <= EVENT_FANOUT_CAP { group.insert(dispatcher.id.clone()) }
+                dispatchers.insert(event.clone(), move group)
+            }
+        }
+    }
+    let result: Vec<bloodcodegraph.model.Edge> = []
+    let seen: Set<str> = Set.new()
+    for event in dispatchers.keys() {
+        let sources = dispatchers.get(event) ?? continue
+        let targets = handlers.get(event) ?? continue
+        if sources.len() > EVENT_FANOUT_CAP || targets.len() > EVENT_FANOUT_CAP { continue }
+        for source in sources.items_view() {
+            for target in targets.keys() {
+                if !seen.insert("$source>$target") { continue }
+                let fields: Map<str, std.json.Value> = Map.new()
+                fields.insert("event", .Str(event.clone()))
+                let site = targets.get(target) ?? continue
+                let link = edge(source, target, .Calls, .None, "rn-event-channel", .Some(site.clone()), fields) ?? continue
+                result.push(move link)
+            }
+        }
+    }
+    move result
+}
+
+priv fn mobile_group(mut groups: Map<str, Vec<u64>>, name: str, i: u64) {
+    let indices = groups.remove(name) ?? []
+    indices.push(i)
+    groups.insert(name.clone(), move indices)
+}
+
+pub fn fabric_native_impl_edges(mut ctx: bloodcodegraph.resolve.ResolutionContext) -> Vec<bloodcodegraph.model.Edge>
+    needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let classes = ctx.get_nodes_by_kind(.Class)?
+    let groups: Map<str, Vec<u64>> = Map.new()
+    for i in 0..classes.len() {
+        if mobile_native(classes[i].language) { mobile_group(mut groups, classes[i].name, i) }
+    }
+    let result: Vec<bloodcodegraph.model.Edge> = []
+    for component in ctx.get_nodes_by_kind(.Component)? {
+        if !component.id.starts_with("fabric-component:") { continue }
+        let site = Registration { file: component.file_path.clone(), line: component.start_line }
+        for suffix in ["", "View", "ViewManager", "ComponentView", "Manager"] {
+            let indices = groups.get("${component.name}$suffix") ?? continue
+            for i in indices {
+                let fields: Map<str, std.json.Value> = Map.new()
+                fields.insert("componentName", .Str(component.name.clone()))
+                fields.insert("viaSuffix", .Str(if suffix.is_empty() { "(exact)" } else { suffix.clone() }))
+                let link = edge(component.id, classes[i].id, .Calls, .None, "fabric-native-impl", .Some(site.clone()), fields) ?? continue
+                result.push(move link)
+            }
+        }
+    }
+    move result
+}
+
+priv fn mobile_pair(mut result: Vec<bloodcodegraph.model.Edge>, source: bloodcodegraph.model.Node,
+    target: bloodcodegraph.model.Node, stage: str, via: str) {
+    let fields: Map<str, std.json.Value> = Map.new()
+    fields.insert("via", .Str(via.clone()))
+    let site = Registration { file: target.file_path.clone(), line: target.start_line }
+    let link = edge(source.id, target.id, .Calls, .Some(source.start_line), stage, .Some(site), fields) ?? return
+    result.push(move link)
+}
+
+pub fn expo_cross_platform_edges(db: bloodcodegraph.db.Connection) -> Vec<bloodcodegraph.model.Edge>
+    needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let methods = db.get_nodes_by_kind(.Method)?
+    let groups: Map<str, Vec<u64>> = Map.new()
+    let result: Vec<bloodcodegraph.model.Edge> = []
+    for i in 0..methods.len() {
+        let method = methods[i]
+        if !method.id.starts_with("expo-module:") { continue }
+        let parts = method.qualified_name.split("::")
+        let key = parts[parts.len() - 1]
+        let previous = groups.remove(key) ?? []
+        for j in previous {
+            if method.language == methods[j].language { continue }
+            mobile_pair(mut result, method, methods[j], "expo-cross-platform", method.name)
+            mobile_pair(mut result, methods[j], method, "expo-cross-platform", method.name)
+        }
+        previous.push(i)
+        groups.insert(key.clone(), move previous)
+    }
+    move result
+}
+
+priv fn rn_called(db: bloodcodegraph.db.Connection, id: str) -> bool
+    needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    for call in db.get_incoming_edges(id, .Some([.Calls]))? {
+        if db.get_node_by_id(call.source)? is .Some(node) && mobile_script(node.language) { return true }
+    }
+    false
+}
+
+// A JS call identifies the bridge entry. Require independent export evidence
+// before adding an otherwise unreachable same-name sibling.
+priv fn rn_exported(mut ctx: bloodcodegraph.resolve.ResolutionContext, method: bloodcodegraph.model.Node, annotation: regex.Matcher)
+    -> bool needs { std.sys.Fs } {
+    if method.id.starts_with("rn-export:") { return true }
+    if method.language != .Java && method.language != .Kotlin { return false }
+    let source = ctx.read_file(method.file_path) ?? return false
+    let index = bloodcodegraph.model.LineIndex.new(source)
+    let start = index.offset(method.start_line, method.start_column) ?? return false
+    let end = index.offset(method.end_line, method.end_column) ?? return false
+    let body = bloodcodegraph.model.node_text(source, start, end)
+    let header = bloodcodegraph.extract.mask_non_code(body, method.language).split("{")
+    annotation.captures(header[0]) is .Some(_)
+}
+
+pub fn rn_cross_platform_edges(db: bloodcodegraph.db.Connection, mut ctx: bloodcodegraph.resolve.ResolutionContext)
+    -> Vec<bloodcodegraph.model.Edge> needs { std.sys.Fs, bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let annotation = regex.Matcher.compile(r#"@ReactMethod\b"#,
+        regex.CompileOptions { ucp: true, budget: .Runtime }) catch { _ => return [] }
+    let infra: Vec<str> = ["addListener", "removeListeners", "getConstants", "constantsToExport", "getName", "invalidate",
+        "initialize", "getDefaultEventTypes", "supportedEvents", "requiresMainQueueSetup", "methodQueue"]
+    let methods = db.get_nodes_by_kind(.Method)?
+    let groups: Map<str, Vec<u64>> = Map.new()
+    for i in 0..methods.len() {
+        if !mobile_native(methods[i].language) || methods[i].id.starts_with("expo-module:") { continue }
+        let parts = methods[i].name.split(":")
+        if !infra.contains(parts[0]) { mobile_group(mut groups, parts[0], i) }
+    }
+    let result: Vec<bloodcodegraph.model.Edge> = []
+    for name in groups.keys() {
+        let group = groups.get(name) ?? continue
+        if group.len() < 2 { continue }
+        let cross_language = false
+        for i in group {
+            if methods[i].language != methods[group[0]].language { cross_language = true; break }
+        }
+        if !cross_language { continue }
+        let called: Set<u64> = Set.new()
+        for i in group {
+            if rn_called(db, methods[i].id)? { called.insert(i) }
+        }
+        if called.is_empty() { continue }
+        for i in group {
+            if !called.contains(i) { continue }
+            for j in group {
+                if methods[i].language == methods[j].language { continue }
+                if called.contains(j) {
+                    if j < i { continue }
+                } else if !rn_exported(mut ctx, methods[j], annotation) { continue }
+                mobile_pair(mut result, methods[i], methods[j], "rn-cross-platform", name)
+                mobile_pair(mut result, methods[j], methods[i], "rn-cross-platform", name)
+            }
+        }
+    }
+    move result
+}
