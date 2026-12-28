@@ -1,0 +1,151 @@
+namespace bloodcodegraph.project
+
+pub const DEFAULT_DIR: str = ".bloodcodegraph"
+pub const DATABASE: str = "bloodcodegraph.db"
+
+@derive(Eq, Show)
+pub enum PathResult {
+    Ready { value: str }
+    Unindexed
+    Outside
+    Sensitive
+    ReadFailed
+}
+
+pub fn normalize_path(path: str) -> str {
+    path.replace("\\", "/")
+}
+
+pub fn data_dir_name(raw: str) -> str {
+    let name = raw.trim()
+    if name.is_empty() || name == "." || name.contains("..") || name.contains("/") ||
+        name.contains("\\") || name.contains("\x00") || std.path.has_win_prefix(name) {
+        return DEFAULT_DIR
+    }
+    name
+}
+
+pub fn code_graph_dir_name() -> str needs { std.sys.Env } {
+    data_dir_name(std.sys.Env.var("BLOODCODEGRAPH_DIR") ?? "")
+}
+
+pub fn home_dir() -> str needs { std.sys.Env } {
+    for key in ["HOME", "USERPROFILE"] {
+        if std.sys.Env.var(key) is .Some(home) && !home.is_empty() { return home.clone() }
+    }
+    let drive = std.sys.Env.var("HOMEDRIVE") ?? ""
+    let path = std.sys.Env.var("HOMEPATH") ?? ""
+    if drive.is_empty() || path.is_empty() { return "" }
+    "$drive$path"
+}
+
+pub fn is_data_dir(name: str, raw: str) -> bool {
+    name == DEFAULT_DIR || name == data_dir_name(raw) || name.starts_with("$DEFAULT_DIR-")
+}
+
+priv fn under(path: str, root: str) -> bool {
+    path == root || std.path.is_under_in(std.path.host_flavor(), path, root)
+}
+
+priv fn from_base(base: str, path: str) -> str {
+    let flavor = std.path.host_flavor()
+    if std.path.is_abs_in(flavor, path) { return path.clone() }
+    std.path.join_in(flavor, base, path)
+}
+
+/// Check spelling and physical location separately. Resolve before folding '..'
+/// on the physical walk so a symlink cannot change the meaning of its parent.
+pub fn within_root(root: str, file: str) -> PathResult needs { std.sys.Fs } {
+    let spelling = normalize_path(root)
+    if spelling.is_empty() { return .Outside }
+    let base = if std.path.is_abs_in(std.path.host_flavor(), spelling) {
+        spelling.clone()
+    } else {
+        let cwd = std.path.resolve(".") catch { std.sys.IoError { .. } => return .ReadFailed }
+        from_base(cwd, spelling)
+    }
+    let path = normalize_path(file)
+    if path.is_empty() || path.contains("\x00") { return .Outside }
+    let real = std.path.resolve(base) catch { std.sys.IoError { .. } => return .ReadFailed }
+    let candidate = from_base(base, path)
+    if !under(std.path.normalize(candidate), std.path.normalize(base)) { return .Outside }
+    let target = std.path.resolve(candidate) catch { std.sys.IoError { .. } => return .ReadFailed }
+    if !under(target, real) { return .Outside }
+    .Ready(target)
+}
+
+/// A private write destination must be the named child itself, never an alias.
+pub fn data_path(root: str, raw: str) -> PathResult needs { std.sys.Fs } {
+    let name = data_dir_name(raw)
+    let base = std.path.resolve(normalize_path(root)) catch { std.sys.IoError { .. } => return .ReadFailed }
+    let path = std.path.join_in(std.path.host_flavor(), base, name)
+    let real = std.path.resolve(path) catch { std.sys.IoError { .. } => return .ReadFailed }
+    if real != path { return .Outside }
+    .Ready(path)
+}
+
+pub fn database_path(root: str, raw: str) -> PathResult needs { std.sys.Fs } {
+    let result = data_path(root, raw)
+    let .Ready(dir) = result else { return result }
+    let path = std.path.join_in(std.path.host_flavor(), dir, DATABASE)
+    let real = std.path.resolve(path) catch { std.sys.IoError { .. } => return .ReadFailed }
+    if real != path { return .Outside }
+    .Ready(path)
+}
+
+/// An explicit project never inherits an ancestor's database.
+pub fn select_project(start: str, explicit: Option<str>, raw: str) -> PathResult needs { std.sys.Fs } {
+    let path = from_base(normalize_path(start), normalize_path(explicit ?? "."))
+    let dir = std.path.resolve(path) catch { std.sys.IoError { .. } => return .ReadFailed }
+    loop {
+        let result = database_path(dir, raw)
+        let .Ready(db) = result else { return result }
+        if std.sys.Fs.exists(db) catch { std.sys.IoError { .. } => return .ReadFailed } {
+            let info = std.sys.Fs.stat(db) catch { std.sys.IoError { .. } => return .ReadFailed }
+            if info.kind is .File { return .Ready(dir) }
+            return .ReadFailed
+        }
+        if explicit.is_some() { return .Unindexed }
+        let parent = std.path.parent_in(std.path.host_flavor(), dir) catch { std.NotFound { .. } => return .Unindexed }
+        if parent == dir { return .Unindexed }
+        dir = parent
+    }
+}
+
+priv fn comparison_key(path: str) -> str {
+    let plain = normalize_path(path)
+    if std.os.macos() || std.os.windows() { return std.text.ascii_lower_str(plain) }
+    plain
+}
+
+pub fn unsafe_index_root_reason(root: str, home: str) -> Option<str> needs { std.sys.Fs } {
+    let real = std.path.resolve(normalize_path(root)) catch { std.sys.IoError { .. } => return .Some("an inaccessible directory") }
+    if std.path.is_root_in(std.path.host_flavor(), real) { return .Some("the filesystem root") }
+    if home.is_empty() { return .None }
+    let dir = comparison_key(real)
+    let user = comparison_key(std.path.resolve(home) ?? home)
+    if dir == user { return .Some("your home directory") }
+    if under(user, dir) { return .Some("a parent of your home directory") }
+    .None
+}
+
+pub fn validate_project_path(root: str, home: str) -> PathResult needs { std.sys.Fs } {
+    let path = normalize_path(root)
+    let real = std.path.resolve(path) catch { std.sys.IoError { .. } => return .ReadFailed }
+    let key = comparison_key(real)
+    let lexical = comparison_key(std.path.normalize(path))
+    for system in ["/", "/etc", "/usr", "/bin", "/sbin", "/var", "/tmp", "/dev", "/proc", "/sys", "/root", "/boot", "/lib", "/lib64", "/opt", "c:/", "c:/windows", "c:/windows/system32"] {
+        if lexical == system || key == comparison_key(std.path.resolve(system) ?? system) { return .Sensitive }
+    }
+    if !home.is_empty() {
+        for name in [".ssh", ".gnupg", ".aws", ".config"] {
+            let private = "$home/$name"
+            if under(lexical, comparison_key(private)) || under(key, comparison_key(std.path.resolve(private) ?? private)) {
+                return .Sensitive
+            }
+        }
+    }
+    let info = std.sys.Fs.stat(real) catch { std.sys.IoError { .. } => return .ReadFailed }
+    if info.kind is .Dir { return .Ready(real) }
+    .ReadFailed
+}

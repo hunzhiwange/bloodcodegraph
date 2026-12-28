@@ -1,0 +1,125 @@
+namespace bloodcodegraph.project
+
+test "directory override accepts a single name and excludes private siblings" {
+    for raw in ["", ".", "../cache", "a..b", "/abs", "C:\\tmp", "a/b", "a\\b"] {
+        assert data_dir_name(raw) == ".bloodcodegraph"
+    }
+    assert data_dir_name("  .custom ") == ".custom"
+    for name in [".custom", ".bloodcodegraph", ".bloodcodegraph-old"] {
+        assert is_data_dir(name, ".custom")
+    }
+    assert !is_data_dir(".custom-old", ".custom")
+}
+
+test "nearest initialized project respects explicit selection and never initializes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        let child = "$root/nested"
+        let start = "$child/src"
+        std.sys.Fs.make_dir_all(start)?
+        for dir in [root.clone(), child.clone()] {
+            std.sys.Fs.make_dir_all("$dir/.custom")?
+            std.sys.write_text("$dir/.custom/bloodcodegraph.db", "")?
+        }
+        assert select_project(start, .None, ".custom") == .Ready(child.clone())
+        assert select_project(start, .Some("../.."), ".custom") == .Ready(root.clone())
+        assert select_project(start, .Some("."), ".custom") is .Unindexed
+        assert !std.sys.Fs.exists("$start/.custom")?
+        assert data_path(start, "../escape") == .Ready("$start/.bloodcodegraph")
+        assert !std.sys.Fs.exists("$child/escape")?
+    }
+}
+
+test "real boundaries include missing tails and check both link and target names" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.path.resolve(tmp.path())?
+        let root = "$base/app"
+        let sibling = "$base/app-other"
+        std.sys.Fs.make_dir_all("$root/src")?
+        std.sys.Fs.make_dir_all(sibling)?
+        std.sys.write_text("$root/src/a", "one\ntwo\nthree")?
+        std.sys.write_text("$root/.env", "TOKEN=fixture")?
+        std.sys.write_text("$sibling/a", "outside")?
+        std.sys.Fs.symlink(sibling, "$root/out")?
+        std.sys.Fs.symlink("$sibling/a", "$root/link")?
+        std.sys.Fs.symlink("$root/src/a", "$root/in")?
+        std.sys.Fs.symlink("$root/.env", "$root/alias")?
+        std.sys.Fs.symlink(sibling, "$root/.custom")?
+        for path in ["../app-other/a", "$sibling/a", "out/a", "out/new", "link", "..\\app-other\\a"] {
+            assert within_root(root, path) is .Outside
+        }
+        assert data_path(root, ".custom") is .Outside
+        assert !std.sys.Fs.exists("$sibling/bloodcodegraph.db")?
+        assert within_root(root, "src\\new") == .Ready("$root/src/new")
+        assert read_snippet(root, "in", 2, 3) == .Ready("two\nthree")
+        assert read_snippet(root, "missing", 1, 1) is .ReadFailed
+        assert read_snippet(root, "alias", 1, 1) == .Ready("[REDACTED]")
+        assert read_snippet(root, "out/a", 1, 1) is .Outside
+    }
+}
+
+test "root guards distinguish system, home, ancestors and projects" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.path.resolve(tmp.path())?
+        let home = "$base/home"
+        std.sys.Fs.make_dir_all("$home/.ssh")?
+        std.sys.Fs.make_dir_all("$home/app")?
+        std.sys.Fs.symlink("$home/.ssh", "$base/alias")?
+        assert unsafe_index_root_reason("/", home) == .Some("the filesystem root")
+        assert unsafe_index_root_reason(base, home) == .Some("a parent of your home directory")
+        assert unsafe_index_root_reason(home, home) == .Some("your home directory")
+        assert unsafe_index_root_reason("$home/app", home).is_none()
+        assert validate_project_path("/etc", home) is .Sensitive
+        assert validate_project_path("$base/alias/new", home) is .Sensitive
+        assert validate_project_path("$home/app", home) == .Ready("$home/app")
+    }
+}
+
+test "configuration output retains keys only, including multiline values" {
+    assert is_config_leaf_node("constant", "yaml")
+    assert is_config_leaf_node("constant", "properties")
+    assert !is_config_leaf_node("function", "yaml")
+    assert redact_snippet("application.yml", "app:\n  token: |\n    fixture") == "app:\n  token: [REDACTED]\n[REDACTED]"
+    assert redact_snippet("application.properties", "db.password=fixture") == "db.password=[REDACTED]"
+    assert redact_snippet("src/a.ts", "return 3") == "return 3"
+}
+
+test "environment names are validated before use" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("BLOODCODEGRAPH_DIR", " local ")
+        std.sys.Env.Test.set("HOME", "/fixture")
+        assert code_graph_dir_name() == "local"
+        assert home_dir() == "/fixture"
+        std.sys.Env.Test.set("BLOODCODEGRAPH_DIR", "../external")
+        assert code_graph_dir_name() == DEFAULT_DIR
+    }
+}
+
+test "relative roots and database links use the same real boundary" {
+    provide { std.sys.Host } {
+        assert within_root(".", "src") == .Ready(std.path.resolve("src")?)
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.path.resolve(tmp.path())?
+        let root = "$base/app"
+        std.sys.Fs.make_dir_all("$root/.custom")?
+        std.sys.Fs.symlink("$base/missing", "$root/.custom/bloodcodegraph.db")?
+        assert select_project(root, .None, ".custom") is .Outside
+        assert !std.sys.Fs.exists("$base/missing")?
+        std.sys.write_text("$root/config.yml", "token: |\n  fixture: hidden\nport: 5")?
+        std.sys.Fs.symlink("$root/config.yml", "$root/plain")?
+        std.sys.Fs.symlink("$root/config.yml", "$root/alias.properties")?
+        assert read_snippet(root, "alias.properties", 2, 2) == .Ready("[REDACTED]")
+        assert read_snippet(root, "plain", 2, 3) == .Ready("[REDACTED]\nport: [REDACTED]")
+    }
+}
+
+test "properties continuations cannot be mistaken for keys" {
+    assert redact_snippet("a.properties", "key=one\\\nfixture=two") == "key=[REDACTED]\n[REDACTED]"
+}
