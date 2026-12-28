@@ -1,0 +1,485 @@
+namespace bloodcodegraph.resolve
+
+// Explicit bindings are authoritative. These are node IDs, distinct from
+// the extractor's candidate spellings in UnresolvedRef.candidates.
+pub enum NameSearch {
+    Open
+    Restricted(Vec<str>)
+    Blocked
+}
+
+priv fn allows_id(scope: NameSearch, id: str) -> bool {
+    match scope {
+        .Open => true
+        .Restricted(ids) => ids.contains(id)
+        .Blocked => false
+    }
+}
+
+priv fn name_family(lang: bloodcodegraph.model.Language) -> str {
+    match lang {
+        .Java | .Kotlin | .Scala => "jvm"
+        .Swift | .ObjC => "apple"
+        .TypeScript | .JavaScript | .Tsx | .Jsx => "web"
+        .C | .Cpp => "c"
+        .CSharp | .Razor => "dotnet"
+        _ => ""
+    }
+}
+
+pub fn is_known_language_family(lang: bloodcodegraph.model.Language) -> bool {
+    !name_family(lang).is_empty()
+}
+
+pub fn same_language_family(a: bloodcodegraph.model.Language, b: bloodcodegraph.model.Language) -> bool {
+    a == b || (is_known_language_family(a) && name_family(a) == name_family(b))
+}
+
+pub fn crosses_known_family(a: bloodcodegraph.model.Language, b: bloodcodegraph.model.Language) -> bool {
+    is_known_language_family(a) && is_known_language_family(b) && !same_language_family(a, b)
+}
+
+priv fn language_allowed(n: bloodcodegraph.model.Node, r: UnresolvedRef) -> bool {
+    match r.reference_kind {
+        .References | .FunctionRef => same_language_family(n.language, r.language)
+        .Imports => !crosses_known_family(n.language, r.language)
+        _ => true
+    }
+}
+
+pub fn compute_path_proximity(left: str, right: str) -> u64 {
+    let a = left.split("/")
+    let b = right.split("/")
+    let shared: u64 = 0
+    while shared < 6 && shared + 1 < a.len() && shared + 1 < b.len() && a[shared] == b[shared] {
+        shared += 1
+    }
+    std.num.min(80, shared * 15)
+}
+
+priv fn name_hit(r: UnresolvedRef, id: str, confidence: f64, by: ResolvedBy) -> Option<ResolvedRef> {
+    .Some(ResolvedRef { original: r.clone(), target_node_id: id.clone(), confidence: confidence, resolved_by: by })
+}
+
+priv fn exact_score(r: UnresolvedRef, n: bloodcodegraph.model.Node, proximity: u64) -> f64 {
+    let score = if n.language == r.language { 50.0 } else { -80.0 }
+    score += proximity.to_f64()
+    if n.file_path == r.file_path {
+        score += 100.0
+        let distance = if n.start_line > r.line { n.start_line - r.line } else { r.line - n.start_line }
+        if distance < 200 { score += 20.0 - distance.to_f64() / 10.0 }
+    }
+    let callable = n.kind == .Function || n.kind == .Method
+    if callable && (r.reference_kind == .Calls || r.reference_kind == .Decorates) { score += 25.0 }
+    if r.reference_kind == .Instantiates && (n.kind == .Class || n.kind == .Struct || n.kind == .Interface) { score += 25.0 }
+    if r.reference_kind == .Decorates && (n.kind == .Class || n.kind == .Interface) { score += 15.0 }
+    if n.is_exported is .Some(true) { score += 10.0 }
+    score
+}
+
+pub fn match_by_exact_name(r: UnresolvedRef, mut ctx: ResolutionContext, scope: NameSearch)
+    -> Option<ResolvedRef> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let nodes = ctx.get_nodes_by_name(r.reference_name)?
+    let eligible: Vec<u64> = []
+    for i in 0..nodes.len() {
+        if allows_id(scope, nodes[i].id) && language_allowed(nodes[i], r) { eligible.push(i) }
+    }
+    if eligible.len() == 1 {
+        let n = nodes[eligible[0]]
+        return name_hit(r, n.id, if n.language == r.language { 0.9 } else { 0.5 }, .ExactMatch)
+    }
+    // Keep the first equal score in context order. A negative score may
+    // leave the entire pool unresolved when all candidates are foreign.
+    let best = -1.0
+    let hit: Option<ResolvedRef> = .None
+    for i in eligible {
+        let proximity = compute_path_proximity(r.file_path, nodes[i].file_path)
+        let score = exact_score(r, nodes[i], proximity)
+        if score > best {
+            best = score
+            hit = name_hit(r, nodes[i].id, if proximity >= 30 { 0.7 } else { 0.4 }, .ExactMatch)
+        }
+    }
+    move hit
+}
+
+pub fn match_by_qualified_name(r: UnresolvedRef, mut ctx: ResolutionContext, scope: NameSearch)
+    -> Option<ResolvedRef> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let name = r.reference_name
+    if !name.contains("::") && !name.contains(".") { return .None }
+    let exact = ctx.get_nodes_by_qualified_name(name)?
+    let count: u64 = 0
+    let id = ""
+    for n in exact {
+        if allows_id(scope, n.id) {
+            count += 1
+            id = n.id.clone()
+        }
+    }
+    if count == 1 { return name_hit(r, id, 0.95, .QualifiedName) }
+    let tail = ""
+    for part in name.replace(":", ".").split(".") {
+        if !part.is_empty() { tail = part.clone() }
+    }
+    if tail.is_empty() { return .None }
+    for n in ctx.get_nodes_by_name(tail)? {
+        if allows_id(scope, n.id) && n.qualified_name.ends_with(name) {
+            return name_hit(r, n.id, 0.85, .QualifiedName)
+        }
+    }
+    .None
+}
+
+pub fn match_fuzzy(r: UnresolvedRef, mut ctx: ResolutionContext) -> Option<ResolvedRef> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let count: u64 = 0
+    let local = false
+    let id = ""
+    for n in ctx.get_nodes_by_lower_name(std.text.ascii_lower_str(r.reference_name))? {
+        if n.kind != .Function && n.kind != .Method && n.kind != .Class { continue }
+        if !language_allowed(n, r) { continue }
+        if n.language == r.language && !local {
+            count = 0
+            local = true
+        }
+        if local && n.language != r.language { continue }
+        count += 1
+        id = n.id.clone()
+    }
+    if count != 1 { return .None }
+    name_hit(r, id, if local { 0.5 } else { 0.3 }, .Fuzzy)
+}
+
+priv fn short_extension(name: str) -> bool {
+    let dot = std.text.rfind(name, ".") ?? return false
+    if dot + 1 >= name.len() || name.len() > dot + 5 || !std.text.is_ascii_alpha(name.byte(dot + 1)) { return false }
+    for i in dot + 1..name.len() { if !std.text.is_ascii_alnum(name.byte(i)) { return false } }
+    true
+}
+
+priv fn name_dir(path: str) -> str {
+    let slash = std.text.rfind(path, "/") ?? 0
+    path[0..slash].clone()
+}
+
+pub fn match_by_file_path(r: UnresolvedRef, mut ctx: ResolutionContext, scope: NameSearch)
+    -> Option<ResolvedRef> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let name = r.reference_name
+    if !name.contains("/") && !short_extension(name) { return .None }
+    let parts = name.split("/")
+    let base = parts[parts.len() - 1]
+    if base.is_empty() { return .None }
+    let dir = name_dir(r.file_path)
+    let count: u64 = 0
+    let only = ""
+    let best: u64 = 0
+    let hit: Option<ResolvedRef> = .None
+    for n in ctx.get_nodes_by_name(base)? {
+        if n.kind != .File || !allows_id(scope, n.id) { continue }
+        count += 1
+        only = n.id.clone()
+        if n.qualified_name == name || n.file_path == name { return name_hit(r, n.id, 0.95, .FilePath) }
+        if !n.qualified_name.ends_with(name) && !n.file_path.ends_with(name) { continue }
+        let score = compute_path_proximity(r.file_path, n.file_path)
+        if same_language_family(n.language, r.language) { score += 5 }
+        // Same directory outranks every other suffix. Rust max_by_key
+        // selects the last candidate when the remaining scores tie.
+        if name_dir(n.file_path) == dir { score += 100 }
+        if score >= best {
+            best = score
+            hit = name_hit(r, n.id, 0.85, .FilePath)
+        }
+    }
+    if hit is .None && count == 1 { return name_hit(r, only, 0.7, .FilePath) }
+    move hit
+}
+
+priv fn method_scope(name: str) -> str {
+    let end = std.text.rfind(name, "::") ?? 0
+    name[0..end].clone()
+}
+
+priv fn swift_scope_matches(owner: str, qualified: str) -> bool {
+    let prefix = method_scope(qualified)
+    !owner.is_empty() && !prefix.is_empty() &&
+        (owner == prefix || owner.ends_with("::$prefix") || prefix.ends_with("::$owner"))
+}
+
+pub fn match_function_ref(r: UnresolvedRef, mut ctx: ResolutionContext, scope: NameSearch)
+    -> Option<ResolvedRef> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let name = r.reference_name
+    if name.starts_with("this.") { return .None }
+    let scoped = name.contains("::")
+    let bare_functions = match r.language {
+        .TypeScript | .Tsx | .JavaScript | .Jsx | .Cpp | .Python | .Php => true
+        _ => false
+    }
+    let parts = name.split("::")
+    let nodes = ctx.get_nodes_by_name(parts[parts.len() - 1])?
+    let owner = ""
+    let checked_owner = false
+    let local = false
+    let methods_only = true
+    let count: u64 = 0
+    let first_line = std.u64.MAX
+    let id = ""
+    for n in nodes {
+        if n.kind != .Function && n.kind != .Method { continue }
+        if n.id == r.from_node_id || !allows_id(scope, n.id) || !same_language_family(n.language, r.language) { continue }
+        if scoped {
+            if n.qualified_name != name && !n.qualified_name.ends_with("::$name") { continue }
+        } else if n.kind == .Method {
+            if bare_functions { continue }
+            if r.language == .Swift {
+                if !checked_owner {
+                    checked_owner = true
+                    if ctx.get_node_by_id(r.from_node_id)? is .Some(source) { owner = method_scope(source.qualified_name) }
+                }
+                if !swift_scope_matches(owner, n.qualified_name) { continue }
+            }
+        }
+        if !local && n.file_path == r.file_path {
+            local = true
+            methods_only = true
+            count = 0
+        }
+        if local && n.file_path != r.file_path { continue }
+        if n.kind != .Method { methods_only = false }
+        if count == 0 || n.start_line < first_line {
+            first_line = n.start_line
+            id = n.id.clone()
+        }
+        count += 1
+    }
+    if count == 0 || (!local && count > 1) { return .None }
+    if !scoped && r.language == .Swift && methods_only && count > 1 { return .None }
+    let confidence = if scoped || count > 1 { 0.9 } else if local { 0.95 } else { 0.8 }
+    name_hit(r, id, confidence, .FunctionRef)
+}
+
+priv fn receiver_type(receiver: str) -> str {
+    if receiver.is_empty() { return "" }
+    let first = std.text.decode_char(receiver, 0)
+    let out = ""
+    out.push_char(std.text.upper_char(first.c))
+    out.push(receiver[first.len..receiver.len()])
+    move out
+}
+
+pub fn is_built_in_or_external(r: UnresolvedRef, mut ctx: ResolutionContext) -> bool needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let name = r.reference_name
+    match r.language {
+        .TypeScript | .Tsx | .JavaScript | .Jsx => js_built_ins(name) || react_hooks(name) ||
+            name.starts_with("console.") || name.starts_with("Math.") || name.starts_with("JSON.")
+        .Python => {
+            if python_built_ins(name) { return true }
+            let dot = name.find(".") ?? name.len()
+            if dot < name.len() {
+                let receiver = name[0..dot]
+                if python_built_in_types(receiver) { return true }
+                if python_built_in_methods(name[dot + 1..name.len()]) {
+                    return ctx.get_nodes_by_name(receiver_type(receiver))?.is_empty()
+                }
+            }
+            python_built_in_methods(name) && ctx.get_nodes_by_name(name)?.is_empty()
+        }
+        .Go => {
+            let dot = name.find(".") ?? name.len()
+            go_built_ins(name) || (dot < name.len() && go_stdlib_packages(name[0..dot]))
+        }
+        .Pascal => pascal_unit_prefixes(name) || pascal_built_ins(name)
+        .C | .Cpp => name.starts_with("std::") ||
+            ((c_built_ins(name) || cpp_built_ins(name)) && ctx.get_nodes_by_name(name)?.is_empty())
+        _ => false
+    }
+}
+
+// Language-specific imports and receiver inference can call the individual
+// strategies above. A restricted miss must never widen to a fuzzy lookup.
+pub fn match_names(r: UnresolvedRef, mut ctx: ResolutionContext, scope: NameSearch)
+    -> Option<ResolvedRef> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    if scope is .Blocked { return .None }
+    if scope is .Open && is_built_in_or_external(r, mut ctx)? { return .None }
+    if r.reference_kind == .FunctionRef { return match_function_ref(r, mut ctx, scope)? }
+    if move match_by_file_path(r, mut ctx, scope)? is .Some(hit) { return .Some(move hit) }
+    if move match_by_qualified_name(r, mut ctx, scope)? is .Some(hit) { return .Some(move hit) }
+    if move match_by_exact_name(r, mut ctx, scope)? is .Some(hit) { return .Some(move hit) }
+    if scope is .Open { return match_fuzzy(r, mut ctx)? }
+    .None
+}
+
+// RustCodeGraph 2.9.13 resolution/index/builtins_{core,native} (MIT).
+priv fn js_built_ins(name: str) -> bool {
+    match name {
+        "console" | "window" | "document" | "global" | "process" => true
+        "Promise" | "Array" | "Object" | "String" | "Number" => true
+        "Boolean" | "Date" | "Math" | "JSON" | "RegExp" => true
+        "Error" | "Map" | "Set" | "setTimeout" | "setInterval" => true
+        "clearTimeout" | "clearInterval" | "fetch" | "require" | "module" => true
+        "exports" | "__dirname" | "__filename" => true
+        _ => false
+    }
+}
+
+priv fn react_hooks(name: str) -> bool {
+    match name {
+        "useState" | "useEffect" | "useContext" | "useReducer" | "useCallback" => true
+        "useMemo" | "useRef" | "useLayoutEffect" | "useImperativeHandle" | "useDebugValue" => true
+        _ => false
+    }
+}
+
+priv fn python_built_ins(name: str) -> bool {
+    match name {
+        "print" | "len" | "range" | "str" | "int" => true
+        "float" | "list" | "dict" | "set" | "tuple" => true
+        "open" | "input" | "type" | "isinstance" | "hasattr" => true
+        "getattr" | "setattr" | "super" | "self" | "cls" => true
+        "None" | "True" | "False" => true
+        _ => false
+    }
+}
+
+priv fn python_built_in_types(name: str) -> bool {
+    match name {
+        "list" | "dict" | "set" | "tuple" | "str" => true
+        "int" | "float" | "bool" | "bytes" | "bytearray" => true
+        "frozenset" | "object" | "super" => true
+        _ => false
+    }
+}
+
+priv fn python_built_in_methods(name: str) -> bool {
+    match name {
+        "append" | "extend" | "insert" | "remove" | "pop" => true
+        "clear" | "sort" | "reverse" | "copy" | "update" => true
+        "keys" | "values" | "items" | "get" | "add" => true
+        "discard" | "union" | "intersection" | "difference" | "split" => true
+        "join" | "strip" | "lstrip" | "rstrip" | "replace" => true
+        "lower" | "upper" | "startswith" | "endswith" | "find" => true
+        "index" | "count" | "encode" | "decode" | "format" => true
+        "isdigit" | "isalpha" | "isalnum" | "read" | "write" => true
+        "readline" | "readlines" | "close" | "flush" | "seek" => true
+        _ => false
+    }
+}
+
+priv fn go_stdlib_packages(name: str) -> bool {
+    match name {
+        "fmt" | "os" | "io" | "net" | "http" => true
+        "log" | "math" | "sort" | "sync" | "time" => true
+        "path" | "bytes" | "strings" | "strconv" | "errors" => true
+        "context" | "json" | "xml" | "csv" | "html" => true
+        "template" | "regexp" | "reflect" | "runtime" | "testing" => true
+        "flag" | "bufio" | "crypto" | "encoding" | "filepath" => true
+        "hash" | "mime" | "rand" | "signal" | "sql" => true
+        "syscall" | "unicode" | "unsafe" | "atomic" | "binary" => true
+        "debug" | "exec" | "heap" | "ring" | "scanner" => true
+        "tar" | "zip" | "gzip" | "zlib" | "tls" => true
+        "url" | "user" | "pprof" | "trace" | "ast" => true
+        "build" | "parser" | "printer" | "token" | "types" => true
+        "cgo" | "plugin" | "race" | "ioutil" | "utilruntime" => true
+        "utilwait" | "utilnet" => true
+        _ => false
+    }
+}
+
+priv fn go_built_ins(name: str) -> bool {
+    match name {
+        "make" | "new" | "len" | "cap" | "append" => true
+        "copy" | "delete" | "close" | "panic" | "recover" => true
+        "print" | "println" | "complex" | "real" | "imag" => true
+        "error" | "nil" | "true" | "false" | "iota" => true
+        "int" | "int8" | "int16" | "int32" | "int64" => true
+        "uint" | "uint8" | "uint16" | "uint32" | "uint64" => true
+        "uintptr" | "float32" | "float64" | "complex64" | "complex128" => true
+        "string" | "bool" | "byte" | "rune" | "any" => true
+        _ => false
+    }
+}
+
+priv fn pascal_unit_prefixes(name: str) -> bool {
+    name.starts_with("System.") ||
+    name.starts_with("Winapi.") ||
+    name.starts_with("Vcl.") ||
+    name.starts_with("Fmx.") ||
+    name.starts_with("Data.") ||
+    name.starts_with("Datasnap.") ||
+    name.starts_with("Soap.") ||
+    name.starts_with("Xml.") ||
+    name.starts_with("Web.") ||
+    name.starts_with("REST.") ||
+    name.starts_with("FireDAC.") ||
+    name.starts_with("IBX.") ||
+    name.starts_with("IdHTTP") ||
+    name.starts_with("IdTCP") ||
+    name.starts_with("IdSSL")
+}
+
+priv fn pascal_built_ins(name: str) -> bool {
+    match name {
+        "System" | "SysUtils" | "Classes" | "Types" | "Variants" => true
+        "StrUtils" | "Math" | "DateUtils" | "IOUtils" | "Generics.Collections" => true
+        "Generics.Defaults" | "Rtti" | "TypInfo" | "SyncObjs" | "RegularExpressions" => true
+        "SysInit" | "Windows" | "Messages" | "Graphics" | "Controls" => true
+        "Forms" | "Dialogs" | "StdCtrls" | "ExtCtrls" | "ComCtrls" => true
+        "Menus" | "ActnList" | "WriteLn" | "Write" | "ReadLn" => true
+        "Read" | "Inc" | "Dec" | "Ord" | "Chr" => true
+        "Length" | "SetLength" | "High" | "Low" | "Assigned" => true
+        "FreeAndNil" | "Format" | "IntToStr" | "StrToInt" | "FloatToStr" => true
+        "StrToFloat" | "Trim" | "UpperCase" | "LowerCase" | "Pos" => true
+        "Copy" | "Delete" | "Insert" | "Now" | "Date" => true
+        "Time" | "DateToStr" | "StrToDate" | "Raise" | "Exit" => true
+        "Break" | "Continue" | "Abort" | "True" | "False" => true
+        "nil" | "Self" | "Result" | "Create" | "Destroy" => true
+        "Free" | "TObject" | "TComponent" | "TPersistent" | "TInterfacedObject" => true
+        "TList" | "TStringList" | "TStrings" | "TStream" | "TMemoryStream" => true
+        "TFileStream" | "Exception" | "EAbort" | "EConvertError" | "EAccessViolation" => true
+        "IInterface" | "IUnknown" => true
+        _ => false
+    }
+}
+
+priv fn c_built_ins(name: str) -> bool {
+    match name {
+        "printf" | "fprintf" | "sprintf" | "snprintf" | "scanf" => true
+        "fscanf" | "sscanf" | "malloc" | "calloc" | "realloc" => true
+        "free" | "memcpy" | "memmove" | "memset" | "memcmp" => true
+        "memchr" | "strlen" | "strcpy" | "strncpy" | "strcat" => true
+        "strncat" | "strcmp" | "strncmp" | "strstr" | "strchr" => true
+        "strrchr" | "strtok" | "strdup" | "fopen" | "fclose" => true
+        "fread" | "fwrite" | "fgets" | "fputs" | "fputc" => true
+        "fgetc" | "feof" | "ferror" | "fflush" | "fseek" => true
+        "ftell" | "rewind" | "exit" | "abort" | "atexit" => true
+        "atoi" | "atol" | "atof" | "strtol" | "strtoul" => true
+        "strtod" | "qsort" | "bsearch" | "abs" | "labs" => true
+        "rand" | "srand" | "sin" | "cos" | "tan" => true
+        "sqrt" | "pow" | "log" | "log10" | "exp" => true
+        "ceil" | "floor" | "fabs" | "time" | "clock" => true
+        "difftime" | "mktime" | "localtime" | "gmtime" | "strftime" => true
+        "asctime" | "assert" | "errno" | "perror" | "remove" => true
+        "rename" | "tmpfile" | "tmpnam" | "getenv" | "system" => true
+        "signal" | "raise" | "setjmp" | "longjmp" | "va_start" => true
+        "va_end" | "va_arg" | "va_copy" | "NULL" | "EOF" => true
+        "BUFSIZ" | "FILENAME_MAX" | "RAND_MAX" | "EXIT_SUCCESS" | "EXIT_FAILURE" => true
+        "size_t" | "ptrdiff_t" | "wchar_t" | "intptr_t" | "uintptr_t" => true
+        "int8_t" | "int16_t" | "int32_t" | "int64_t" | "uint8_t" => true
+        "uint16_t" | "uint32_t" | "uint64_t" | "FILE" | "stat" => true
+        "lstat" | "fstat" | "open" | "close" | "read" => true
+        "write" | "pipe" | "fork" | "exec" | "waitpid" => true
+        "getpid" | "getppid" | "kill" | "sleep" | "usleep" => true
+        "pthread_create" | "pthread_join" | "pthread_mutex_lock" | "pthread_mutex_unlock" | "dlopen" => true
+        "dlsym" | "dlclose" => true
+        _ => false
+    }
+}
+
+priv fn cpp_built_ins(name: str) -> bool {
+    match name {
+        "cout" | "cin" | "cerr" | "clog" | "endl" => true
+        "flush" | "ws" | "std" | "nullptr" | "true" => true
+        "false" | "this" | "sizeof" | "alignof" | "typeid" => true
+        "static_cast" | "dynamic_cast" | "reinterpret_cast" | "const_cast" | "make_unique" => true
+        "make_shared" | "make_pair" | "move" | "forward" | "swap" => true
+        _ => false
+    }
+}

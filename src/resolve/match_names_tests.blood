@@ -1,0 +1,155 @@
+namespace bloodcodegraph.resolve
+
+priv fn name_node(id: str, kind: bloodcodegraph.model.NodeKind, name: str, qualified: str,
+    path: str, lang: bloodcodegraph.model.Language, line: u64) -> bloodcodegraph.model.Node {
+    bloodcodegraph.model.Node { id: id.clone(), kind: kind, name: name.clone(), qualified_name: qualified.clone(),
+        file_path: path.clone(), language: lang, start_line: line, end_line: line, start_column: 0, end_column: 8, updated_at: 1 }
+}
+
+priv fn lookup(name: str, kind: bloodcodegraph.model.ReferenceKind, lang: bloodcodegraph.model.Language) -> UnresolvedRef {
+    UnresolvedRef { from_node_id: "source", reference_name: name.clone(), reference_kind: kind,
+        line: 50, column: 4, file_path: "apps/a/src/main", language: lang }
+}
+
+priv fn expect_name(hit: Option<ResolvedRef>, id: str, by: ResolvedBy, confidence: f64) {
+    assert hit is .Some(_)
+    if hit is .Some(h) {
+        assert h.target_node_id == id
+        assert h.resolved_by == by
+        assert h.confidence == confidence
+    }
+}
+
+priv fn name_context(root: str, nodes: Vec<bloodcodegraph.model.Node>) -> ResolutionContext
+    needs { std.sys.Fs, std.sys.Env, bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError, std.sys.IoError } {
+    let db = bloodcodegraph.db.open_graph(root, "")?
+    errdefer db.close()
+    for n in nodes { db.insert_node(n)? }
+    ResolutionContext.new(root, move db)
+}
+
+test "exact scoring respects kind, app proximity, line distance and stable equal scores" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let ctx = name_context(tmp.path(), [
+            name_node("class", .Class, "Run", "Run", "apps/a/src/type", .Python, 1),
+            name_node("method", .Method, "Run", "B::Run", "apps/b/src/b", .Python, 1),
+            name_node("func", .Function, "Run", "a.Run", "apps/a/src/a", .Python, 1),
+            name_node("first", .Function, "go", "c.go", "apps/c/src/x", .Python, 1),
+            name_node("second", .Function, "go", "d.go", "apps/d/src/x", .Python, 1),
+            name_node("far", .Function, "near", "far", "apps/a/src/main", .Python, 400),
+            name_node("near", .Function, "near", "near", "apps/a/src/main", .Python, 49)
+        ])?
+        defer ctx.close()
+        let call = lookup("Run", .Calls, .Python)
+        expect_name(match_names(call, mut ctx, .Open)?, "func", .ExactMatch, 0.7)
+        expect_name(match_names(lookup("Run", .Instantiates, .Python), mut ctx, .Open)?, "class", .ExactMatch, 0.7)
+        expect_name(match_names(call, mut ctx, .Restricted(["method"]))?, "method", .ExactMatch, 0.9)
+        expect_name(match_names(lookup("go", .Calls, .Python), mut ctx, .Open)?, "first", .ExactMatch, 0.4)
+        expect_name(match_names(lookup("near", .Calls, .Python), mut ctx, .Open)?, "near", .ExactMatch, 0.7)
+    }
+}
+
+test "fuzzy requires uniqueness and explicit failures cannot fall through" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let ctx = name_context(tmp.path(), [
+            name_node("f", .Function, "Serve", "Serve", "src/x", .TypeScript, 1),
+            name_node("j", .Method, "Serve", "J.Serve", "src/y", .Java, 1),
+            name_node("x", .Class, "Copy", "Copy", "x", .TypeScript, 1),
+            name_node("y", .Function, "copy", "copy", "y", .TypeScript, 1)
+        ])?
+        defer ctx.close()
+        let r = lookup("serve", .Calls, .TypeScript)
+        expect_name(match_names(r, mut ctx, .Open)?, "f", .Fuzzy, 0.5)
+        assert match_names(r, mut ctx, .Blocked)? is .None
+        assert match_names(r, mut ctx, .Restricted(["f"]))? is .None
+        assert match_names(lookup("Serve", .Calls, .TypeScript), mut ctx, .Restricted([]))? is .None
+        assert match_names(lookup("COPY", .Calls, .TypeScript), mut ctx, .Open)? is .None
+        expect_name(match_names(lookup("serve", .References, .Jsx), mut ctx, .Open)?, "f", .Fuzzy, 0.3)
+        assert match_names(lookup("Serve", .Imports, .Swift), mut ctx, .Open)? is .None
+    }
+}
+
+test "qualified and file matches retain exact, suffix and basename evidence" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let ctx = name_context(tmp.path(), [
+            name_node("m", .Method, "save", "user.ts::User::save", "user.ts", .TypeScript, 1),
+            name_node("other", .File, "user.ts", "apps/b/user.ts", "apps/b/user.ts", .TypeScript, 1),
+            name_node("local", .File, "user.ts", "apps/a/src/user.ts", "apps/a/src/user.ts", .TypeScript, 1)
+        ])?
+        defer ctx.close()
+        expect_name(match_names(lookup("user.ts::User::save", .Calls, .TypeScript), mut ctx, .Open)?, "m", .QualifiedName, 0.95)
+        expect_name(match_names(lookup("User::save", .Calls, .TypeScript), mut ctx, .Open)?, "m", .QualifiedName, 0.85)
+        expect_name(match_names(lookup("apps/b/user.ts", .Imports, .TypeScript), mut ctx, .Open)?, "other", .FilePath, 0.95)
+        expect_name(match_names(lookup("user.ts", .Imports, .TypeScript), mut ctx, .Open)?, "local", .FilePath, 0.85)
+        let missing = lookup("./user.ts", .Imports, .TypeScript)
+        assert match_names(missing, mut ctx, .Open)? is .None
+        expect_name(match_names(missing, mut ctx, .Restricted(["other"]))?, "other", .FilePath, 0.7)
+    }
+}
+
+test "function references reject self, bare methods and ambiguous remote scopes" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let ctx = name_context(tmp.path(), [
+            name_node("source", .Function, "self", "self", "apps/a/src/main", .Cpp, 1),
+            name_node("a", .Method, "run", "lib::A::run", "a", .Cpp, 1),
+            name_node("b", .Method, "run", "pkg::A::run", "b", .Cpp, 1),
+            name_node("fn", .Function, "run", "run", "c", .Cpp, 1)
+        ])?
+        defer ctx.close()
+        assert match_names(lookup("self", .FunctionRef, .Cpp), mut ctx, .Open)? is .None
+        expect_name(match_names(lookup("run", .FunctionRef, .Cpp), mut ctx, .Open)?, "fn", .FunctionRef, 0.8)
+        let scoped = lookup("A::run", .FunctionRef, .Cpp)
+        assert match_names(scoped, mut ctx, .Open)? is .None
+        expect_name(match_names(scoped, mut ctx, .Restricted(["b"]))?, "b", .FunctionRef, 0.9)
+    }
+}
+
+test "Swift method references require matching owner and reject local overloads" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let ctx = name_context(tmp.path(), [
+            name_node("source", .Method, "main", "mod::A::main", "apps/a/src/main", .Swift, 1),
+            name_node("b", .Method, "save", "B::save", "apps/a/src/main", .Swift, 2),
+            name_node("a", .Method, "save", "A::save", "apps/a/src/main", .Swift, 3),
+            name_node("x", .Method, "go", "A::go", "apps/a/src/main", .Swift, 4),
+            name_node("y", .Method, "go", "A::go", "apps/a/src/main", .Swift, 5)
+        ])?
+        defer ctx.close()
+        expect_name(match_names(lookup("save", .FunctionRef, .Swift), mut ctx, .Open)?, "a", .FunctionRef, 0.95)
+        assert match_names(lookup("go", .FunctionRef, .Swift), mut ctx, .Open)? is .None
+    }
+}
+
+test "builtins suppress false edges while project receivers and native wrappers survive" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let ctx = name_context(tmp.path(), [
+            name_node("hook", .Function, "useState", "useState", "x", .Tsx, 1),
+            name_node("wrap", .Function, "printf", "printf", "a", .C, 1),
+            name_node("box", .Class, "Box", "Box", "b", .Python, 1)
+        ])?
+        defer ctx.close()
+        let hook = lookup("useState", .Calls, .Tsx)
+        assert match_names(hook, mut ctx, .Open)? is .None
+        expect_name(match_names(hook, mut ctx, .Restricted(["hook"]))?, "hook", .ExactMatch, 0.9)
+        expect_name(match_names(lookup("printf", .Calls, .C), mut ctx, .Open)?, "wrap", .ExactMatch, 0.9)
+        assert is_built_in_or_external(lookup("malloc", .Calls, .Cpp), mut ctx)?
+        assert is_built_in_or_external(lookup("std::move", .Calls, .Cpp), mut ctx)?
+        assert is_built_in_or_external(lookup("System.IO", .Imports, .Pascal), mut ctx)?
+        assert is_built_in_or_external(lookup("fmt.Println", .Calls, .Go), mut ctx)?
+        assert is_built_in_or_external(lookup("console.log", .Calls, .JavaScript), mut ctx)?
+        assert is_built_in_or_external(lookup("list.append", .Calls, .Python), mut ctx)?
+        assert is_built_in_or_external(lookup("items.append", .Calls, .Python), mut ctx)?
+        assert !is_built_in_or_external(lookup("box.append", .Calls, .Python), mut ctx)?
+    }
+}
