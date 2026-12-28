@@ -1,0 +1,199 @@
+namespace bloodcodegraph.framework
+
+priv fn py_registry() -> FrameworkRegistry {
+    let rules = FrameworkRegistry.new()
+    register_pyweb(mut rules)
+    move rules
+}
+
+// Expected identities and source locations from RustCodeGraph 2.9.13.
+priv fn check_py_route(node: bloodcodegraph.model.Node, ref: bloodcodegraph.resolve.UnresolvedRef,
+    id: str, qualified: str, line: u64, handler: str) {
+    assert node.kind == .Route && node.id == id && node.qualified_name == qualified
+    assert node.start_line == line && node.end_line == line && node.is_exported == .Some(true)
+    assert ref.from_node_id == id && ref.line == line && ref.column == 0 && ref.reference_name == handler
+    assert ref.file_path == node.file_path && ref.language == .Python
+}
+
+priv fn py_fixture(db: bloodcodegraph.db.Connection, root: str, path: str, source: str)
+    needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { std.sys.IoError, bloodcodegraph.db.SqlError } {
+    std.sys.write_text("$root/$path", source)?
+    let result = bloodcodegraph.extract.extract_python(path, source)
+    assert result.errors.is_empty()
+    db.upsert_file(bloodcodegraph.model.FileRecord { path: path.clone(), content_hash: source.clone(),
+        language: .Python, size: source.len(), modified_at: 1, indexed_at: 1, node_count: result.nodes.len() })?
+    for node in result.nodes { db.insert_node(node)? }
+}
+
+test "Django URLConf preserves include imports, class views, legacy paths and router prefixes" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, PyWebHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let source = r#"# path('hidden/', nope)
+urlpatterns = [
+ path('api/', include('api.urls')),
+ path('users/', views.UserListView.as_view()),
+ re_path(r'^old/$', home), url('foo/', views.foo)
+]
+router.register(r'^users/$', views.UserViewSet)
+router.register('skip', Other)
+"#
+        py_fixture(db, root, "urls.py", source)?
+        py_fixture(db, root, "views.py", "class UserListView: pass\nclass UserViewSet: pass")?
+        py_fixture(db, root, "forms.py", "class UserForm: pass")?
+        py_fixture(db, root, "models.py", "class User: pass\nclass ModelIterable:\n    def __iter__(self): pass")?
+        std.sys.write_text("$root/manage.py", "")?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let active = py_registry().detect(mut ctx)
+        assert active.applicable(.Python) == ["django"] && active.applicable(.JavaScript).is_empty()
+        let nodes: Vec<bloodcodegraph.model.Node> = []
+        let refs = active.extract("urls.py", source, .Python, mut nodes)
+        assert nodes.len() == 5 && refs.len() == 5
+        check_py_route(nodes[0], refs[0], "route:urls.py:3:api/", "urls.py::route:api/", 3, "api.urls")
+        check_py_route(nodes[1], refs[1], "route:urls.py:4:users/", "urls.py::route:users/", 4, "UserListView")
+        check_py_route(nodes[2], refs[2], "route:urls.py:5:^old/$", "urls.py::route:^old/$", 5, "home")
+        check_py_route(nodes[3], refs[3], "route:urls.py:5:foo/", "urls.py::route:foo/", 5, "foo")
+        check_py_route(nodes[4], refs[4], "route:urls.py:7:VIEWSET:users", "urls.py::route:users", 7, "UserViewSet")
+        assert refs[0].reference_kind == .Imports && refs[4].reference_kind == .References
+        assert active.claims_reference(.Python, "api.urls") && active.claims_reference(.Python, "_iterable_class")
+        assert nodes[2].name == "^old/$" && nodes[4].name == "VIEWSET /users"
+        let view = active.resolve(refs[1], mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
+        assert view.target_node_id == ctx.get_nodes_by_name("UserListView")?[0].id && view.confidence == 0.8
+        let ref = refs[1].clone()
+        ref.reference_name = "User"
+        assert active.resolve(ref, mut ctx)? is .Some(_)
+        ref.reference_name = "UserForm"
+        let form = active.resolve(ref, mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
+        assert form.target_node_id == ctx.get_nodes_by_name("UserForm")?[0].id
+        ref.reference_name = "_iterable_class"
+        let iter = active.resolve(ref, mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
+        assert iter.target_node_id == ctx.get_nodes_by_name("__iter__")?[0].id && iter.confidence == 0.7
+    }
+}
+
+test "Flask entrypoint, stacked blueprint routes and multiple resource paths" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, PyWebHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let source = r#"from flask import Flask
+app = Flask(__name__)
+users_bp = Blueprint('users', __name__)
+# @app.route('/hidden')
+@users_bp.route('/new', methods=('POST',))
+@app.route('/index', methods=['GET', 'POST'])
+@login_required
+def index(): pass
+@app.route('/home')
+def home(): pass
+api.add_org_resource(Todo, '/todos', '/items', endpoint='ignored')
+"#
+        py_fixture(db, root, "application.py", source)?
+        // Exercise the variable-only resolver independently of assignment classification.
+        db.insert_node(bloodcodegraph.model.Node { id: "admin", kind: .Variable, name: "admin_blueprint",
+            qualified_name: "application.admin_blueprint", file_path: "application.py", language: .Python,
+            start_line: 1, end_line: 1, start_column: 0, end_column: 15, updated_at: 1 })?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let active = py_registry().detect(mut ctx)
+        assert active.applicable(.Python) == ["flask"]
+        let nodes: Vec<bloodcodegraph.model.Node> = []
+        let refs = active.extract("application.py", source, .Python, mut nodes)
+        assert nodes.len() == 5 && refs.len() == 5
+        check_py_route(nodes[0], refs[0], "route:application.py:5:POST:/new", "application.py::POST:/new", 5, "index")
+        check_py_route(nodes[1], refs[1], "route:application.py:6:GET:/index", "application.py::GET:/index", 6, "index")
+        check_py_route(nodes[2], refs[2], "route:application.py:9:GET:/home", "application.py::GET:/home", 9, "home")
+        check_py_route(nodes[3], refs[3], "route:application.py:11:ANY:/todos", "application.py::ANY:/todos", 11, "Todo")
+        check_py_route(nodes[4], refs[4], "route:application.py:11:ANY:/items", "application.py::ANY:/items", 11, "Todo")
+        assert nodes[0].name == "POST /new" && nodes[1].name == "GET /index" && nodes[2].name == "GET /home"
+        assert nodes[3].name == "ANY /todos" && nodes[4].name == "ANY /items"
+        let ref = refs[0].clone()
+        ref.reference_name = "users_bp"
+        // Rust 2.9.13 classifies assignments containing '_' as constants.
+        assert ctx.get_nodes_by_name("users_bp")?[0].kind == .Constant
+        assert active.resolve(ref, mut ctx)? is .None
+        ref.reference_name = "admin_blueprint"
+        let bp = active.resolve(ref, mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
+        assert bp.target_node_id == "admin" && bp.confidence == 0.8 && bp.resolved_by == .Framework
+    }
+}
+
+test "FastAPI empty prefix, async handler and dependency resolution" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, PyWebHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let source = r#"app = FastAPI()
+router = APIRouter()
+# @app.get('/fake')
+@router.post(
+    "", status_code=201)
+@cache()
+async def create(): pass
+@app.get('/items')
+def get_items(): pass
+"#
+        py_fixture(db, root, "main.py", source)?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let active = py_registry().detect(mut ctx)
+        assert active.applicable(.Python) == ["fastapi"]
+        let nodes: Vec<bloodcodegraph.model.Node> = []
+        let refs = active.extract("main.py", source, .Python, mut nodes)
+        assert nodes.len() == 2 && refs.len() == 2
+        check_py_route(nodes[0], refs[0], "route:main.py:4:POST:", "main.py::POST:", 4, "create")
+        check_py_route(nodes[1], refs[1], "route:main.py:8:GET:/items", "main.py::GET:/items", 8, "get_items")
+        assert nodes[0].name == "POST /" && nodes[0].end_column == 6 && nodes[1].name == "GET /items"
+        let dep = active.resolve(refs[1], mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
+        assert dep.target_node_id == ctx.get_nodes_by_name("get_items")?[0].id && dep.confidence == 0.75
+        let ref = refs[0].clone()
+        ref.reference_name = "router"
+        assert active.resolve(ref, mut ctx)? is .Some(_)
+    }
+}
+
+test "project markers gate Python web hooks and comments never create routes" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, PyWebHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.write_text("$root/main.py", "# app = FastAPI()\n")?
+        std.sys.write_text("$root/requirements.txt", "# django flask fastapi\n")?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_graph(root, "")?)
+        defer ctx.close()
+        let active = py_registry().detect(mut ctx)
+        let nodes: Vec<bloodcodegraph.model.Node> = []
+        assert active.applicable(.Python).is_empty()
+        assert active.extract("x.py", "@app.get('/x')\ndef get_x(): pass", .Python, mut nodes).is_empty()
+        assert nodes.is_empty()
+        for key in ["django", "flask", "fastapi"] {
+            assert FrameworkHooks.extract(key, "x.py", "# path('x', f)\n# @bp.route('/x')\n# @app.post('/x')\n@cache()\ndef f(): pass", .Python, []).nodes.is_empty()
+            assert FrameworkHooks.extract(key, "x.txt", "path('x', f)\n@bp.route('/x')\n@app.get('/x')", .Python, []).nodes.is_empty()
+        }
+    }
+}
+
+test "manifest detection respects each framework's file list and case folding" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, PyWebHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.write_text("$root/Pipfile", "Flask = '*'\nDjango = '*'\nFastAPI = '*'")?
+        std.sys.write_text("$root/setup.py", "install_requires = ['Django', 'FastAPI']")?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_graph(root, "")?)
+        defer ctx.close()
+        assert py_registry().detect(mut ctx).applicable(.Python) == ["django", "flask"]
+        std.sys.write_text("$root/pyproject.toml", "dependencies = ['FastAPI']")?
+        ctx.clear_caches()
+        assert py_registry().detect(mut ctx).applicable(.Python) == ["django", "flask", "fastapi"]
+    }
+}

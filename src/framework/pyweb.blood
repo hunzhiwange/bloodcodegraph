@@ -1,0 +1,235 @@
+namespace bloodcodegraph.framework
+
+pub fn register_pyweb(mut rules: FrameworkRegistry) {
+    for key in ["django", "flask", "fastapi"] {
+        rules.register(key, key, .Some([.Python]))
+    }
+}
+
+pub layer PyWebHooks: FrameworkHooks needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite } {
+    fn detect(key: str, mut ctx: bloodcodegraph.resolve.ResolutionContext) -> bool fails { bloodcodegraph.db.SqlError } {
+        let files: Vec<str> = match key {
+            "django" => ["requirements.txt", "setup.py", "pyproject.toml"],
+            "flask" => ["requirements.txt", "pyproject.toml", "Pipfile", "setup.py"],
+            "fastapi" => ["requirements.txt", "pyproject.toml"],
+            _ => return false
+        }
+        for path in files {
+            let content = ctx.read_file(path) ?? continue
+            if std.text.ascii_lower_str(bloodcodegraph.extract.strip_comments_for_regex(content, .Python)).contains(key) { return true }
+        }
+        if key == "django" { return ctx.file_exists("manage.py") }
+        if key == "fastapi" {
+            for path in ["app.py", "main.py", "api.py"] {
+                let source = ctx.read_file(path) ?? continue
+                if bloodcodegraph.extract.strip_comments_for_regex(source, .Python).contains("FastAPI(") { return true }
+            }
+            return false
+        }
+        let count: u64 = 0
+        for path in ctx.get_all_files()? {
+            if !path.ends_with("app.py") && !path.ends_with("application.py") && !path.ends_with("main.py") &&
+                !path.ends_with("wsgi.py") && !path.ends_with("__init__.py") { continue }
+            if count == 50 { break }
+            count += 1
+            let source = ctx.read_file(path) ?? continue
+            let code = bloodcodegraph.extract.strip_comments_for_regex(source, .Python)
+            if code.contains("Flask(") && (code.contains("import flask") || code.contains("from flask")) { return true }
+        }
+        false
+    }
+
+    fn extract(key: str, path: str, source: str, language: bloodcodegraph.model.Language,
+        nodes: Vec<bloodcodegraph.model.Node>) -> bloodcodegraph.resolve.FrameworkExtractionResult {
+        let result = bloodcodegraph.resolve.FrameworkExtractionResult { nodes: [], references: [] }
+        if language != .Python || !path.ends_with(".py") { return move result }
+        let code = bloodcodegraph.extract.strip_comments_for_regex(source, .Python)
+        let index = bloodcodegraph.model.LineIndex.new(code)
+        if key == "django" { django_routes(path, code, index, mut result) }
+        if key == "flask" || key == "fastapi" { decorated_routes(path, code, index, key == "flask", mut result) }
+        move result
+    }
+
+    fn claims_reference(key: str, name: str) -> bool {
+        key == "django" && (name == "_iterable_class" || name.ends_with(".urls"))
+    }
+
+    fn resolve(key: str, reference: bloodcodegraph.resolve.UnresolvedRef, mut ctx: bloodcodegraph.resolve.ResolutionContext)
+        -> Option<bloodcodegraph.resolve.ResolvedRef> fails { bloodcodegraph.db.SqlError } {
+        let name = reference.reference_name.clone()
+        let target: Option<str> = .None
+        let confidence: f64 = 0.8
+        if key == "django" {
+            if name.ends_with("Model") || py_simple_class(name) {
+                target = ctx.resolve_by_name_and_kind(name, [.Class], ["models", "app/models", "src/models"])?
+            }
+            if target is .None && (name.ends_with("View") || name.ends_with("ViewSet")) {
+                target = ctx.resolve_by_name_and_kind(name, [.Class, .Function], ["views", "app/views", "src/views", "api/views"])?
+            }
+            if target is .None && name.ends_with("Form") {
+                target = ctx.resolve_by_name_and_kind(name, [.Class], ["forms", "app/forms", "src/forms"])?
+            }
+            if name == "_iterable_class" {
+                confidence = 0.7
+                target = model_iterator(mut ctx)?
+            }
+        } else if key == "flask" && (name.ends_with("_bp") || name.ends_with("_blueprint")) {
+            target = ctx.resolve_by_name_and_kind(name, [.Variable], [])?
+        } else if key == "fastapi" {
+            if name.ends_with("_router") || name == "router" {
+                target = ctx.resolve_by_name_and_kind(name, [.Variable], ["/routers/", "/api/", "/routes/", "/endpoints/"])?
+            }
+            if target is .None && (name.starts_with("get_") || name.starts_with("Depends")) {
+                confidence = 0.75
+                target = ctx.resolve_by_name_and_kind(name, [.Function], ["/dependencies/", "/deps/", "/core/"])?
+            }
+        }
+        let id = target ?? return .None
+        .Some(bloodcodegraph.resolve.ResolvedRef { original: reference.clone(), target_node_id: id.clone(),
+            confidence, resolved_by: .Framework })
+    }
+
+    fn post_extract(key: str, mut ctx: bloodcodegraph.resolve.ResolutionContext)
+        -> Vec<bloodcodegraph.model.Node> fails { bloodcodegraph.db.SqlError } { [] }
+}
+
+priv fn py_simple_class(name: str) -> bool {
+    if name.len() < 2 || name.byte(0) < 'A' || name.byte(0) > 'Z' { return false }
+    for i in 1..name.len() {
+        if name.byte(i) < 'a' || name.byte(i) > 'z' { return false }
+    }
+    true
+}
+
+priv fn model_iterator(mut ctx: bloodcodegraph.resolve.ResolutionContext) -> Option<str>
+    needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    for owner in ctx.get_nodes_by_name("ModelIterable")? {
+        if owner.kind != .Class { continue }
+        for node in ctx.get_nodes_by_name("__iter__")? {
+            if node.file_path == owner.file_path && node.start_line >= owner.start_line && node.start_line <= owner.end_line {
+                return .Some(node.id.clone())
+            }
+        }
+        break
+    }
+    .None
+}
+
+priv fn py_matches(pattern: str, source: str) -> Vec<regex.Captures> {
+    let matcher = regex.Matcher.compile(pattern, regex.CompileOptions { ucp: true, budget: .Runtime }) catch { _ => return [] }
+    matcher.captures_all(source)
+}
+
+priv fn py_route(mut result: bloodcodegraph.resolve.FrameworkExtractionResult, path: str, line: u64,
+    method: str, route: str, handler: str, kind: bloodcodegraph.model.ReferenceKind) needs { std.sys.Clock } {
+    let node = route_node(path, .Python, line, method, route, std.sys.Clock.wall().ns / 1000000)
+    if method.is_empty() {
+        node.id = "route:$path:$line:$route"
+        node.name = route.clone()
+        node.qualified_name = "$path::route:$route"
+    } else if method == "VIEWSET" {
+        node.name = "VIEWSET /$route"
+        node.qualified_name = "$path::route:$route"
+    } else if route.is_empty() {
+        // The mount point is displayed as / but its identity keeps the empty path.
+        node.name = "$method /"
+    }
+    node.end_column = node.name.len()
+    if !handler.is_empty() {
+        result.references.push(bloodcodegraph.resolve.UnresolvedRef { from_node_id: node.id.clone(),
+            reference_name: handler.clone(), reference_kind: kind, line, column: 0, file_path: path.clone(), language: .Python })
+    }
+    result.nodes.push(move node)
+}
+
+priv fn django_handler(head: str, called: bool) -> str {
+    let parts = head.split(".")
+    // A dotted call such as views.UserView.as_view() names its receiver.
+    let end = parts.len()
+    if called && end > 0 { end -= 1 }
+    while end > 0 && parts[end - 1].is_empty() { end -= 1 }
+    if end == 0 { return "" }
+    let name = parts[end - 1].clone()
+    if std.text.is_ascii_digit(name.byte(0)) { return "" }
+    for i in 0..name.len() {
+        if !std.text.is_ascii_alnum(name.byte(i)) && name.byte(i) != 95 { return "" }
+    }
+    move name
+}
+
+priv fn django_routes(path: str, code: str, index: bloodcodegraph.model.LineIndex,
+    mut result: bloodcodegraph.resolve.FrameworkExtractionResult) needs { std.sys.Clock } {
+    let pattern = r#"\b(?:path|re_path|url)\s*\(\s*r?['"]([^'"]+)['"]\s*,\s*([\w.]+)(?:\s*\(([^)]*)\))?"#
+    for cap in py_matches(pattern, code) {
+        let span = cap.get(0) ?? continue
+        let route = cap.text(code, 1) ?? continue
+        let head = cap.text(code, 2) ?? continue
+        let args = cap.text(code, 3)
+        let handler = django_handler(head, args is .Some(_))
+        let kind = bloodcodegraph.model.ReferenceKind.References
+        if head == "include" && args is .Some(body) {
+            for item in py_matches(r#"^\s*['"]([^'"]+)['"]"#, body) {
+                handler = item.text(body, 1) ?? ""
+                kind = .Imports
+            }
+        }
+        py_route(mut result, path, index.position(span.lo).line, "", route, handler, kind)
+    }
+    for cap in py_matches(r#"\.register\s*\(\s*r?['"]([^'"]+)['"]\s*,\s*([\w.]+)"#, code) {
+        let span = cap.get(0) ?? continue
+        let raw = cap.text(code, 1) ?? continue
+        let parts = (cap.text(code, 2) ?? "").split(".")
+        let view = parts[parts.len() - 1].clone()
+        if !view.ends_with("View") && !view.ends_with("ViewSet") { continue }
+        let start: u64 = 0
+        let end = raw.len()
+        while start < end && raw.byte(start) == '^' { start += 1 }
+        while start < end && raw.byte(end - 1) == 36 { end -= 1 }
+        while start < end && raw.byte(end - 1) == '/' { end -= 1 }
+        py_route(mut result, path, index.position(span.lo).line, "VIEWSET", raw[start..end].clone(), view, .References)
+    }
+}
+
+priv fn decorated_routes(path: str, code: str, index: bloodcodegraph.model.LineIndex, flask: bool,
+    mut result: bloodcodegraph.resolve.FrameworkExtractionResult) needs { std.sys.Clock } {
+    let pattern = if flask {
+        r#"@\w+\.(route)\s*\(\s*['"]([^'"]*)['"](?:\s*,\s*methods\s*=\s*[\[(]([^\])]+)[\])])?\s*\)"#
+    } else {
+        r#"@\w+\.(get|post|put|patch|delete|options|head)\s*\(\s*['"]([^'"]*)['"]"#
+    }
+    let defs = py_matches(r"\n\s*(?:async\s+)?def\s+(\w+)", code)
+    let next: u64 = 0
+    for cap in py_matches(pattern, code) {
+        let span = cap.get(0) ?? continue
+        let route = cap.text(code, 2) ?? ""
+        let method = if flask { "GET" } else { (cap.text(code, 1) ?? "").ascii_upper_str() }
+        if cap.text(code, 3) is .Some(methods) {
+            for item in py_matches(r#"['"]([A-Z]+)['"]"#, methods) {
+                method = item.text(methods, 1) ?? "GET"
+                break
+            }
+        }
+        // Stacked decorators share the first subsequent definition.
+        let handler = ""
+        while next < defs.len() {
+            let pos = defs[next].get(0) ?? break
+            if pos.lo >= span.hi {
+                handler = defs[next].text(code, 1) ?? ""
+                break
+            }
+            next += 1
+        }
+        py_route(mut result, path, index.position(span.lo).line, method, route, handler, .References)
+    }
+    if !flask { return }
+    let resource = r#"\.add\w*[Rr]esource\s*\(\s*(\w+)\s*,\s*((?:['"][^'"]+['"]\s*,?\s*)+)"#
+    for cap in py_matches(resource, code) {
+        let span = cap.get(0) ?? continue
+        let handler = cap.text(code, 1) ?? continue
+        let paths = cap.text(code, 2) ?? continue
+        for item in py_matches(r#"['"]([^'"]+)['"]"#, paths) {
+            let route = item.text(paths, 1) ?? continue
+            py_route(mut result, path, index.position(span.lo).line, "ANY", route, handler, .References)
+        }
+    }
+}
