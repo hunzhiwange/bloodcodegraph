@@ -1,0 +1,191 @@
+namespace bloodcodegraph.tools
+
+test "flow evidence survives maxFiles, distant calls and missing source" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let g = bloodcodegraph.api.CodeGraph.init_sync(tmp.path(),"")?
+        defer g.destroy()
+        g.connection()?.exec(r#"
+          INSERT INTO files VALUES ('entry.ts','a','typescript',1,1,NULL,1,1,NULL),
+          ('mid.ts','b','typescript',1,1,NULL,704,1,NULL),('end.ts','c','typescript',1,1,NULL,1,1,NULL),
+          ('app.test.ts','d','typescript',1,1,NULL,1,1,NULL);
+          INSERT INTO nodes(id,kind,name,qualified_name,file_path,language,start_line,end_line,start_column,end_column,updated_at) VALUES
+          ('a','function','entry','entry','entry.ts','typescript',1,1,0,1,1),
+          ('b','function','middle','middle','mid.ts','typescript',2,704,0,1,1),
+          ('c','function','finish','finish','end.ts','typescript',1,1,0,1,1),
+          ('d','function','check','check','app.test.ts','typescript',1,1,0,1,1);
+          INSERT INTO edges(source,target,kind,line) VALUES
+          ('a','b','calls',1),('b','c','calls',703),('d','c','calls',1),('d','c','calls',2);
+        "#)?
+        std.sys.write_text("${tmp.path()}/entry.ts","function entry(){ middle(); }")?
+        std.sys.write_text("${tmp.path()}/end.ts","function finish(){ return 'END'; }")?
+        let args = std.json.Value.parse(r#"{"query":"entry middle finish","maxFiles":1}"#)?
+        let missing = explore(g,args).content[0].text
+        assert missing.contains("uncovered anchor lines: 2, 703")
+        let src = "// file\nfunction middle() {\n"
+        for i in 0..700 { src.push("// padding\n") }
+        std.sys.write_text("${tmp.path()}/mid.ts","${src} finish('中文🙂');\n}")?
+        let out = explore(g,args).content[0].text
+        assert out.starts_with("## Explore Results (3)\n\n## Flow")
+        assert out.contains("entry (entry.ts:1) --calls--> middle (mid.ts:2) --calls--> finish (end.ts:1)")
+        assert out.contains("1\tfunction entry(){ middle(); }") && out.contains("return 'END'")
+        assert out.contains("2\tfunction middle()") && out.contains("703\t finish('中文🙂');")
+        assert !out.contains("// padding") && out.len() <= 13000
+        assert out.contains("- `finish`: 2 caller(s): check (app.test.ts), middle (mid.ts); tests: app.test.ts")
+        assert out.contains("- `middle`: 1 caller(s): entry (entry.ts); no covering tests")
+        assert !out.contains("- `entry`:")
+        let session = bloodcodegraph.mcp.ExploreSessionState.new()
+        let tail = "function finish(){\n"
+        for i in 0..16 { tail.push(" // useful context\n") }
+        tail.push(" return 'END';\n}")
+        std.sys.write_text("${tmp.path()}/end.ts",tail)?
+        let first = explore_in_session(g,args,session).content[0].text
+        session.record_response(g.get_project_root(),first)
+        let second = explore_in_session(g,args,session).content[0].text
+        assert second.contains("Source already sent in this session: end.ts:1-19")
+        assert second.len() < first.len() && second.contains("1\tfunction entry()")
+        std.sys.write_text("${tmp.path()}/end.ts",tail.replace("END","CHANGED"))?
+        let third = explore_in_session(g,args,session).content[0].text
+        assert !third.contains("Source already sent") && third.contains("return 'CHANGED'")
+        let payload = ""
+        for i in 0..2000 { payload.push("中文🙂") }
+        std.sys.write_text("${tmp.path()}/mid.ts","${src} finish('$payload');\n}")?
+        let big = explore(g,args).content[0].text
+        assert big.contains("uncovered anchor lines: 703") && big.contains("2\tfunction middle()")
+        assert big.contains("bloodcodegraph_node") && big.contains("bloodcodegraph_explore")
+        for section in big.split("#### ") { assert section.len() <= 3800 }
+        let single = explore(g,std.json.Value.parse(r#"{"query":"entry"}"#)?).content[0].text
+        assert !single.contains("Blast radius")
+        assert explore(g,std.json.Value.parse(r#"{"query":"absent"}"#)?).content[0].text == "No results found for `absent`"
+    }
+}
+
+test "large families show signatures, the queried base and unique methods keep their bodies" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let g = bloodcodegraph.api.CodeGraph.init_sync(tmp.path(),"")?
+        defer g.destroy()
+        g.connection()?.exec(r#"
+          INSERT INTO files VALUES ('codec.ts','a','typescript',1,1,NULL,6,1,NULL),
+          ('xml.ts','b','typescript',1,1,NULL,4,1,NULL),('json.ts','c','typescript',1,1,NULL,4,1,NULL);
+          INSERT INTO nodes(id,kind,name,qualified_name,file_path,language,start_line,end_line,start_column,end_column,updated_at) VALUES
+          ('a','class','Codec','Codec','codec.ts','typescript',1,3,0,1,1),
+          ('b','class','YamlCodec','YamlCodec','codec.ts','typescript',4,6,0,1,1),
+          ('c','class','XmlCodec','XmlCodec','xml.ts','typescript',1,4,0,1,1),
+          ('d','class','JsonCodec','JsonCodec','json.ts','typescript',1,4,0,1,1),
+          ('e','method','encode','XmlCodec.encode','xml.ts','typescript',2,2,0,1,1),
+          ('f','method','encode','JsonCodec.encode','json.ts','typescript',2,2,0,1,1),
+          ('g','method','uniqueWrite','JsonCodec.uniqueWrite','json.ts','typescript',3,3,0,1,1);
+          INSERT INTO edges(source,target,kind,line) VALUES
+          ('b','a','extends',4),('c','a','extends',1),('d','a','extends',1);
+        "#)?
+        std.sys.write_text("${tmp.path()}/codec.ts","class Codec {\n base = 'BASE';\n}\nclass YamlCodec extends Codec {\n x = 'YAML';\n}")?
+        std.sys.write_text("${tmp.path()}/xml.ts","class XmlCodec extends Codec {\n encode() { return 'XML'; }\n\n}")?
+        std.sys.write_text("${tmp.path()}/json.ts","class JsonCodec extends Codec {\n encode() { return 'JSON'; }\n uniqueWrite() { return 'UNIQUE'; }\n}")?
+        let out = explore(g,std.json.Value.parse(r#"{"query":"Codec encode uniqueWrite"}"#)?).content[0].text
+        assert out.contains("codec.ts · focused") && out.contains("'BASE'") && !out.contains("'YAML'")
+        assert out.contains("xml.ts · skeleton (signatures only)") && out.contains("encode();") && !out.contains("'XML'")
+        assert out.contains("json.ts · full") && out.contains("'UNIQUE'")
+    }
+}
+
+test "many files and callers share an envelope, exact late symbols outrank the prefix" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let g = bloodcodegraph.api.CodeGraph.init_sync(tmp.path(),"")?
+        defer g.destroy()
+        let db = g.connection()?
+        db.exec(r#"
+          WITH RECURSIVE idx(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM idx WHERE i<500)
+          INSERT INTO files SELECT 'unit'||i||'.ts','a','typescript',1,1,NULL,401,1,NULL FROM idx;
+          INSERT INTO nodes(id,kind,name,qualified_name,file_path,language,start_line,end_line,start_column,end_column,updated_at)
+          SELECT path,'function','target','target',path,'typescript',401,401,0,1,1 FROM files LIMIT 10;
+          INSERT INTO nodes(id,kind,name,qualified_name,file_path,language,start_line,end_line,start_column,end_column,updated_at)
+          SELECT 'caller'||path,'function','veryLongCallerNameExceedingTheResponseEnvelope'||path,'call',path,'typescript',1,1,0,1,1 FROM files;
+          INSERT INTO edges(source,target,kind,line) SELECT 'caller'||path,'unit1.ts','calls',1 FROM files;
+        "#)?
+        let src = "function noise() {}\n"
+        for i in 0..399 { src.push("// large file padding 中文🙂\n") }
+        for i in 1..=10 { std.sys.write_text("${tmp.path()}/unit$i.ts","${src}function target() { return $i; }")? }
+        let result = explore(g,std.json.Value.parse(r#"{"query":"target","maxFiles":8}"#)?).content[0].text
+        assert result.contains("401\tfunction target() { return 1; }") && !result.contains("large file padding")
+        assert result.split("#### ").len() == 9 && result.len() <= 24000
+        assert result.contains("additional callers/locations omitted") && result.contains("2 calls for this project (500 files indexed)")
+        let budget = bloodcodegraph.mcp.get_explore_output_budget(1)
+        let nodes = g.get_nodes_by_name("target")
+        for cap in [1u64,3,17,85,210,350] {
+            budget.max_output_chars = cap
+            let tiny = format_explore(g,["target"],mut nodes,1,budget,bloodcodegraph.mcp.ExploreSessionState.new())
+            assert tiny.len() <= cap
+            if cap >= 17 && cap <= 85 { assert tiny.contains("uncovered") }
+        }
+    }
+}
+
+test "single file keeps a distant multiline call and branch header without slicing UTF8" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let g = bloodcodegraph.api.CodeGraph.init_sync(tmp.path(),"")?
+        defer g.destroy()
+        g.connection()?.exec(r#"
+          INSERT INTO files VALUES ('app.ts','a','typescript',1,1,NULL,510,1,NULL);
+          INSERT INTO nodes(id,kind,name,qualified_name,file_path,language,start_line,end_line,start_column,end_column,updated_at) VALUES
+          ('a','function','start','start','app.ts','typescript',1,509,0,1,1),
+          ('b','function','finish','finish','app.ts','typescript',510,510,0,1,1);
+          INSERT INTO edges(source,target,kind,line) VALUES ('a','b','calls',505);
+        "#)?
+        let src = "function start(){\n if (\n   enabled && check('){')\n ) {\n"
+        let huge = ""
+        for i in 0..500 {
+            src.push(" // padding padding\n")
+            huge.push("中文🙂中文🙂中文🙂")
+        }
+        src.push(" finish(\n   '中文🙂'\n );\n }\n}\nfunction finish() { return 'done'; }")
+        std.sys.write_text("${tmp.path()}/app.ts",src)?
+        let args = std.json.Value.parse(r#"{"query":"start finish"}"#)?
+        let out = explore(g,args).content[0].text
+        assert out.contains("3\t   enabled && check('){')") && !out.contains("padding")
+        assert out.contains("505\t finish(\n506\t   '中文🙂'\n507\t );")
+        assert out.contains("510\tfunction finish()") && out.len() <= 3800
+        let unknown = std.json.Value.parse("{\"query\":\"$huge\"}")?
+        let miss = explore(g,unknown).content[0].text
+        assert miss.starts_with("No results found for `") && miss.len() <= 13000
+    }
+}
+
+test "config values stay withheld and weak fuzzy matches only receive locations" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let g = bloodcodegraph.api.CodeGraph.init_sync(tmp.path(),"")?
+        defer g.destroy()
+        g.connection()?.exec(r#"
+          INSERT INTO files VALUES ('settings.yml','a','yaml',1,1,NULL,2,1,NULL),
+          ('main.ts','b','typescript',1,1,NULL,4,1,NULL),('weak.ts','c','typescript',1,1,NULL,1,1,NULL);
+          INSERT INTO nodes(id,kind,name,qualified_name,file_path,language,start_line,end_line,start_column,end_column,updated_at) VALUES
+          ('k','constant','apiKey','apiKey','settings.yml','yaml',1,1,0,1,1),
+          ('a','function','send','send','main.ts','typescript',1,1,0,1,1),
+          ('b','function','send','send','main.ts','typescript',2,2,0,1,1),
+          ('c','function','send','send','main.ts','typescript',3,3,0,1,1),
+          ('d','function','send','send','main.ts','typescript',4,4,0,1,1),
+          ('e','function','sendElsewhere','sendElsewhere','weak.ts','typescript',1,1,0,1,1);
+          INSERT INTO edges(source,target,kind,line) VALUES ('a','e','calls',1);
+        "#)?
+        std.sys.write_text("${tmp.path()}/settings.yml","apiKey: hidden-value\nother: also-hidden")?
+        std.sys.write_text("${tmp.path()}/main.ts","function send(){ sendElsewhere() }\n")?
+        std.sys.write_text("${tmp.path()}/weak.ts","function sendElsewhere(){ return 'WEAK'; }")?
+        let config = explore(g,std.json.Value.parse(r#"{"query":"apiKey"}"#)?).content[0].text
+        assert config.contains("config values withheld") && config.contains("- `apiKey`") && !config.contains("hidden")
+        let nodes = g.get_nodes_in_file("main.ts")
+        nodes.push(g.get_nodes_in_file("weak.ts")[0].clone())
+        let result = format_explore(g,["send"],mut nodes,4,bloodcodegraph.mcp.get_explore_output_budget(500),bloodcodegraph.mcp.ExploreSessionState.new())
+        assert result.contains("#### main.ts · full") && !result.contains("'WEAK'")
+        assert result.contains("### Additional symbol locations") && result.contains("- weak.ts:1 — sendElsewhere")
+        assert result.contains("### Relationships\n- send --calls--> sendElsewhere (weak.ts:1)")
+        assert result.contains("Source sections: 1 of 2 matched files.")
+    }
+}

@@ -1,0 +1,487 @@
+namespace bloodcodegraph.tools
+
+priv struct ExploreFile {
+    path: str
+    rank: u64 = std.u64.MAX
+    weight: u64 = 0
+    anchors: Vec<SourceAnchor> = []
+    nodes: Vec<bloodcodegraph.model.Node> = []
+    focused: Vec<str> = []
+    skeleton: bool = false
+    lines: Vec<str> = []
+    evidence: Vec<Excerpt> = []
+    minimum: str = ""
+}
+
+priv fn explore_families(g: bloodcodegraph.api.CodeGraph, mut files: Vec<ExploreFile>,
+    tokens: Vec<str>, named: Vec<bloodcodegraph.model.Node>) needs { bloodcodegraph.db.Sqlite } {
+    let unique = Set.new<str>()
+    for token in tokens {
+        let matches = exact_named_query_nodes(named,[token.clone()]).filter { n => n.kind == .Function || n.kind == .Method }
+        if matches.len() == 1 { unique.insert(matches[0].file_path.clone()) }
+    }
+    let siblings = Set.new<str>()
+    for kind in [bloodcodegraph.model.NodeKind.Interface,bloodcodegraph.model.NodeKind.Class] {
+        for base in g.get_nodes_by_kind(kind) {
+            let edges = g.get_incoming_edges(base.id).filter { e => e.kind == .Implements || e.kind == .Extends }
+            if edges.len() < 3 { continue }
+            if tokens.contains(base.name) {
+                for i in 0..files.len() {
+                    if files[i].path == base.file_path { files[i].focused.push(base.name.clone()) }
+                }
+            }
+            for edge in edges {
+                if g.get_node(edge.source) is .Some(n) { siblings.insert(n.file_path.clone()) }
+            }
+        }
+    }
+    for i in 0..files.len() {
+        files[i].skeleton = siblings.contains(files[i].path) && !unique.contains(files[i].path) && files[i].focused.is_empty()
+    }
+}
+
+priv fn ranked_sources(g: bloodcodegraph.api.CodeGraph, nodes: Vec<bloodcodegraph.model.Node>,
+    tokens: Vec<str>, named: Vec<bloodcodegraph.model.Node>, plan: FlowPlan) -> Vec<ExploreFile>
+    needs { bloodcodegraph.db.Sqlite, std.sys.Env } {
+    let files: Vec<ExploreFile> = []
+    let positions = Map.new<str,u64>()
+    for a in plan.anchors {
+        let i = positions.get(a.file_path) ?? files.len()
+        if i == files.len() {
+            positions.insert(a.file_path.clone(),i)
+            files.push(ExploreFile { path: a.file_path.clone(), rank: i })
+        }
+        files[i].anchors.push(a.clone())
+    }
+    for n in nodes {
+        let i = positions.get(n.file_path) ?? files.len()
+        if i == files.len() {
+            positions.insert(n.file_path.clone(),i)
+            files.push(ExploreFile { path: n.file_path.clone() })
+        }
+        files[i].nodes.push(n.clone())
+        files[i].weight += if tokens.contains(n.name) { 2 } else { 1 }
+    }
+    for i in 0..files.len() {
+        if has_static_flow_between_named(g,exact_named_query_nodes(files[i].nodes,tokens)) {
+            files[i].weight *= 2
+        }
+    }
+    if bloodcodegraph.mcp.adaptive_explore_enabled() { explore_families(g,mut files,tokens,named) }
+    files.sort_by({ a,b =>
+        if a.rank != b.rank { a.rank.cmp(b.rank) }
+        else if a.weight != b.weight { b.weight.cmp(a.weight) }
+        else { std.text.cmp(a.path,b.path) }
+    })
+    move files
+}
+
+// Inclusive one-based coordinates. Only merge across a gap if the intervening
+// lines also fit; never let padding displace a later call site.
+@derive(Copy)
+priv struct Excerpt { first: u64, last: u64 }
+
+priv fn render_excerpts(lines: Vec<str>, spans: Vec<Excerpt>, cap: u64, numbers: bool) -> Option<str> {
+    let out = ""
+    for span in spans {
+        if span.first == 0 || span.last > lines.len() || span.first > span.last { return .None }
+        out.push("... (source lines ${span.first}–${span.last})\n")
+        for line in span.first..=span.last {
+            if out.len()+lines[line-1].len()+1 > cap { return .None }
+            if numbers { out.push("$line\t") }
+            out.push(lines[line-1])
+            out.push("\n")
+        }
+        if out.len() > cap { return .None }
+    }
+    .Some(move out)
+}
+
+priv fn include_excerpt(lines: Vec<str>, mut spans: Vec<Excerpt>, add: Excerpt, cap: u64, numbers: bool, gap: u64) -> bool {
+    let pending = spans.clone()
+    pending.push(add)
+    pending.sort_by({ a,b => a.first.cmp(b.first) })
+    let merged: Vec<Excerpt> = []
+    for s in pending {
+        let n = merged.len()
+        if n > 0 && s.first <= merged[n-1].last+1+gap {
+            merged[n-1].last = std.num.max(merged[n-1].last,s.last)
+        } else { merged.push(s) }
+    }
+    if render_excerpts(lines,merged,cap,numbers).is_none() { return false }
+    spans = move merged
+    true
+}
+
+priv fn statement_ranges(file: ExploreFile, source: str) -> Vec<Excerpt> needs { bloodcodegraph.syntax.TreeSitter } {
+    let lang = bloodcodegraph.extract.detect_language(file.path,.None)
+    let key = bloodcodegraph.extract.native_grammar_id(lang) ?? return []
+    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return [] }
+    defer parser.close()
+    let tree = parser.parse(key,source,0) catch { _ => return [] }
+    defer tree.close()
+    let spans: Vec<Excerpt> = []
+    let headers: Vec<Excerpt> = []
+    for a in file.anchors {
+        let span = Excerpt { first: a.line, last: a.line }
+        let node = tree.root()
+        loop {
+            let kind = tree.kind(node)
+            let r = tree.range(node)
+            let start = r.start_row.to_u64()+1
+            if (kind == "expression_statement" || kind == "return_statement" || kind == "lexical_declaration" || kind == "throw_statement" || kind == "jsx_element" || kind == "jsx_self_closing_element") {
+                span = Excerpt { first: start, last: r.end_row.to_u64()+1 }
+            }
+            if tree.field(node,"body") is .Some(body) && start == a.line && a.kind == .Definition {
+                span.last = tree.range(body).start_row.to_u64()+1
+                break
+            }
+            if (kind == "if_statement" || kind == "for_statement" || kind == "for_in_statement" || kind == "while_statement") {
+                let field = if kind == "if_statement" { "consequence" } else { "body" }
+                if tree.field(node,field) is .Some(body) && tree.kind(body) == "statement_block" {
+                    headers.push(Excerpt { first: start, last: tree.range(body).start_row.to_u64()+1 })
+                }
+            }
+            let found = false
+            for i in 0..tree.named_child_count(node) {
+                let .Some(child) = tree.named_child(node,i) else { continue }
+                let pos = tree.range(child)
+                if pos.start_row.to_u64()+1 <= a.line && pos.end_row.to_u64()+1 >= a.line {
+                    node = child
+                    found = true
+                    break
+                }
+            }
+            if !found { break }
+        }
+        spans.push(span)
+    }
+    for h in headers { spans.push(h) }
+    move spans
+}
+priv fn prepare_source(root: str, mut file: ExploreFile) needs { std.sys.Fs, bloodcodegraph.syntax.TreeSitter } {
+    let .Ready(source) = bloodcodegraph.project.read_snippet(root,file.path,1,std.u64.MAX) else { return }
+    file.lines = source.lines()
+    if !file.anchors.is_empty() { file.evidence = statement_ranges(file,source) }
+}
+
+priv fn source_gaps(file: ExploreFile, spans: Vec<Excerpt>) -> str {
+    let missing: Vec<str> = []
+    for a in file.anchors {
+        let covered = false
+        for s in spans {
+            if a.line >= s.first && a.line <= s.last { covered = true }
+        }
+        if !covered && !missing.contains("${a.line}") { missing.push("${a.line}") }
+    }
+    if missing.is_empty() { return "" }
+    "... (uncovered anchor lines: ${std.text.join(missing,", ")}; source omitted)\n"
+}
+
+priv fn short_source(file: ExploreFile, nodes: Vec<bloodcodegraph.model.Node>, cap: u64, numbers: bool) -> str {
+    let out = ""
+    let through: u64 = 0
+    for n in nodes {
+        if n.start_line <= through || n.start_line > file.lines.len() { continue }
+        if n.kind != .Class && n.kind != .Interface && n.kind != .Method && n.kind != .Function { continue }
+        let row = file.lines[n.start_line-1]
+        let signature = row.split("{")[0].trim().clone()
+        let label = if numbers { "${n.start_line}\t" } else { "" }
+        let body = "$label$signature;\n"
+        if file.focused.contains(n.name) {
+            let span = Excerpt { first: n.start_line, last: n.end_line }
+            if render_excerpts(file.lines,[span],cap-out.len(),numbers) is .Some(block) {
+                body = block.clone()
+                through = n.end_line
+            }
+        }
+        if out.len()+body.len() > cap { break }
+        out.push(body)
+    }
+    move out
+}
+
+priv fn source_section(file: ExploreFile, all: Vec<bloodcodegraph.model.Node>, tokens: Vec<str>,
+    limit: u64, gap: u64, compact: bool, numbers: bool) -> str {
+    let path = file.path
+    let lower = std.text.ascii_lower_str(path)
+    let config = lower.ends_with(".yaml") || lower.ends_with(".yml") || lower.ends_with(".properties")
+    let flow = !file.anchors.is_empty()
+    let header = "#### $path · "
+    let label = if config { "config values withheld" }
+        else if flow && file.evidence.is_empty() && !file.lines.is_empty() { "line context (statement boundary unavailable)" }
+        else if flow { "flow excerpts (partial source)" }
+        else if file.skeleton { "skeleton (signatures only)" }
+        else if !file.focused.is_empty() { "focused" } else { "partial source" }
+    header.push("$label\n")
+    if header.len() >= limit { return "" }
+    let cap = limit-header.len()
+    if config {
+        let summary = config_summary(path,std.text.join(file.lines,"\n"))
+        let result = ""
+        for row in summary.lines() {
+            if row.starts_with("## ") { continue }
+            if result.len()+row.len()+1 > cap { break }
+            result.push("$row\n")
+        }
+        return "$header$result"
+    }
+    if !flow && (file.skeleton || !file.focused.is_empty()) {
+        return "$header${short_source(file,all,cap,numbers)}"
+    }
+    let lines = file.lines
+    if !compact && !lines.is_empty() && lines.len() <= cap && source_gaps(file,[Excerpt { first: 1, last: lines.len() }]).is_empty() {
+        let body = std.text.join(lines,"\n")
+        if body.len() <= cap {
+            let full = if numbers { bloodcodegraph.mcp.number_source_lines(body,1) } else { body.clone() }
+            let result = "#### $path · full\n$full\n"
+            if result.len() <= limit { return result }
+        }
+    }
+    let selected: Vec<Excerpt> = []
+    let available = cap.saturating_sub(source_gaps(file,[]).len())
+    for i in 0..file.anchors.len() {
+        let line = file.anchors[i].line
+        let span = if i < file.evidence.len() { file.evidence[i] } else { Excerpt { first: line, last: line } }
+        let _ = include_excerpt(lines,mut selected,span,available,numbers,0)
+    }
+    let room = cap.saturating_sub(source_gaps(file,selected).len())
+    if !compact {
+        for i in file.anchors.len()..file.evidence.len() {
+            let _ = include_excerpt(lines,mut selected,file.evidence[i],room,numbers,0)
+        }
+        let candidates = all.filter { n => n.kind != .File && n.kind != .Module && n.start_line > 0 && n.end_line >= n.start_line }
+        candidates.sort_by({ a,b =>
+            let x = tokens.contains(a.name) || tokens.contains(a.qualified_name)
+            let y = tokens.contains(b.name) || tokens.contains(b.qualified_name)
+            if x != y { if x { Ordering.Less } else { Ordering.Greater } }
+            else if a.end_line-a.start_line != b.end_line-b.start_line { (a.end_line-a.start_line).cmp(b.end_line-b.start_line) }
+            else { a.start_line.cmp(b.start_line) }
+        })
+        let ranges: Vec<Excerpt> = []
+        for n in candidates {
+            if flow && !tokens.contains(n.qualified_name) && !tokens.contains(n.name) { continue }
+            ranges.push(Excerpt { first: n.start_line, last: n.end_line })
+        }
+        // File-only hits have no member coordinates. Show a whole-line prefix.
+        if ranges.is_empty() && !flow && !lines.is_empty() {
+            ranges.push(Excerpt { first: 1, last: lines.len() })
+        }
+        for span in ranges {
+            if include_excerpt(lines,mut selected,span,room,numbers,0) { continue }
+            if selected.is_empty() && !flow && span.first <= lines.len() {
+                let used: u64 = 50
+                let end = span.first
+                for i in span.first..=std.num.min(span.last,lines.len()) {
+                    used += lines[i-1].len()+1
+                    if numbers { used += "${i}".len()+1 }
+                    if used > room { break }
+                    end = i
+                }
+                let _ = include_excerpt(lines,mut selected,Excerpt { first: span.first, last: end },room,numbers,0)
+            }
+        }
+        if selected.len() > 1 {
+            let first = selected[0]
+            let _ = include_excerpt(lines,mut selected,first,room,numbers,gap)
+        }
+    }
+    let body = render_excerpts(lines,selected,room,numbers) ?? ""
+    body.push(source_gaps(file,selected))
+    if body.is_empty() { body = if lines.is_empty() { "(no source available)\n" } else { "... (section trimmed)\n" } }
+    if body.len() > cap { return "" }
+    "$header$body"
+}
+
+priv fn explore_summary(g: bloodcodegraph.api.CodeGraph, nodes: Vec<bloodcodegraph.model.Node>,
+    budget: bloodcodegraph.mcp.ExploreOutputBudget) -> Vec<str> needs { bloodcodegraph.db.Sqlite } {
+    let rows: Vec<str> = []
+    let related: Vec<str> = []
+    for n in nodes {
+        if n.kind != .Class && n.kind != .Interface && n.kind != .Function && n.kind != .Method { continue }
+        let label_set = Set.new<str>()
+        let test_set = Set.new<str>()
+        for e in g.get_incoming_edges(n.id) {
+            if e.kind == .Contains || e.kind == .Imports || e.kind == .Exports { continue }
+            let .Some(caller) = g.get_node(e.source) else { continue }
+            let label = "${caller.name} (${caller.file_path})"
+            let _ = label_set.insert(label)
+            if bloodcodegraph.graph.is_affected_test(caller.file_path.replace("\\","/")) {
+                let _ = test_set.insert(caller.file_path.clone())
+            }
+        }
+        let labels = label_set.items_view().to_vec()
+        if !labels.is_empty() {
+            if rows.is_empty() { rows.push("### Blast radius") }
+            labels.sort()
+            let tests = test_set.items_view().to_vec()
+            tests.sort()
+            let coverage = if tests.is_empty() { "no covering tests" } else { "tests: ${std.text.join(tests,", ")}" }
+            rows.push("- `${n.name}`: ${labels.len()} caller(s): ${std.text.join(labels,", ")}; $coverage")
+        }
+        if budget.include_relationships {
+            let counts = Map.new<str,u64>()
+            for edge in g.get_outgoing_edges(n.id) {
+                if edge.kind == .Contains || edge.kind == .Imports || edge.kind == .Exports { continue }
+                let kind = edge.kind.key()
+                let count = counts.get(kind) ?? 0
+                if count >= budget.max_edges_per_relationship_kind { continue }
+                let .Some(target) = g.get_node(edge.target) else { continue }
+                let row = "- ${n.name} --$kind--> ${target.name} (${location(target)})"
+                if related.contains(row) { continue }
+                related.push(row)
+                counts.insert(kind,count+1)
+            }
+        }
+    }
+    if !related.is_empty() {
+        rows.push("### Relationships")
+        for row in related { rows.push(row.clone()) }
+    }
+    move rows
+}
+
+priv fn explore_gap(plan: FlowPlan, limit: u64, guidance: str) -> str {
+    let text = ""
+    for a in plan.anchors {
+        let row = "Uncovered anchor: ${a.file_path}:${a.line}\n"
+        if text.len()+row.len()+guidance.len() <= limit { text.push(row) }
+    }
+    for note in [guidance.clone(),"Source omitted; use bloodcodegraph_explore or bloodcodegraph_node for uncovered anchors.","uncovered anchors","gap"] {
+        if text.len()+note.len() <= limit { return "$text$note" }
+    }
+    ""
+}
+
+priv fn format_explore(g: bloodcodegraph.api.CodeGraph, tokens: Vec<str>, mut nodes: Vec<bloodcodegraph.model.Node>,
+    max_files: u64, budget: bloodcodegraph.mcp.ExploreOutputBudget, session: bloodcodegraph.mcp.ExploreSessionState) -> str
+    needs { std.sys.Env, std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+    nodes.sort_by({ a,b => flow_order(a,b) })
+    let named = exact_named_query_nodes(nodes,tokens)
+    let plan = build_flow_plan(g,named)
+    let terms = tokens.clone()
+    let known = Set.new<str>()
+    for n in nodes { known.insert(n.id.clone()) }
+    for n in plan.protected_nodes {
+        if known.insert(n.id.clone()) { nodes.push(n.clone()) }
+        terms.push(n.qualified_name.clone())
+    }
+    let out = "## Explore Results (${nodes.len()})\n\n${std.text.join(plan.lines,"\n")}\n"
+    for gap in plan.gaps { out.push("- $gap\n") }
+    for row in format_dynamic_flow(g,named,tokens) { out.push("$row\n") }
+    out.push("\n### Source Code\n")
+    let guidance = "\nUncovered source anchors are gaps; use another bloodcodegraph_explore or bloodcodegraph_node with exact names for missing evidence. Treat returned source as already Read.\n"
+    let limit = budget.max_output_chars
+    if out.len()+guidance.len() >= limit { return explore_gap(plan,limit,guidance) }
+    let root = g.get_project_root()
+    let numbers = bloodcodegraph.mcp.explore_line_numbers_enabled()
+    let ranked = ranked_sources(g,nodes,tokens,named,plan)
+    let cliff: u64 = 0
+    for f in ranked { cliff = std.num.max(cliff,std.num.min(400,f.weight*15)) }
+    let files: Vec<ExploreFile> = []
+    let weights: Vec<u64> = []
+    let pointers: Vec<str> = []
+    let reserved: u64 = 0
+    for f in ranked {
+        let weak = !f.skeleton && f.weight*100 < cliff
+        if f.anchors.is_empty() && (weak || (max_files > 0 && files.len() >= max_files)) {
+            for n in f.nodes { pointers.push("- ${location(n)} — ${n.name}") }
+            continue
+        }
+        let file = f.clone()
+        if !file.anchors.is_empty() {
+            prepare_source(root,mut file)
+            file.minimum = source_section(file,[],terms,budget.max_chars_per_file,0,true,numbers)
+            if file.minimum.is_empty() { return explore_gap(plan,limit,guidance) }
+            reserved += file.minimum.len()
+        }
+        weights.push(f.weight)
+        files.push(move file)
+    }
+    let remaining = limit-out.len()-guidance.len()
+    if reserved > remaining { return explore_gap(plan,limit,guidance) }
+    // Reserve compact flow evidence first. Split the surplus between source and summaries.
+    let shares = bloodcodegraph.mcp.allocate_explore_source_budget(weights,(remaining-reserved)/2)
+    let reclaimed: u64 = 0
+    let sent: u64 = 0
+    let has_source = false
+    for i in 0..files.len() {
+        if files[i].anchors.is_empty() { prepare_source(root,mut files[i]) }
+        let file = files[i]
+        // Unspent bytes roll forward, never borrowing from a later anchor.
+        let allowance = file.minimum.len()+shares[i]+reclaimed
+        let cap = std.num.min(allowance,budget.max_chars_per_file)
+        let original = source_section(file,g.get_nodes_in_file(file.path),terms,cap,budget.gap_threshold,false,numbers)
+        if original.is_empty() { original = file.minimum.clone() }
+        if original.is_empty() {
+            for n in file.nodes { pointers.push("- ${location(n)} — ${n.name}") }
+            reclaimed = allowance
+            continue
+        }
+        let emitted = if plan.paths.is_empty() { original.clone() } else { session.deduplicate(root,original) }
+        if emitted.len() > original.len() || (!has_source && i+1 == files.len() && emitted.contains("Source already sent")) {
+            emitted = original.clone()
+        }
+        if !emitted.contains("Source already sent") && !emitted.contains("no source available") { has_source = true }
+        reclaimed = allowance-emitted.len()
+        out.push(emitted)
+        if !emitted.contains("(no source available)") && !emitted.contains("section trimmed") && !emitted.contains("source omitted") {
+            sent += 1
+        }
+    }
+    let footer = explore_summary(g,nodes,budget)
+    if budget.include_completeness_signal { footer.push("Source sections: $sent of ${ranked.len()} matched files.") }
+    if !pointers.is_empty() {
+        footer.push("### Additional symbol locations (source not included)")
+        for p in pointers { footer.push(p.clone()) }
+    }
+    let omitted = "... (additional callers/locations omitted; use bloodcodegraph_explore with exact names)\n"
+    for row in footer {
+        if out.len()+row.len()+1+omitted.len()+guidance.len() > limit {
+            if row.starts_with("- `") && row.contains(" caller(s):") {
+                let summary = "${row.split(" caller(s):")[0]} caller(s) (list truncated)\n"
+                if out.len()+summary.len()+omitted.len()+guidance.len() <= limit { out.push(summary) }
+            }
+            if out.len()+omitted.len()+guidance.len() <= limit { out.push(omitted) }
+            break
+        }
+        out.push("$row\n")
+    }
+    out.push(guidance)
+    move out
+}
+
+/// The handler records the final response after adding any session notices.
+pub fn explore_in_session(g: bloodcodegraph.api.CodeGraph, args: std.json.Value, session: bloodcodegraph.mcp.ExploreSessionState)
+    -> bloodcodegraph.mcp.ToolResult needs { std.sys.Env, std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+    let query = string_arg(args,"query") ?? ""
+    let tokens = explore_query_tokens(query)
+    let nodes: Vec<bloodcodegraph.model.Node> = []
+    let seen = Set.new<str>()
+    for token in tokens {
+        for hit in g.search_nodes(token,.None) {
+            if seen.insert(hit.node.id.clone()) { nodes.push(hit.node.clone()) }
+        }
+    }
+    let count = g.get_files().len()
+    let budget = bloodcodegraph.mcp.get_explore_output_budget(count)
+    if nodes.is_empty() {
+        let message = "No results found for `$query`"
+        if message.len() <= budget.max_output_chars { return bloodcodegraph.mcp.text_result(message) }
+        let suffix = "…` (query truncated)"
+        let end = bloodcodegraph.mcp.char_boundary_before(message,budget.max_output_chars-suffix.len())
+        return bloodcodegraph.mcp.text_result("${message[0..end]}$suffix")
+    }
+    let max_files = (args.get("maxFiles") ?? std.json.Value.Null).as_u64() ?? budget.default_max_files
+    let note = if budget.include_budget_note {
+        "\n> **Explore budget: ${bloodcodegraph.mcp.get_explore_budget(count)} calls for this project ($count files indexed).** If your question spans more than this response, spend remaining calls on another bloodcodegraph_explore before falling back to other tools."
+    } else { "" }
+    budget.max_output_chars -= note.len()
+    let result = format_explore(g,tokens,mut nodes,max_files,budget,session)
+    bloodcodegraph.mcp.text_result("$result$note")
+}
+
+pub fn explore(g: bloodcodegraph.api.CodeGraph, args: std.json.Value)
+    -> bloodcodegraph.mcp.ToolResult needs { std.sys.Env, std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+    explore_in_session(g,args,bloodcodegraph.mcp.ExploreSessionState.new())
+}
