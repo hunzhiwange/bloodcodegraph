@@ -1,0 +1,202 @@
+namespace bloodcodegraph.framework
+
+priv fn spring_rules() -> FrameworkRegistry {
+    let rules = FrameworkRegistry.new()
+    register_spring(mut rules)
+    move rules
+}
+
+priv fn spring_file(db: bloodcodegraph.db.Connection, root: str, path: str, source: str,
+    lang: bloodcodegraph.model.Language, nodes: Vec<bloodcodegraph.model.Node>)
+    needs { std.sys.Fs, bloodcodegraph.db.Sqlite } fails { std.sys.IoError, bloodcodegraph.db.SqlError } {
+    let dir = std.path.parent(path) ?? ""
+    std.sys.Fs.make_dir_all("$root/$dir")?
+    std.sys.write_text("$root/$path", source)?
+    db.upsert_file(bloodcodegraph.model.FileRecord { path: path.clone(), content_hash: "fixture",
+        language: lang, size: source.len(), modified_at: 1, indexed_at: 1, node_count: nodes.len() })?
+    for node in nodes { db.insert_node(node)? }
+}
+
+test "unmarked projects ignore mappings and route syntax" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, SpringHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        std.sys.write_text("$root/pom.xml", "<project><!-- spring-boot --></project>")?
+        std.sys.write_text("$root/build.sbt", "// PlayJava")?
+        spring_file(db, root, "Demo.java", "// @Service\nclass Demo {}", .Java, [])?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let active = spring_rules().detect(mut ctx)
+        assert active.applicable(.Java).is_empty()
+        let nodes: Vec<bloodcodegraph.model.Node> = []
+        assert active.extract("x.kt", "@GetMapping fun x() {}", .Kotlin, mut nodes).is_empty()
+        assert active.extract("conf/routes", "GET / Home.index", .Scala, mut nodes).is_empty()
+        assert nodes.is_empty()
+    }
+}
+
+test "Play routes drop packages and arguments and bind to Scala methods" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, SpringHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let path = "app/controllers/admin/Home.scala"
+        let code = "package controllers.admin\nclass Home { def list(p: Int): Int = p }"
+        let result = bloodcodegraph.extract.extract_scala(path, code)
+        assert result.errors.is_empty()
+        spring_file(db, root, path, code, .Scala, result.nodes)?
+        let routes = "# GET / Bad.x\nGET / controllers.Home.index\n POST  /items   controllers.admin.Home.list(p: Int ?= 0, s: String)\n-> /v1 V1.router\nGET / invalid"
+        spring_file(db, root, "conf/routes", routes, .Scala, [])?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let active = spring_rules().detect(mut ctx)
+        assert active.applicable(.Java) == ["play"] && active.applicable(.Kotlin).is_empty()
+        let nodes: Vec<bloodcodegraph.model.Node> = []
+        assert active.extract(path, routes, .Scala, mut nodes).is_empty()
+        let refs = active.extract("conf/routes", routes, .Scala, mut nodes)
+        assert nodes.len() == 2 && refs.len() == 2
+        assert nodes[0].name == "GET /" && refs[0].reference_name == "Home.index"
+        assert nodes[1].id == "route:conf/routes:3:POST:/items" && nodes[1].qualified_name == "conf/routes::POST:/items"
+        assert refs[1].reference_name == "Home.list" && refs[1].line == 3 && refs[1].from_node_id == nodes[1].id
+        assert active.claims_reference(.Scala, "Home.list") && !active.claims_reference(.Scala, "a.Home.list")
+        let bound = active.resolve(refs[1], mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
+        assert bound.target_node_id == ctx.get_nodes_by_name("list")?[0].id && bound.confidence == 0.9
+        assert active.extract("conf/admin.routes", "OPTIONS / Home.list", .Yaml, mut nodes)[0].language == .Scala
+    }
+}
+
+test "Spring Java fallback detects real annotations and prefers service directories" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, SpringHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let code = "@Service public interface UserService {}"
+        for path in ["a/UserService.java", "app/service/UserService.java"] {
+            let result = bloodcodegraph.extract.extract_jvm(path, code, .Java)
+            assert result.errors.is_empty()
+            spring_file(db, root, path, code, .Java, result.nodes)?
+        }
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let active = spring_rules().detect(mut ctx)
+        assert active.applicable(.Java) == ["spring"] && active.applicable(.Scala).is_empty()
+        let nodes: Vec<bloodcodegraph.model.Node> = []
+        let src = "/* @PostMapping public void fake() {} */\n@RequestMapping(\"/api/\")\n@RestController public class Users {\n@GetMapping(value=\"/users/\")\npublic List<User> listUsers() {}\n@RequestMapping(path=\"one\", method=RequestMethod.PUT) protected void save(int id) {}\n}"
+        let refs = active.extract("Users.java", src, .Java, mut nodes)
+        assert nodes.len() == 2 && refs.len() == 2
+        assert nodes[0].id == "route:Users.java:4:GET:/api/users" && nodes[0].qualified_name == "Users.java::route:/api/users"
+        assert refs[0].reference_name == "listUsers" && refs[0].line == 4
+        assert nodes[1].name == "PUT /api/one" && refs[1].reference_name == "save"
+        let consumer = bloodcodegraph.extract.extract_jvm("Client.java", "class Client {\n@Autowired private UserService users;\n}", .Java)
+        let found = false
+        for item in consumer.unresolved_references {
+            if item.reference_kind != .TypeOf || item.reference_name != "UserService" { continue }
+            let ref = bloodcodegraph.resolve.UnresolvedRef { from_node_id: item.from_node_id.clone(),
+                reference_name: item.reference_name.clone(), reference_kind: item.reference_kind,
+                line: item.line, column: item.column, file_path: "Client.java", language: .Java }
+            let bound = active.resolve(ref, mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
+            let target = ctx.get_node_by_id(bound.target_node_id)? ?? fail bloodcodegraph.db.bad_column(0)
+            assert target.file_path == "app/service/UserService.java" && bound.confidence == 0.85
+            assert bound.original.line == 2 && bound.resolved_by == .Framework
+            found = true
+        }
+        assert found
+    }
+}
+
+test "Spring Kotlin stacked annotations and UTF8 handler window" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, SpringHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.write_text("$root/build.gradle.kts", "implementation(\"org.springframework.boot:spring-boot\")")?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_graph(root, "")?)
+        defer ctx.close()
+        let active = spring_rules().detect(mut ctx)
+        let nodes: Vec<bloodcodegraph.model.Node> = []
+        let src = "@RequestMapping(\"/owners\")\nopen class Owner {\n@GetMapping(\"/{id}\")\n@ResponseBody\nfun show(@PathVariable id: Int) {}\n@RequestMapping fun any() {}\n}"
+        let refs = active.extract("Owner.kt", src, .Kotlin, mut nodes)
+        assert nodes.len() == 2 && refs.len() == 2
+        assert nodes[0].name == "GET /owners/{id}" && nodes[0].language == .Kotlin
+        assert refs[0].reference_name == "show" && refs[0].line == 3
+        assert nodes[1].name == "ANY /owners" && refs[1].reference_name == "any"
+        let tail = "\npublic List<User> listUsers() {}\n"
+        let padding = std.text.repeat("a", 599 - tail.len())
+        let java = "@GetMapping(\"/users\")$tail${padding}中tail"
+        assert active.extract("A.java", java, .Java, mut nodes)[0].reference_name == "listUsers"
+    }
+}
+
+test "Spring configuration binds relaxed keys, prefers base profiles and shortest prefix" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, SpringHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.write_text("$root/pom.xml", "<project xmlns=\"http://example.org\"><artifactId>spring-boot</artifactId></project>")?
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let active = spring_rules().detect(mut ctx)
+        let yaml = "app:\n  db:\n    user-name: '测试'\n  id: 1\n# ignored: 2"
+        let keys: Vec<bloodcodegraph.model.Node> = []
+        assert active.extract("other.yml", yaml, .Yaml, mut keys).is_empty() && keys.is_empty()
+        let _ = active.extract("application.yml", yaml, .Yaml, mut keys)
+        assert keys.len() == 2 && keys[0].id == "spring-config:application.yml:3:app.db.user-name"
+        assert keys[0].signature == .Some("app.db.user-name") && keys[0].end_column == 6
+        assert keys[1].qualified_name == "app.id"
+        spring_file(db, root, "application.yml", yaml, .Yaml, keys)?
+        let profile: Vec<bloodcodegraph.model.Node> = []
+        let props = "!ignored=4\napp.db.user_name: dev"
+        let _ = active.extract("bootstrap-dev.properties", props, .Properties, mut profile)
+        assert profile.len() == 1 && profile[0].end_column == 3 && profile[0].start_line == 2
+        spring_file(db, root, "bootstrap-dev.properties", props, .Properties, profile)?
+        let nodes: Vec<bloodcodegraph.model.Node> = []
+        let dollar = "$"
+        let src = "@ConfigurationProperties(prefix=\"app\")\nclass Config {\n@Value(\"$dollar{app.db.userName:default}\") String name;\n}"
+        let refs = active.extract("Config.java", src, .Java, mut nodes)
+        assert refs.len() == 2 && nodes.len() == 2
+        assert nodes[0].id == "spring-value:Config.java:3:app.db.userName" && refs[0].line == 3
+        assert nodes[1].qualified_name == "Config.java::@ConfigurationProperties:app"
+        assert refs[1].reference_name == "app:prefix" && active.claims_reference(.Java, "app:prefix")
+        let value = active.resolve(refs[0], mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
+        let prefix = active.resolve(refs[1], mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
+        assert value.target_node_id == keys[0].id && value.confidence == 0.75
+        assert prefix.target_node_id == keys[1].id && prefix.confidence == 0.85
+    }
+}
+
+test "PlayJava build marker enables secondary routes and Java action binding" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, SpringHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.write_text("$root/build.sbt", "enablePlugins(PlayJava)")?
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let path = "app/controllers/Items.java"
+        let code = "package controllers; public class Items { public void save(int id) {} }"
+        let result = bloodcodegraph.extract.extract_jvm(path, code, .Java)
+        assert result.errors.is_empty()
+        spring_file(db, root, path, code, .Java, result.nodes)?
+        let routes = "PATCH /items/:id controllers.Items.save(id: Int)"
+        spring_file(db, root, "conf/items.routes", routes, .Java, [])?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let active = spring_rules().detect(mut ctx)
+        assert active.applicable(.Java) == ["play"]
+        let nodes: Vec<bloodcodegraph.model.Node> = []
+        let refs = active.extract("conf/items.routes", routes, .Java, mut nodes)
+        assert nodes.len() == 1 && nodes[0].name == "PATCH /items/:id"
+        assert refs.len() == 1 && refs[0].reference_name == "Items.save" && refs[0].language == .Scala
+        let bound = active.resolve(refs[0], mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
+        assert bound.target_node_id == ctx.get_nodes_by_name("save")?[0].id && bound.resolved_by == .Framework
+    }
+}

@@ -1,0 +1,319 @@
+namespace bloodcodegraph.framework
+
+pub fn register_spring(mut rules: FrameworkRegistry) {
+    rules.register("spring", "spring", .Some([.Java, .Kotlin, .Yaml, .Properties]))
+    rules.register("play", "play", .Some([.Scala, .Java, .Yaml]))
+}
+
+pub layer SpringHooks: FrameworkHooks needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite } {
+    fn detect(key: str, mut ctx: bloodcodegraph.resolve.ResolutionContext) -> bool fails { bloodcodegraph.db.SqlError } {
+        if key == "play" {
+            let sbt = bloodcodegraph.extract.strip_comments_for_regex(ctx.read_file("build.sbt") ?? "", .Java)
+            return sbt.contains("playframework") || sbt.contains("PlayScala") || sbt.contains("PlayJava")
+                || ctx.file_exists("conf/routes") || ctx.file_exists("conf/application.conf")
+        }
+        if key != "spring" { return false }
+        for path in ["pom.xml", "build.gradle", "build.gradle.kts"] {
+            let raw = ctx.read_file(path) ?? continue
+            let text = if path == "pom.xml" { spring_pom(raw) }
+                else { bloodcodegraph.extract.strip_comments_for_regex(raw, .Java) }
+            if text.contains("spring-boot") || text.contains("springframework") { return true }
+        }
+        for path in ctx.get_all_files()? {
+            if !path.ends_with(".java") { continue }
+            let code = bloodcodegraph.extract.mask_non_code(ctx.read_file(path) ?? continue, .Java)
+            if code.contains("@SpringBootApplication") || code.contains("@RestController")
+                || code.contains("@Service") || code.contains("@Repository") { return true }
+        }
+        false
+    }
+
+    fn claims_reference(key: str, name: str) -> bool {
+        if key == "spring" { return name.ends_with(":prefix") }
+        let parts = name.split(".")
+        key == "play" && parts.len() == 2 && play_ident(parts[0]) && play_ident(parts[1])
+    }
+
+    fn extract(key: str, path: str, source: str, language: bloodcodegraph.model.Language,
+        nodes: Vec<bloodcodegraph.model.Node>) -> bloodcodegraph.resolve.FrameworkExtractionResult {
+        let result = bloodcodegraph.resolve.FrameworkExtractionResult { nodes: [], references: [] }
+        if key == "play" && (path == "conf/routes" || (path.starts_with("conf/") && path.ends_with(".routes"))) {
+            play_routes(path, source, mut result)
+        } else if key == "spring" {
+            if path.ends_with(".java") || path.ends_with(".kt") {
+                let code = bloodcodegraph.extract.strip_comments_for_regex(source, .Java)
+                spring_annotations(path, code, if path.ends_with(".kt") { .Kotlin } else { .Java }, mut result)
+            } else if spring_config_name(std.path.file_name(path) ?? "", true) {
+                spring_config(path, source, mut result)
+            }
+        }
+        move result
+    }
+
+    fn resolve(key: str, reference: bloodcodegraph.resolve.UnresolvedRef, mut ctx: bloodcodegraph.resolve.ResolutionContext)
+        -> Option<bloodcodegraph.resolve.ResolvedRef> fails { bloodcodegraph.db.SqlError } {
+        if key == "spring" { return spring_bind(reference, mut ctx)? }
+        if key != "play" { return .None }
+        let parts = reference.reference_name.split(".")
+        if parts.len() != 2 { return .None }
+        for cls in ctx.get_nodes_by_name(parts[0])? {
+            if cls.kind != .Class { continue }
+            for node in ctx.get_nodes_in_file(cls.file_path)? {
+                if (node.kind == .Method || node.kind == .Function) && node.name == parts[1] {
+                    return spring_target(reference, node.id, 0.9)
+                }
+            }
+        }
+        .None
+    }
+
+    fn post_extract(key: str, mut ctx: bloodcodegraph.resolve.ResolutionContext)
+        -> Vec<bloodcodegraph.model.Node> fails { bloodcodegraph.db.SqlError } { [] }
+}
+
+priv fn spring_pom(raw: str) -> str {
+    let chunks = raw.split("<!--")
+    let parts: Vec<str> = [chunks[0].clone()]
+    for i in 1..chunks.len() {
+        let end = chunks[i].find("-->") ?? continue
+        parts.push(chunks[i][end + 3..chunks[i].len()].clone())
+    }
+    std.text.join(parts, " ")
+}
+
+priv fn spring_target(ref: bloodcodegraph.resolve.UnresolvedRef, id: str, confidence: f64)
+    -> Option<bloodcodegraph.resolve.ResolvedRef> {
+    .Some(bloodcodegraph.resolve.ResolvedRef { original: ref.clone(), target_node_id: id.clone(),
+        confidence, resolved_by: .Framework })
+}
+
+priv fn spring_emit(mut result: bloodcodegraph.resolve.FrameworkExtractionResult, move node: bloodcodegraph.model.Node,
+    handler: str) {
+    if !handler.is_empty() {
+        result.references.push(bloodcodegraph.resolve.UnresolvedRef { from_node_id: node.id.clone(),
+            reference_name: handler.clone(), reference_kind: .References, line: node.start_line, column: 0,
+            file_path: node.file_path.clone(), language: node.language })
+    }
+    result.nodes.push(move node)
+}
+
+priv fn play_ident(name: str) -> bool {
+    if name.is_empty() || std.text.is_ascii_digit(name.byte(0)) { return false }
+    for i in 0..name.len() {
+        if name.byte(i) != 95 && !std.text.is_ascii_alnum(name.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn spring_regex(pattern: str) -> regex.Matcher fails { regex.Refused } {
+    regex.Matcher.compile(pattern, regex.CompileOptions { ucp: true, budget: .Runtime })?
+}
+
+priv fn play_routes(path: str, source: str, mut result: bloodcodegraph.resolve.FrameworkExtractionResult)
+    needs { std.sys.Clock } {
+    let route = spring_regex(r"^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(\S+)\s+(.+)$") catch { _ => return }
+    let line: u64 = 0
+    for raw in source.split("\n") {
+        line += 1
+        let text = raw.trim()
+        let cap = route.captures(text) ?? continue
+        let method = cap.text(text, 1) ?? continue
+        let url = cap.text(text, 2) ?? continue
+        let action = cap.text(text, 3) ?? continue
+        let parts: Vec<str> = []
+        for part in action.split("(")[0].trim().split(".") {
+            if !part.is_empty() { parts.push(part.clone()) }
+        }
+        if parts.len() < 2 { continue }
+        let cls = parts[parts.len() - 2].clone()
+        let name = parts[parts.len() - 1].clone()
+        let handler = "$cls.$name"
+        let node = route_node(path, .Scala, line, method, url, std.sys.Clock.wall().ns / 1000000)
+        spring_emit(mut result, move node, handler)
+    }
+}
+
+priv fn spring_annotations(path: str, code: str, lang: bloodcodegraph.model.Language,
+    mut result: bloodcodegraph.resolve.FrameworkExtractionResult) needs { std.sys.Clock } {
+    let index = bloodcodegraph.model.LineIndex.new(code)
+    let class_tail = r"\s*(?:@[\w.]+(?:\([^)]*\))?\s*)*(?:public\s+|final\s+|abstract\s+|open\s+|data\s+|sealed\s+)*class\b"
+    let class_mapping = spring_regex(std.text.join([r"@RequestMapping\s*\(([^)]*)\)", class_tail.clone()], "")) catch { _ => return }
+    let class_decl = spring_regex("^$class_tail") catch { _ => return }
+    let quoted = spring_regex(r"['\x22]([^'\x22]*)['\x22]") catch { _ => return }
+    let decl = spring_regex(r"\bfun\s+(\w+)\s*\(|\b(?:public|private|protected)\s+[^;{=]*?\s+(\w+)\s*\(") catch { _ => return }
+    let verb = spring_regex(r"method\s*=\s*(?:RequestMethod\.)?(\w+)") catch { _ => return }
+    let prefix = ""
+    if class_mapping.captures(code) is .Some(cap) {
+        prefix = spring_path(quoted, cap.text(code, 1) ?? "")
+    }
+    // Keep the source resolver's two passes: verb-specific mappings precede generic mappings.
+    for pattern in [r"@(Get|Post|Put|Patch|Delete)Mapping\b\s*(?:\(([^)]*)\))?", r"@(Request)Mapping\b\s*(?:\(([^)]*)\))?"] {
+        let matcher = spring_regex(pattern) catch { _ => continue }
+        for cap in matcher.captures_all(code) {
+            let span = cap.get(0) ?? continue
+            let tail = bloodcodegraph.model.utf8_byte_window(code, span.hi, 600)
+            let method = (cap.text(code, 1) ?? continue).ascii_upper_str()
+            let args = cap.text(code, 2) ?? ""
+            let handler = ""
+            if decl.captures(tail) is .Some(found) {
+                handler = found.text(tail, 1) ?? found.text(tail, 2) ?? ""
+            }
+            if method == "REQUEST" {
+                if handler.is_empty() || (class_decl.captures(tail) is .Some(_)) { continue }
+                method = "ANY"
+                if verb.captures(args) is .Some(v) { method = (v.text(args, 1) ?? "ANY").ascii_upper_str() }
+            }
+            let sub = spring_path(quoted, args)
+            let url = if prefix.is_empty() { "/$sub" } else if sub.is_empty() { "/$prefix" } else { "/$prefix/$sub" }
+            let node = route_node(path, lang, index.position(span.lo).line, method, url, std.sys.Clock.wall().ns / 1000000)
+            node.qualified_name = "$path::route:$url"
+            spring_emit(mut result, move node, handler)
+        }
+    }
+    for annotation in ["Value", "ConfigurationProperties"] {
+        let cp = annotation == "ConfigurationProperties"
+        let pattern = if cp { r"@ConfigurationProperties\s*\(\s*(?:prefix\s*=\s*)?['\x22]([^'\x22]+)['\x22]" }
+            else { r"@Value\s*\(\s*['\x22]\x24\{([^}:]+)(?::[^}]*)?\}['\x22]\s*\)" }
+        let matcher = spring_regex(pattern) catch { _ => continue }
+        for cap in matcher.captures_all(code) {
+            let key = (cap.text(code, 1) ?? continue).trim()
+            if key.is_empty() { continue }
+            let span = cap.get(0) ?? continue
+            let line = index.position(span.lo).line
+            let tag = if cp { "spring-cp" } else { "spring-value" }
+            let node = bloodcodegraph.model.Node { id: "$tag:$path:$line:$key", kind: .Constant, name: key.clone(),
+                qualified_name: "$path::@$annotation:$key", file_path: path.clone(), language: lang,
+                start_line: line, end_line: line, start_column: 0, end_column: key.len(), is_exported: .Some(true),
+                signature: .Some("@$annotation(\"$key\")"), updated_at: std.sys.Clock.wall().ns / 1000000 }
+            spring_emit(mut result, move node, if cp { "$key:prefix" } else { key.clone() })
+        }
+    }
+}
+
+priv fn spring_path(quoted: regex.Matcher, args: str) -> str {
+    let cap = quoted.captures(args) ?? return ""
+    std.text.trim_matches(cap.text(args, 1) ?? "", "/")
+}
+
+priv fn spring_config_name(base: str, profiles: bool) -> bool {
+    let pattern = if profiles { r"^(application|bootstrap)(-[\w.-]+)?\.(yml|yaml|properties)$" }
+        else { r"^(application|bootstrap)\.(yml|yaml|properties)$" }
+    let matcher = spring_regex(pattern) catch { _ => return false }
+    matcher.matches(base.ascii_lower_str())
+}
+
+priv fn spring_config(path: str, source: str, mut result: bloodcodegraph.resolve.FrameworkExtractionResult)
+    needs { std.sys.Clock } {
+    let props = path.ends_with(".properties")
+    let lines = source.split("\n")
+    // With no indentation, the first leaf consumes a parent before the next sibling.
+    let flat = !props
+    for raw in lines {
+        let text = raw.trim()
+        if text.is_empty() || text.starts_with("#") || text.starts_with("- ") || text == "---" { continue }
+        if raw.starts_with(" ") || raw.starts_with("\t") { flat = false; break }
+    }
+    let parents: Vec<str> = []
+    let indents: Vec<u64> = []
+    let previous_leaf = false
+    let line: u64 = 0
+    for raw in lines {
+        line += 1
+        let text = raw.trim()
+        if text.is_empty() || text.starts_with("#") { continue }
+        if props && text.starts_with("!") { continue }
+        if !props && (text.starts_with("- ") || text == "---") { continue }
+        let sep = raw.find(":") ?? raw.len()
+        if props {
+            let equals = raw.find("=") ?? raw.len()
+            if equals < sep { sep = equals }
+        }
+        if sep == raw.len() { continue }
+        let key = raw[0..sep].trim()
+        if key.is_empty() { continue }
+        let value = raw[sep + 1..raw.len()].trim()
+        if !props {
+            let indent: u64 = 0
+            while indent < sep && (raw.byte(indent) == 32 || raw.byte(indent) == 9) { indent += 1 }
+            while !flat && !indents.is_empty() && indents[indents.len() - 1] >= indent {
+                let _ = parents.pop() ?? ""
+                let _ = indents.pop() ?? 0
+            }
+            if value.is_empty() || value.starts_with("#") {
+                if flat && previous_leaf { parents.clear() }
+                parents.push(key.clone())
+                if !flat { indents.push(indent) }
+                previous_leaf = false
+                continue
+            }
+            if flat && previous_leaf && !parents.is_empty() { let _ = parents.pop() ?? "" }
+            previous_leaf = true
+            value = std.text.trim_matches(std.text.trim_matches(value, "\""), "'")
+        }
+        parents.push(key.clone())
+        let dotted = std.text.join(parents, ".")
+        let _ = parents.pop() ?? ""
+        let parts = dotted.split(".")
+        result.nodes.push(bloodcodegraph.model.Node { id: "spring-config:$path:$line:$dotted", kind: .Constant,
+            name: parts[parts.len() - 1].clone(), qualified_name: dotted.clone(), file_path: path.clone(),
+            language: if props { .Properties } else { .Yaml }, start_line: line, end_line: line, start_column: 0,
+            end_column: value.len(), signature: .Some(dotted.clone()), is_exported: .Some(true),
+            updated_at: std.sys.Clock.wall().ns / 1000000 })
+    }
+}
+
+priv fn spring_canonical(key: str) -> str {
+    std.text.lower(key.replace("-", "").replace("_", ""))
+}
+
+priv fn spring_bind(ref: bloodcodegraph.resolve.UnresolvedRef, mut ctx: bloodcodegraph.resolve.ResolutionContext)
+    -> Option<bloodcodegraph.resolve.ResolvedRef> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let name = ref.reference_name.clone()
+    let prefix = name.ends_with(":prefix")
+    if prefix || ((ref.language == .Java || ref.language == .Kotlin) && name.contains(".") && !name.contains("::")) {
+        let key = if prefix { spring_canonical(name[0..name.len() - 7]) } else { spring_canonical(name) }
+        let best = ""
+        let score: u64 = 0
+        let count: u64 = 0
+        for node in ctx.get_nodes_by_kind(.Constant)? {
+            if node.language != .Yaml && node.language != .Properties { continue }
+            let candidate = spring_canonical(node.qualified_name)
+            let rank = candidate.len()
+            if prefix {
+                if !candidate.starts_with(key) { continue }
+            } else {
+                if candidate != key { continue }
+                let base = std.path.file_name(node.file_path) ?? ""
+                rank = base.len()
+                if !spring_config_name(base, false) { rank += 1000 }
+            }
+            if count == 0 || rank < score { best = node.id.clone(); score = rank }
+            count += 1
+        }
+        if count > 0 {
+            return spring_target(ref, best, if prefix { 0.85 } else if count == 1 { 0.9 } else { 0.75 })
+        }
+        if prefix { return .None }
+    }
+    if name.ends_with("Service") || name.ends_with("Repository") || name.ends_with("Controller") {
+        let dirs: Vec<str> = if name.ends_with("Service") { ["/service/", "/services/"] }
+            else if name.ends_with("Repository") { ["/repository/", "/repositories/"] }
+            else { ["/controller/", "/controllers/"] }
+        let kinds: Vec<bloodcodegraph.model.NodeKind> = [.Class]
+        if !name.ends_with("Controller") { kinds.push(.Interface) }
+        if ctx.resolve_by_name_and_kind(name, kinds, dirs)? is .Some(id) { return spring_target(ref, id, 0.85) }
+    }
+    let pascal = !name.is_empty() && std.text.is_ascii_upper(name.byte(0))
+    for i in 0..name.len() {
+        if !std.text.is_ascii_alpha(name.byte(i)) { pascal = false; break }
+    }
+    if pascal {
+        let dirs: Vec<str> = ["/entity/", "/entities/", "/model/", "/models/", "/domain/"]
+        if ctx.resolve_by_name_and_kind(name, [.Class], dirs)? is .Some(id) { return spring_target(ref, id, 0.7) }
+    }
+    if name.ends_with("Component") || name.ends_with("Config") {
+        let dirs: Vec<str> = ["/component/", "/components/", "/config/"]
+        if ctx.resolve_by_name_and_kind(name, [.Class], dirs)? is .Some(id) { return spring_target(ref, id, 0.8) }
+    }
+    .None
+}
