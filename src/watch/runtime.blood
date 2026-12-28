@@ -6,6 +6,7 @@ pub struct WatchOptions {
     pub max_debounce_ms: u64 = 0
     pub min_sync_interval_ms: u64 = 0
     pub reconcile_ms: u64 = 60000
+    pub foreground: bool = false
     pub max_rss_bytes: u64 = 0
 }
 
@@ -17,6 +18,8 @@ pub struct Status {
     pub events: Map<str, PendingPath> = Map.new()
     pub indexing: bool = false
     pub full_scan: bool = false
+    pub latest: Option<bloodcodegraph.model.SyncResult> = .None
+    pub progress: Vec<bloodcodegraph.model.IndexProgress> = []
     pub attempts: u64 = 0
 }
 
@@ -128,7 +131,9 @@ priv fn listen(job: Job) -> str
     if !g.matches_watch_identity(job.identity) { return "project changed" }
     std.sync.Shared.with_mutex(job.state, { mut s => s.ready = true })
     let q = EventQueue.new(job.timing, job.data)
+    // The foreground command reconciles once after attach, before announcing readiness.
     let next = std.sys.Clock.now() / 1000000
+    if job.options.foreground { next += std.num.clamp(job.options.reconcile_ms, 250, 86400000) }
     let base = bloodcodegraph.project.normalize_path(job.root)
     if !base.ends_with("/") { base.push("/") }
     let retry_ms: u64 = 1000
@@ -168,11 +173,24 @@ priv fn listen(job: Job) -> str
         let limit = job.options.max_rss_bytes
         let pressure = limit > 0 && (std.perf.rss_bytes() ?? 0) > limit
         let ok = false
+        let result: Option<bloodcodegraph.model.SyncResult> = .None
         if !pressure {
             std.sync.Shared.with_mutex(job.state, { mut s => s.indexing = true })
             let paths = q.pending.paths.keys()
             if q.pending.full_scan { paths.clear() }
-            let result: Option<bloodcodegraph.model.SyncResult> = try g.sync_watch_batch_with_progress(paths) { _ => }
+            if job.options.foreground {
+                std.sync.Shared.with_mutex(job.state, { mut s => s.progress.clear() })
+            }
+            result = try g.sync_watch_batch_with_progress(paths) { event =>
+                if job.options.foreground {
+                    std.sync.Shared.with_mutex(job.state, { mut s =>
+                        let n = s.progress.len()
+                        if n > 0 && s.progress[n-1].phase == event.phase && s.progress[n-1].step == event.step {
+                            s.progress[n-1] = event.clone()
+                        } else if n < 128 { s.progress.push(event.clone()) }
+                    })
+                }
+            }
             if result is .Some(r) { ok = !r.memory_skipped }
         }
         let end = std.sys.Clock.now() / 1000000
@@ -187,6 +205,7 @@ priv fn listen(job: Job) -> str
         std.sync.Shared.with_mutex(job.state, { mut s =>
             s.indexing = false
             s.attempts += 1
+            s.latest = result.clone()
             if ok {
                 s.pending.clear()
                 s.events = Map.new()

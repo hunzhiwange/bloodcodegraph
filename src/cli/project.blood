@@ -1,0 +1,243 @@
+namespace bloodcodegraph.cli
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct StatusReport {
+    initialized: bool
+    version: str
+    project_path: str
+    index_path: str
+    last_indexed: Option<str> = .None
+    @std.Json(omit_empty) backend: Option<str> = .None
+    @std.Json(omit_empty) file_count: Option<u64> = .None
+    @std.Json(omit_empty) node_count: Option<u64> = .None
+    @std.Json(omit_empty) edge_count: Option<u64> = .None
+    @std.Json(omit_empty) nodes_by_kind: Option<Map<str,u64>> = .None
+    @std.Json(omit_empty) files_by_language: Option<Map<str,u64>> = .None
+}
+
+priv fn group_lines(title: str, counts: Map<str,u64>) -> str {
+    if counts.is_empty() { return "" }
+    let keys = counts.keys()
+    keys.sort()
+    let text = "\n$title:\n"
+    for key in keys { text.push("  $key: ${counts.get(key) ?? 0}\n") }
+    text
+}
+
+priv fn status_text(root: str, status: bloodcodegraph.api.ProjectStatus, json: bool) -> str {
+    let s = status.stats
+    let kinds = Map.new<str,u64>()
+    let languages = Map.new<str,u64>()
+    for k in s.nodes_by_kind.keys() { kinds.insert(k.key(), s.nodes_by_kind.get(k) ?? 0) }
+    for k in s.files_by_language.keys() { languages.insert(k.key(), s.files_by_language.get(k) ?? 0) }
+    if json {
+        let report = StatusReport { initialized: status.initialized, version: status.version.clone(),
+            project_path: root.clone(), index_path: status.index_path.clone() }
+        if status.initialized {
+            report.backend = .Some("sqlite")
+            report.file_count = .Some(s.file_count)
+            report.node_count = .Some(s.node_count)
+            report.edge_count = .Some(s.edge_count)
+            report.nodes_by_kind = .Some(move kinds)
+            report.files_by_language = .Some(move languages)
+            if status.last_indexed_at is .Some(ms) {
+                let iso = std.time.format_rfc3339(std.time.Timestamp { ns: ms.checked_mul(1000000) ?? 0 })
+                let fraction = "00${(ms % 1000 + 1000) % 1000}"
+                report.last_indexed = .Some("${iso[0..19]}.${fraction[fraction.len()-3..]}Z")
+            }
+        }
+        return "${std.json.encode(report)}\n"
+    }
+    let text = "BloodCodeGraph status\n  Project: $root\n  Backend: sqlite\n  Files: ${s.file_count}\n  Nodes: ${s.node_count}\n  Edges: ${s.edge_count}\n  Indexed at: ${s.last_updated}\n  Database: ${std.path.join(status.index_path, bloodcodegraph.project.DATABASE)}\n"
+    text.push(group_lines("Files by language", languages))
+    text.push(group_lines("Nodes by kind", kinds))
+    text
+}
+
+priv fn sync_summary(r: bloodcodegraph.model.SyncResult) -> str {
+    let changed = r.files_added + r.files_modified + r.files_removed
+    "Synced $changed changed file(s): ${r.files_added} added, ${r.files_modified} modified, ${r.files_removed} removed in ${r.duration_ms}ms\n"
+}
+
+priv fn cleanup(args: CliArgs, root: str, data: str) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.command == "unlock" {
+        let path = std.path.join(std.path.join(root, data), bloodcodegraph.project.LOCK_FILE)
+        match bloodcodegraph.project.unlock_project(root, data) {
+            .Missing => std.sys.Stdio.write_out("No lock file found at $path\n")?,
+            .Removed => std.sys.Stdio.write_out("Removed stale lock file $path\n")?,
+            _ => return cli_error("failed to remove $path")
+        }
+        return 0
+    }
+    if !args.flags.contains("--force") { return cli_error("uninit requires -f/--force") }
+    // A configured name may also be an unrelated source or Git directory.
+    if data != bloodcodegraph.project.DEFAULT_DIR && !bloodcodegraph.api.CodeGraph.is_initialized(root, data) {
+        return cli_error("No BloodCodeGraph database in $root/$data")
+    }
+    let hooks = bloodcodegraph.watch.remove_git_sync_hook(root, .None)
+    match bloodcodegraph.project.uninit_project(root, data, true) {
+        .Removed | .Missing => (),
+        _ => return cli_error("failed to remove BloodCodeGraph data from $root")
+    }
+    std.sys.Stdio.write_out("Removed BloodCodeGraph data from $root\n")?
+    if !hooks.installed.is_empty() {
+        let names = std.text.join(hooks.installed, ", ")
+        std.sys.Stdio.write_out("Removed git sync hook(s): $names\n")?
+    }
+    0
+}
+
+priv fn run_project(args: CliArgs) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Signals, std.os.Libc, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { bloodcodegraph.api.ProjectError, std.sys.IoError, bloodcodegraph.db.SqlError, regex.Refused } {
+    let cmd = args.command
+    let data = bloodcodegraph.project.code_graph_dir_name()
+    let root = std.path.resolve(bloodcodegraph.project.normalize_path(args.path ?? "."))?
+    if cmd != "init" && args.path.is_none() {
+        match resolve_project(args, root, data) {
+            .Ready(found) => root = found.clone(),
+            .Unindexed => (),
+            _ => return cli_error("invalid project path: $root")
+        }
+    }
+    if cmd == "unlock" || cmd == "uninit" { return cleanup(args, root, data)? }
+    if cmd != "status" && !args.flags.contains("--force") {
+        if bloodcodegraph.project.unsafe_index_root_reason(root, bloodcodegraph.project.home_dir()) is .Some(reason) {
+            return cli_error("Refusing to index $root because it looks like $reason. Pass --force to override.")
+        }
+    }
+    let exists = bloodcodegraph.api.CodeGraph.is_initialized(root, data)
+    let json = args.flags.contains("--json")
+    if !exists && cmd != "init" && !json {
+        return cli_error("BloodCodeGraph not initialized in $root. Run \"bloodcodegraph init -i\" first.")
+    }
+    if cmd == "status" {
+        std.sys.Stdio.write_out(status_text(root, bloodcodegraph.api.project_status(root, data)?, json))?
+        return 0
+    }
+    let quiet = args.flags.contains("--quiet")
+    let mode: ProgressMode = if quiet { .Quiet } else { .Normal }
+    if cmd == "init" {
+        let index = args.flags.contains("--index")
+        if exists {
+            let g = bloodcodegraph.api.CodeGraph.open_read_only(root, data)?
+            defer g.destroy()
+            let _ = g.connection()?.graph_strings("SELECT name FROM nodes LIMIT 0")?
+            std.sys.Stdio.write_out("BloodCodeGraph already initialized in $root\n")?
+            if !index { std.sys.Stdio.write_out("Use \"bloodcodegraph index\" to build or rebuild the index.\n")? }
+        } else {
+            let setup = IndexProgressRenderer.new(if index { mode } else { .Quiet })
+            defer setup.close()
+            setup.step("Initializing database", "Creating schema")
+            let g = bloodcodegraph.api.CodeGraph.init_sync(root, data)?
+            g.destroy()
+            setup.finish()
+            std.sys.Stdio.write_out("Initialized BloodCodeGraph in $root\n")?
+            if !index { std.sys.Stdio.write_out("Run \"bloodcodegraph index\" to build the index, or use \"bloodcodegraph init -i\" next time.\n")? }
+        }
+        if !index { return 0 }
+    }
+    let p = IndexProgressRenderer.new(mode)
+    defer p.close()
+    p.step("Opening database", "Loading project")
+    let g = bloodcodegraph.api.CodeGraph.open_sync(root, data)?
+    defer g.destroy()
+    if cmd == "watch" { return watch_project(mut g, args, p)? }
+    let summary = ""
+    if cmd == "sync" {
+        summary = sync_summary(g.try_sync_with_progress { event => p.on_progress(event) }?)
+    } else {
+        let r = g.index_all_with_progress { event => p.on_progress(event) }?
+        if !r.success { return cli_error("Indexing failed: ${std.json.encode(r.errors)}") }
+        summary = "Indexed ${r.files_indexed} files, skipped ${r.files_skipped}, created ${r.nodes_created} nodes and ${r.edges_created} edges in ${r.duration_ms}ms\n"
+    }
+    p.step("Finalizing index", "Closing database")
+    g.close()
+    p.finish()
+    if !quiet || cmd == "init" { std.sys.Stdio.write_out(summary)? }
+    0
+}
+
+pub fn command_project(args: CliArgs) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Signals, std.os.Libc, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+    run_project(args) catch {
+        bloodcodegraph.api.ProjectError { code } => cli_error(if code == "LOCKED" { "Project is locked by another process" } else { code.clone() }),
+        bloodcodegraph.db.SqlError { message, .. } => cli_error(message),
+        std.sys.IoError { path, .. } => cli_error("I/O failure: $path"),
+        regex.Refused { .. } => cli_error("index pattern refused")
+    }
+}
+
+priv fn watch_project(mut g: bloodcodegraph.api.CodeGraph, args: CliArgs, p: IndexProgressRenderer) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Signals, std.os.Libc, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { bloodcodegraph.api.ProjectError, std.sys.IoError, bloodcodegraph.db.SqlError, regex.Refused } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer { std.sys.Signals.close(move signals) ?? () }
+    defer g.unwatch()
+    let root = g.get_project_root()
+    let t = bloodcodegraph.watch.watch_timing()
+    if args.numbers.contains("--debounce-ms") {
+        let ms = args.numbers.get("--debounce-ms") ?? t.debounce_ms
+        t.debounce_ms = ms
+        let limit = bloodcodegraph.watch.parse_debounce_env(std.sys.Env.var("BLOODCODEGRAPH_WATCH_MAX_DEBOUNCE_MS") ?? "") ?? ms * 5
+        t.max_debounce_ms = std.num.clamp(limit, ms, 60000)
+        t.min_sync_interval_ms = bloodcodegraph.watch.parse_debounce_env(std.sys.Env.var("BLOODCODEGRAPH_WATCH_MIN_SYNC_INTERVAL_MS") ?? "") ?? ms
+    }
+    let timing = "debounce ${t.debounce_ms}ms, max wait ${t.max_debounce_ms}ms, min interval ${t.min_sync_interval_ms}ms"
+    p.step("Starting watcher", "Registering directories")
+    let started = g.watch(bloodcodegraph.watch.WatchOptions { foreground: true, debounce_ms: t.debounce_ms,
+        max_debounce_ms: t.max_debounce_ms, min_sync_interval_ms: t.min_sync_interval_ms })
+    p.step("Starting watcher", "Waiting for watcher readiness")
+    if !started || !g.wait_until_watcher_ready(10000) {
+        let reason = g.get_watcher_degraded_reason() ?? "watcher backend failed to start"
+        return cli_error("failed to start file watcher: $reason")
+    }
+    let initial = g.try_sync_with_progress { event => p.on_progress(event) }?
+    p.step("Finalizing index", "Closing database")
+    p.finish()
+    std.sys.Stdio.write_out(sync_summary(initial))?
+    std.sys.Stdio.write_out("Watching $root for changes ($timing). Press Ctrl-C to stop.\n")?
+    let pending: Vec<str> = []
+    let attempts: u64 = 0
+    let reason: Option<str> = .None
+    loop {
+        if std.sys.Signals.try_recv(signals)? is .Some(sig) {
+            if sig is .Int { return 130 }
+            return 143
+        }
+        let s = g.watch_status()
+        if !s.active { return cli_error(s.reason ?? "watcher stopped") }
+        if s.reason != reason {
+            reason = s.reason.clone()
+            if reason is .Some(msg) { std.sys.Stdio.eprintln("warning: file watcher degraded: $msg") }
+        }
+        if attempts != s.attempts {
+            attempts = s.attempts
+            if s.latest is .Some(result) && reason.is_none() {
+                if !args.flags.contains("--quiet") {
+                    let batch = IndexProgressRenderer.new(.Normal)
+                    defer batch.close()
+                    for event in s.progress { batch.on_progress(event) }
+                    batch.step("Finalizing index", "Closing database")
+                    batch.finish()
+                }
+                std.sys.Stdio.write_out(sync_summary(result))?
+            }
+        }
+        if pending != s.pending {
+            pending = s.pending.clone()
+            if pending.is_empty() {
+                std.sys.Stdio.write_out("Auto-sync caught up.\n")?
+            } else {
+                let names: Vec<str> = []
+                for i in 0..std.num.min(pending.len(), 3) { names.push(pending[i].clone()) }
+                let preview = std.text.join(names, ", ")
+                if pending.len() > 3 { preview.push(", ...") }
+                std.sys.Stdio.write_out("Detected ${pending.len()} pending file(s) waiting for the next batch sync ($timing): $preview\n")?
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}

@@ -45,10 +45,12 @@ pub fn command_specs() -> Vec<CliCommand> {
         ]),
         spec("sync", "[path]", "Sync changes since last index", true, [
             opt("-p", "--path", "<path>", "Project path"),
+            opt("-f", "--force", "", "Allow indexing unsafe roots explicitly"),
             opt("-q", "--quiet", "", "Suppress output"),
         ]),
         spec("watch", "[path]", "Watch project files and auto-sync the index on changes", true, [
             opt("-p", "--path", "<path>", "Project path"),
+            opt("-f", "--force", "", "Allow indexing unsafe roots explicitly"),
             opt("-q", "--quiet", "", "Suppress progress output"),
             opt("", "--debounce-ms", "<number>", "Delay before auto-sync after a file change (default: 2000)"),
         ]),
