@@ -1,0 +1,84 @@
+namespace bloodcodegraph.extract
+
+pub fn extract_vbnet(path: str, source: str) -> bloodcodegraph.model.ExtractionResult
+    needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    // The grammar requires a terminator after the last statement.
+    let input = if source.ends_with("\n") { source.clone() } else { "$source\n" }
+    extract_with_hook(path, input, .Vbnet, LanguageExtractor {}) { ctx, tree, node, kind =>
+        match kind {
+            "namespace_declaration" => vb_symbol(mut ctx, tree, node, .Namespace),
+            "class_declaration" | "module_declaration" => vb_symbol(mut ctx, tree, node, .Class),
+            "method_declaration" => {
+                let symbol: bloodcodegraph.model.NodeKind = if ctx.result.nodes[ctx.owner()].kind == .Class { .Method } else { .Function }
+                vb_symbol(mut ctx, tree, node, symbol)
+            },
+            "property_declaration" | "interface_property_declaration" | "abstract_property_declaration" =>
+                vb_symbol(mut ctx, tree, node, .Property),
+            "event_declaration" | "custom_event_declaration" | "interface_event_declaration" =>
+                vb_symbol(mut ctx, tree, node, .Field),
+            "imports_statement" => vb_symbol(mut ctx, tree, node, .Import),
+            "inherits_statement" | "implements_statement" => {
+                for i in 0..tree.named_child_count(node) {
+                    let .Some(base) = tree.named_child(node, i) else { continue }
+                    ctx.pending(tree, base, tree.text(base), if kind == "inherits_statement" { .Extends } else { .Implements })
+                }
+                .Skip
+            },
+            "invocation_expression" | "array_access_expression" | "generic_invocation_expression" => {
+                let target = tree.field(node, "function") ?? (tree.field(node, "array") ?? node)
+                match tree.kind(target) {
+                    "identifier" | "simple_name" | "member_access_expression" =>
+                        ctx.pending(tree, node, tree.text(target), .Calls),
+                    _ => ()
+                }
+                .Children
+            },
+            "event_member" => {
+                match ctx.result.nodes[ctx.owner()].kind {
+                    .Method | .Function | .Property => ctx.pending(tree, node, tree.text(node), .References),
+                    _ => ()
+                }
+                .Skip
+            },
+            "identifier" | "type_identifier" => .Skip,
+            _ => .Delegate
+        }
+    }
+}
+
+priv fn vb_visibility(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    -> bloodcodegraph.model.Visibility needs { bloodcodegraph.syntax.TreeSitter } {
+    let visibility: bloodcodegraph.model.Visibility = .Public
+    for i in 0..tree.named_child_count(node) {
+        let .Some(child) = tree.named_child(node, i) else { continue }
+        if tree.kind(child) != "member_modifier" { continue }
+        match std.text.ascii_lower_str(tree.text(child)) {
+            "private" => return .Private,
+            "protected" => visibility = .Protected,
+            "friend" => { if visibility == .Public { visibility = .Internal } },
+            _ => ()
+        }
+    }
+    visibility
+}
+
+priv fn vb_symbol(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node, symbol: bloodcodegraph.model.NodeKind)
+    -> Visit needs { bloodcodegraph.syntax.TreeSitter } {
+    let field = if symbol == .Import { "namespace" } else { "name" }
+    let .Some(key) = tree.field(node, field) else { return .Skip }
+    if tree.is_missing(key) { return .Skip }
+    let name = tree.text(key)
+    let visibility = vb_visibility(tree, node)
+    let extra = NodeExtra { visibility: .Some(visibility), exported: visibility == .Public }
+    if symbol == .Import { extra.signature = .Some(tree.text(node).trim()) }
+    let .Some(index) = ctx.create_node(tree, node, symbol, name, extra) else { return .Skip }
+    if symbol == .Import {
+        ctx.pending(tree, node, name, .Imports)
+        return .Skip
+    }
+    if symbol == .Field { return .Skip }
+    // Repeated body fields represent individual members or statements.
+    ctx.push_scope(index)
+    .Children
+}

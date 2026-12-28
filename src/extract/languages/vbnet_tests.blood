@@ -1,0 +1,101 @@
+namespace bloodcodegraph.extract
+
+priv fn vb_sample(source: str, owners: Vec<u64>) -> bloodcodegraph.model.ExtractionResult
+    needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    let r = extract_vbnet("src/Sample.vb", source)
+    let again = extract_vbnet("src/Sample.vb", source)
+    r.duration_ms = 0
+    again.duration_ms = 0
+    assert std.json.encode(r) == std.json.encode(again)
+    assert r.errors.is_empty() && r.nodes[0].kind == .File
+    assert r.nodes.len() == owners.len() + 1 && r.edges.len() == owners.len()
+    for i in 0..owners.len() {
+        assert r.nodes[i + 1].language == .Vbnet
+        assert r.edges[i].kind == .Contains && r.edges[i].source == r.nodes[owners[i]].id
+        assert r.edges[i].target == r.nodes[i + 1].id
+    }
+    r
+}
+
+test "VB.NET alias keeps original spelling and both accessors call from the property" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = vb_sample("Imports Pick = One.Helper\nClass Box\nProperty Value As Integer\nGet\nReturn pick.Compute()\nEnd Get\nSet(value As Integer)\npick.Store()\nEnd Set\nEnd Property\nEnd Class", [0, 0, 2])
+        assert r.nodes[1].kind == .Import && r.nodes[1].name == "One.Helper"
+        assert r.nodes[1].signature == .Some("Imports Pick = One.Helper")
+        assert r.nodes[2].kind == .Class && r.nodes[3].kind == .Property
+        assert r.nodes[3].qualified_name == "Sample.vb::Box::Value"
+        assert r.nodes[3].start_line == 3 && r.nodes[3].end_line == 11
+        assert r.unresolved_references.len() == 3
+        expect_ref(r, 0, .Imports, "One.Helper", 1, 0)
+        expect_ref(r, 3, .Calls, "pick.Compute", 5, 7)
+        expect_ref(r, 3, .Calls, "pick.Store", 8, 0)
+    }
+}
+
+test "VB.NET nested namespaces preserve case and close before sibling classes" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = vb_sample("Namespace One\nNamespace Inner\nModule Helper\npRiVaTe Sub Save()\nSink()\nEnd Sub\nFrIeNd Function Read() As Integer\nReturn 1\nEnd Function\nEnd Module\nEnd Namespace\nEnd Namespace\nClass Outside\nEnd Class\n", [0, 1, 2, 3, 3, 0])
+        assert r.nodes[1].kind == .Namespace && r.nodes[2].kind == .Namespace
+        assert r.nodes[3].kind == .Class && r.nodes[3].is_exported == .Some(true)
+        assert r.nodes[4].kind == .Method && r.nodes[4].visibility == .Some(.Private)
+        assert r.nodes[4].qualified_name == "Sample.vb::One::Inner::Helper::Save"
+        assert r.nodes[5].visibility == .Some(.Internal) && r.nodes[5].is_exported == .Some(false)
+        assert r.nodes[6].qualified_name == "Sample.vb::Outside"
+        assert r.unresolved_references.len() == 1
+        expect_ref(r, 4, .Calls, "Sink", 5, 0)
+    }
+}
+
+test "VB.NET bases belong to the class and events are fields" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = vb_sample("Class Box\nInherits Base\nImplements IFoo, IBar\nProtected Event Changed()\nEnd Class\n", [0, 1])
+        assert r.nodes[2].kind == .Field && r.nodes[2].name == "Changed"
+        assert r.nodes[2].visibility == .Some(.Protected) && r.nodes[2].is_exported == .Some(false)
+        assert r.unresolved_references.len() == 3
+        expect_ref(r, 1, .Extends, "Base", 2, 9)
+        expect_ref(r, 1, .Implements, "IFoo", 3, 11)
+        expect_ref(r, 1, .Implements, "IBar", 3, 17)
+    }
+}
+
+test "VB.NET empty and Unicode sources tolerate missing final newline" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let empty = vb_sample("", [])
+        assert empty.unresolved_references.is_empty()
+        let r = vb_sample("Class 示例\nSub 运行()\nDim text = \"你好🌍\"\nEnd Sub\nEnd Class", [0, 1])
+        assert r.nodes[2].qualified_name == "Sample.vb::示例::运行"
+        assert r.nodes[2].start_line == 2 && r.nodes[2].start_column == 0
+        assert r.unresolved_references.is_empty()
+    }
+}
+
+test "VB.NET unknown receivers stay qualified without guessed import targets" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = vb_sample("Imports One\nImports Two\nClass Box\nSub Run()\nExternal.Helper.Store()\nHelper.Compute()\nEnd Sub\nEnd Class\n", [0, 0, 0, 3])
+        assert r.nodes[1].name == "One" && r.nodes[2].name == "Two"
+        assert r.nodes[4].qualified_name == "Sample.vb::Box::Run"
+        assert r.unresolved_references.len() == 4
+        expect_ref(r, 0, .Imports, "One", 1, 0)
+        expect_ref(r, 0, .Imports, "Two", 2, 0)
+        expect_ref(r, 4, .Calls, "External.Helper.Store", 5, 0)
+        expect_ref(r, 4, .Calls, "Helper.Compute", 6, 0)
+    }
+}
+
+test "VB.NET Handles is a reference and nested generic calls retain their sites" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = vb_sample("Class Box\nSub Run() Handles Button.Click\nStore(ReadValue(Of Integer)())\nEnd Sub\nEnd Class\n", [0, 1])
+        assert r.nodes[2].kind == .Method && r.nodes[2].name == "Run"
+        assert r.unresolved_references.len() == 3
+        expect_ref(r, 2, .References, "Button.Click", 2, 18)
+        expect_ref(r, 2, .Calls, "Store", 3, 0)
+        expect_ref(r, 2, .Calls, "ReadValue", 3, 6)
+    }
+}
+
+test "VB.NET damaged method does not fabricate a callable" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = vb_sample("Class Broken\nSub (\n", [])
+        assert r.unresolved_references.is_empty()
+    }
+}
