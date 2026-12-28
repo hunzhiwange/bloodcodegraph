@@ -1,0 +1,72 @@
+namespace bloodcodegraph.extract
+
+/// Embedded scripts pass the host path, position-preserving script source
+/// and explicit script language. Never redispatch on the host extension.
+pub fn extract_with_rules(path: str, source: str, language: bloodcodegraph.model.Language,
+    rules: LanguageExtractor) -> bloodcodegraph.model.ExtractionResult
+    needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    extract_with_hook(path, source, language, rules) { _, _, _, _ => .Delegate }
+}
+
+/// Delegate continues with declaration and reference rules. All other
+/// decisions own this node and control descent through the shared walker.
+pub fn extract_with_hook(path: str, source: str, language: bloodcodegraph.model.Language,
+    rules: LanguageExtractor,
+    hook: (mut ExtractorContext, bloodcodegraph.syntax.Tree, bloodcodegraph.syntax.Node, str) -> Visit)
+    -> bloodcodegraph.model.ExtractionResult
+    needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let result = extract_syntax(path, source, language, rules, hook)
+    result.duration_ms = (std.sys.Clock.now() - started) / 1000000
+    result
+}
+
+priv fn extraction_failure(path: str, code: str, message: str) -> bloodcodegraph.model.ExtractionResult {
+    let error = bloodcodegraph.model.ExtractionError {
+        severity: .Error, code: .Some(code.clone()), message: message.clone(), file_path: .Some(path.clone())
+    }
+    bloodcodegraph.model.ExtractionResult {
+        nodes: [], edges: [], unresolved_references: [], errors: [error], duration_ms: 0
+    }
+}
+
+priv fn extract_syntax(path: str, source: str, language: bloodcodegraph.model.Language,
+    rules: LanguageExtractor,
+    hook: (mut ExtractorContext, bloodcodegraph.syntax.Tree, bloodcodegraph.syntax.Node, str) -> Visit)
+    -> bloodcodegraph.model.ExtractionResult
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    let key = language.key()
+    if !is_language_supported(language) {
+        return extraction_failure(path, "unsupported_language", "Unsupported language: $key")
+    }
+    if is_file_level_only_language(language) {
+        return bloodcodegraph.model.ExtractionResult {
+            nodes: [], edges: [], unresolved_references: [], errors: [], duration_ms: 0
+        }
+    }
+    let parser = bloodcodegraph.syntax.new_parser() catch {
+        _ => return extraction_failure(path, "parser_error", "Failed to get parser for language: $key")
+    }
+    defer parser.close()
+    let tree = parser.parse(key, source, 0) catch {
+        bloodcodegraph.syntax.ParseError.UnknownGrammar(_) | bloodcodegraph.syntax.ParseError.IncompatibleGrammar =>
+            return extraction_failure(path, "parser_error", "Failed to get parser for language: $key"),
+        _ => return extraction_failure(path, "parser_error", "Parser returned null tree")
+    }
+    defer tree.close()
+    let walk = walk_tree(tree, source, path, language, rules)
+    let refs = reference_collector(walk.ctx)
+    let decision: Visit = .Delegate
+    while walk.next(tree, decision) is .Some(node) {
+        let kind = walk.kind()
+        decision = hook(mut walk.ctx, tree, node, kind)
+        if decision is .Delegate {
+            decision = visit_declaration(mut walk.ctx, tree, node, kind, rules)
+        }
+        if decision is .Delegate {
+            decision = refs.visit(mut walk.ctx, tree, node)
+        }
+    }
+    refs.finish(mut walk.ctx)
+    walk.ctx.result
+}

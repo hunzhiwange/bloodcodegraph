@@ -1,0 +1,101 @@
+namespace bloodcodegraph.extract
+
+priv fn engine_rules() -> LanguageExtractor {
+    LanguageExtractor { declarations: [
+        SyntaxRule { kind: "function_declaration", symbol: .Function },
+        SyntaxRule { kind: "variable_declarator", symbol: .Variable }
+    ] }
+}
+
+test "one traversal returns imports, scopes, pending calls and forward value edges" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let source = "import 'pkg';\nfunction go(){ run(); return LIMIT; }\nconst LIMIT = 4;\nafter();"
+        let r = extract_with_rules("src/app.ts", source, .TypeScript, engine_rules())
+        assert r.errors.is_empty() && r.nodes.len() == 4
+        assert r.nodes[0].kind == .File && r.nodes[0].qualified_name == "src/app.ts"
+        assert r.nodes[1].kind == .Import && r.nodes[1].name == "pkg"
+        assert r.nodes[2].qualified_name == "app.ts::go" && r.nodes[2].kind == .Function
+        assert r.nodes[3].kind == .Constant && r.nodes[3].name == "LIMIT"
+        assert r.edges.len() == 4
+        for i in 0..3 {
+            assert r.edges[i].kind == .Contains && r.edges[i].source == r.nodes[0].id
+            assert r.edges[i].target == r.nodes[i + 1].id
+        }
+        assert r.edges[3].kind == .References && r.edges[3].source == r.nodes[2].id
+        assert r.edges[3].target == r.nodes[3].id && r.edges[3].line == .Some(2)
+        assert r.unresolved_references.len() == 3
+        expect_ref(r, 0, .Imports, "pkg", 1, 0)
+        expect_ref(r, 2, .Calls, "run", 2, 15)
+        expect_ref(r, 0, .Calls, "after", 4, 0)
+        let again = extract_with_rules("src/app.ts", source, .TypeScript, engine_rules())
+        r.duration_ms = 0
+        again.duration_ms = 0
+        assert std.json.encode(r) == std.json.encode(again)
+    }
+}
+
+test "no native parser differs from file-only and empty scripts" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let rules = LanguageExtractor {}
+        let bad = extract_with_rules("page.vue", "", .Vue, rules)
+        assert bad.nodes.is_empty() && bad.errors.len() == 1
+        assert bad.errors[0].code == .Some("parser_error") && bad.errors[0].file_path == .Some("page.vue")
+        let unknown = extract_with_rules("app", "", .Unknown, rules)
+        assert unknown.errors[0].code == .Some("unsupported_language")
+        let empty = extract_with_rules("a.yaml", "", .Yaml, rules)
+        assert empty.nodes.is_empty() && empty.errors.is_empty()
+        let script = extract_with_rules("page.vue", "", .TypeScript, rules)
+        assert script.errors.is_empty() && script.nodes.len() == 1
+        assert script.nodes[0].file_path == "page.vue" && script.nodes[0].language == .TypeScript
+    }
+}
+
+test "custom subtree takes precedence and returns to the file scope" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let source = "function wrap(x = ignored()){ inside(); }\noutside();"
+        let r = extract_with_hook("a.ts", source, .TypeScript, engine_rules()) { ctx, tree, node, kind =>
+            if kind == "function_declaration" {
+                if ctx.create_node(tree, node, .Method, "custom", NodeExtra {}) is .Some(index) {
+                    ctx.push_scope(index)
+                }
+                .Only("body")
+            } else { .Delegate }
+        }
+        assert r.nodes.len() == 2 && r.nodes[1].qualified_name == "a.ts::custom"
+        assert r.edges.len() == 1 && r.unresolved_references.len() == 2
+        expect_ref(r, 1, .Calls, "inside", 1, 30)
+        expect_ref(r, 0, .Calls, "outside", 2, 0)
+    }
+}
+
+test "embedded script keeps host positions and a handled import is never collected twice" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let source = "\n\nimport 'pkg';\nfunction outer(){\n  function inner(){ run(); }\n  next();\n}"
+        let r = extract_with_hook("view.vue", source, .TypeScript, engine_rules()) { ctx, tree, node, kind =>
+            if kind == "import_statement" {
+                collect_import(mut ctx, tree, node, "mapped", true)
+                ctx.pending(tree, node, "mapped", .Imports)
+                .Skip
+            } else { .Delegate }
+        }
+        assert r.errors.is_empty() && r.nodes.len() == 4 && r.edges.len() == 3
+        assert r.nodes[1].name == "mapped" && r.nodes[1].start_line == 3
+        assert r.nodes[3].qualified_name == "view.vue::outer::inner"
+        assert r.edges[2].source == r.nodes[2].id && r.edges[2].target == r.nodes[3].id
+        assert r.unresolved_references.len() == 3
+        expect_ref(r, 0, .Imports, "mapped", 3, 0)
+        expect_ref(r, 3, .Calls, "run", 5, 20)
+        expect_ref(r, 2, .Calls, "next", 6, 2)
+        for item in r.unresolved_references { assert item.file_path == .Some("view.vue") }
+    }
+}
+
+test "recoverable syntax errors preserve valid siblings" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = extract_with_rules("broken.ts", "function ok(){ run(); }\nconst = ;", .TypeScript, engine_rules())
+        assert r.errors.is_empty() && r.nodes.len() == 2
+        assert r.nodes[1].name == "ok" && r.edges.len() == 1
+        assert r.unresolved_references.len() == 1
+        expect_ref(r, 1, .Calls, "run", 1, 15)
+    }
+}
