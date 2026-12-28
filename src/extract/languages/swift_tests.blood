@@ -1,0 +1,85 @@
+namespace bloodcodegraph.extract
+
+priv fn swift_sample(path: str, source: str, owners: Vec<u64>) -> bloodcodegraph.model.ExtractionResult
+    needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    let r = extract_swift(path, source)
+    let again = extract_swift(path, source)
+    r.duration_ms = 0
+    again.duration_ms = 0
+    assert std.json.encode(r) == std.json.encode(again)
+    assert r.errors.is_empty() && r.nodes.len() == owners.len() + 1
+    assert r.nodes[0].kind == .File && r.edges.len() == owners.len()
+    for i in 0..owners.len() {
+        assert r.nodes[i + 1].language == .Swift
+        assert r.edges[i].kind == .Contains && r.edges[i].source == r.nodes[owners[i]].id
+        assert r.edges[i].target == r.nodes[i + 1].id
+    }
+    r
+}
+
+test "Swift protocols and nested declarations preserve scopes and inheritance" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = swift_sample("src/A.swift", "public protocol Repo: Base { func save() }\nclass Outer: Parent, Repo {\n struct User {\n  enum State: Error { case bad }\n }\n}\n", [0, 0, 2, 3])
+        assert r.nodes[1].kind == .Interface && r.nodes[1].visibility == .Some(.Public)
+        assert r.nodes[2].kind == .Class && r.nodes[2].end_line == 6
+        assert r.nodes[3].kind == .Struct && r.nodes[3].start_column == 1
+        assert r.nodes[4].kind == .Enum && r.nodes[4].qualified_name == "A.swift::Outer::User::State"
+        assert r.unresolved_references.len() == 4
+        expect_ref(r, 1, .Extends, "Base", 1, 22)
+        expect_ref(r, 2, .Extends, "Parent", 2, 13)
+        expect_ref(r, 2, .Extends, "Repo", 2, 21)
+        expect_ref(r, 4, .Extends, "Error", 4, 14)
+    }
+}
+
+test "Swift qualified extensions and optional generic results" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = swift_sample("A.swift", "extension Outer.User: Repo {\n fileprivate static func find(id: Key) -> API.Box<Item>? { lookup(id) }\n}\nfunc reset() -> Void {}\n", [0, 1, 0])
+        assert r.nodes[1].kind == .Class && r.nodes[1].name == "User"
+        let m = r.nodes[2]
+        assert m.kind == .Method && m.qualified_name == "A.swift::User::find"
+        assert m.start_line == 2 && m.start_column == 1 && m.end_line == 2
+        assert m.visibility == .Some(.Private) && m.is_static == .Some(true)
+        assert m.return_type == .Some("Box") && m.signature == .None
+        assert r.nodes[3].kind == .Function && r.nodes[3].return_type == .None
+        assert r.nodes[3].visibility == .Some(.Internal)
+        expect_ref(r, 1, .Extends, "Repo", 1, 22)
+        expect_ref(r, 2, .TypeOf, "Key", 2, 34)
+        expect_ref(r, 2, .Calls, "lookup", 2, 59)
+        for ref in r.unresolved_references { assert ref.reference_kind != .Returns && ref.reference_name != "Outer" }
+    }
+}
+
+test "Swift wrapper and metatype dependencies belong to the enclosing model" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = swift_sample("A.swift", "import Fluent\nfinal class Model {\n  @Siblings(through: Pivot.self)\n  var entries: [Entry]\n  @Argument var count: Int\n}\n@Ignored var global: Other\n", [0, 0])
+        assert r.nodes[1].kind == .Import && r.nodes[1].signature == .Some("import Fluent")
+        assert r.nodes[2].qualified_name == "A.swift::Model" && r.nodes[2].end_column == 1
+        expect_ref(r, 0, .Imports, "Fluent", 1, 0)
+        expect_ref(r, 2, .Decorates, "Siblings", 3, 2)
+        expect_ref(r, 2, .References, "Pivot", 3, 21)
+        expect_ref(r, 2, .TypeOf, "Entry", 4, 16)
+        expect_ref(r, 2, .Decorates, "Argument", 5, 2)
+        expect_ref(r, 2, .TypeOf, "Int", 5, 23)
+        for ref in r.unresolved_references { assert ref.line < 7 && ref.reference_name != "through" }
+    }
+}
+
+test "Swift type aliases and top-level functions keep separate type references" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = swift_sample("Tools.swift", "typealias Items = Box<Item>\npublic func formatCurrency(amount: Double) -> String { render(amount) }\nfunc empty() { let local = 0 }\n", [0, 0, 0])
+        assert r.nodes[1].kind == .TypeAlias && r.nodes[1].qualified_name == "Tools.swift::Items"
+        assert r.nodes[1].start_line == 1 && r.nodes[1].end_column == 27
+        expect_ref(r, 1, .TypeOf, "Box", 1, 18)
+        expect_ref(r, 1, .TypeOf, "Item", 1, 22)
+        let f = r.nodes[2]
+        assert f.kind == .Function && f.name == "formatCurrency" && f.return_type == .Some("String")
+        assert f.visibility == .Some(.Public) && f.is_static == .Some(false)
+        expect_ref(r, 2, .TypeOf, "Double", 2, 35)
+        expect_ref(r, 2, .Calls, "render", 2, 55)
+        assert r.nodes[3].name == "empty" && r.nodes[3].return_type == .None
+        for ref in r.unresolved_references {
+            assert ref.reference_name != "Items" && ref.reference_kind != .Extends
+        }
+    }
+}

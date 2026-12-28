@@ -1,0 +1,220 @@
+namespace bloodcodegraph.extract
+
+pub fn extract_swift(path: str, source: str) -> bloodcodegraph.model.ExtractionResult
+    needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    extract_with_hook(path, source, .Swift, LanguageExtractor {}) { ctx, tree, node, kind =>
+        match kind {
+            "class_declaration" | "protocol_declaration" | "struct_declaration" | "enum_declaration" |
+            "function_declaration" | "typealias_declaration" | "import_declaration" =>
+                swift_declaration(mut ctx, tree, node, kind),
+            "property_declaration" => {
+                if swift_member(ctx) {
+                    swift_attributes(mut ctx, tree, node)
+                    if swift_child(tree, node, "type_annotation") is .Some(annotation) {
+                        swift_refs(mut ctx, tree, annotation, .TypeOf)
+                    }
+                    if swift_child(tree, node, "modifiers") is .Some(mods) {
+                        swift_refs(mut ctx, tree, mods, .References)
+                    }
+                }
+                .Skip
+            },
+            "constant_declaration" | "protocol_function_declaration" | "type_identifier" => .Skip,
+            _ => .Delegate
+        }
+    }
+}
+
+priv fn swift_member(ctx: ExtractorContext) -> bool {
+    for index in ctx.scopes {
+        match ctx.result.nodes[index].kind {
+            .Class | .Struct | .Interface | .Trait | .Module => return true,
+            _ => ()
+        }
+    }
+    false
+}
+
+priv fn swift_child(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node, kind: str)
+    -> Option<bloodcodegraph.syntax.Node> needs { bloodcodegraph.syntax.TreeSitter } {
+    for i in 0..tree.named_child_count(node) {
+        if tree.named_child(node, i) is .Some(child) && tree.kind(child) == kind { return .Some(child) }
+    }
+    .None
+}
+
+priv fn swift_symbol(ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node,
+    kind: str) -> bloodcodegraph.model.NodeKind needs { bloodcodegraph.syntax.TreeSitter } {
+    match kind {
+        "function_declaration" => if swift_member(ctx) { .Method } else { .Function },
+        "protocol_declaration" => .Interface,
+        "import_declaration" => .Import,
+        "typealias_declaration" => .TypeAlias,
+        "struct_declaration" => .Struct,
+        "enum_declaration" => .Enum,
+        _ => {
+            // Swift shares class_declaration across classes, extensions, structs and enums.
+            for i in 0..tree.child_count(node) {
+                let .Some(token) = tree.child(node, i) else { continue }
+                if tree.kind(token) == "struct" { return .Struct }
+                if tree.kind(token) == "enum" { return .Enum }
+            }
+            .Class
+        }
+    }
+}
+
+priv fn swift_name(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node, kind: str)
+    -> str needs { bloodcodegraph.syntax.TreeSitter } {
+    if kind == "import_declaration" {
+        if swift_child(tree, node, "identifier") is .Some(id) { return tree.text(id) }
+        return ""
+    }
+    if kind == "function_declaration" {
+        let found = false
+        for i in 0..tree.child_count(node) {
+            let .Some(token) = tree.child(node, i) else { continue }
+            if tree.kind(token) == "func" { found = true }
+            if found && tree.kind(token) == "simple_identifier" { return tree.text(token) }
+        }
+    }
+    let .Some(key) = tree.field(node, "name") else { return "" }
+    if kind == "class_declaration" && tree.kind(key) == "user_type" {
+        let last = ""
+        let count: u64 = 0
+        for i in 0..tree.named_child_count(key) {
+            if tree.named_child(key, i) is .Some(id) && tree.kind(id) == "type_identifier" {
+                last = tree.text(id)
+                count += 1
+            }
+        }
+        if count > 1 { return last }
+    }
+    tree.text(key)
+}
+
+priv fn swift_return(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    -> Option<str> needs { bloodcodegraph.syntax.TreeSitter } {
+    // Return types are often unlabelled. Ignore parameter subtrees and stop at the body.
+    let seen = false
+    for i in 0..tree.named_child_count(node) {
+        let .Some(child) = tree.named_child(node, i) else { continue }
+        let kind = tree.kind(child)
+        if kind == "simple_identifier" { seen = true; continue }
+        if !seen { continue }
+        if kind == "function_body" { break }
+        let ty = child
+        if kind == "optional_type" {
+            let .Some(inner) = swift_child(tree, child, "user_type") else { continue }
+            ty = inner
+        } else if kind != "user_type" { continue }
+        let depth: u64 = 0
+        let clean = ""
+        for c in tree.text(ty).chars() {
+            if c == '<' { depth += 1 }
+            else if c == '>' { if depth > 0 { depth -= 1 } }
+            else if depth == 0 { std.text.push_scalar(mut clean, c) }
+        }
+        let parts = clean.split(".")
+        let name = parts[parts.len() - 1].trim()
+        if name.is_empty() || name == "Void" || std.text.is_ascii_digit(name.byte(0)) { return .None }
+        for j in 0..name.len() {
+            if !std.text.is_ascii_alnum(name.byte(j)) && name.byte(j) != '_' { return .None }
+        }
+        return .Some(name)
+    }
+    .None
+}
+
+priv fn swift_attributes(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node) needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(mods) = swift_child(tree, node, "modifiers") else { return }
+    for i in 0..tree.named_child_count(mods) {
+        let .Some(attr) = tree.named_child(mods, i) else { continue }
+        if tree.kind(attr) == "attribute" && tree.named_child(attr, 0) is .Some(key) {
+            let parts = tree.text(key).split(".")
+            ctx.pending(tree, attr, parts[parts.len() - 1], .Decorates)
+        }
+    }
+}
+
+priv fn swift_refs(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    root: bloodcodegraph.syntax.Node, role: bloodcodegraph.model.ReferenceKind)
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    let stack: Vec<bloodcodegraph.syntax.Node> = [root]
+    while !stack.is_empty() {
+        let node = stack.pop() catch { std.NotFound {} => break }
+        let kind = tree.kind(node)
+        if role == .Extends && kind == "user_type" {
+            if swift_child(tree, node, "type_identifier") is .Some(id) {
+                ctx.pending(tree, id, tree.text(id), role)
+            }
+        } else if role == .References {
+            // Attribute arguments such as through: Pivot.self retain the receiver site.
+            if tree.named_child(node, 0) is .Some(first) {
+                let name = tree.text(first)
+                if !name.is_empty() && std.text.is_ascii_upper(name.byte(0)) {
+                    ctx.pending(tree, node, name, role)
+                }
+            }
+        } else if role == .TypeOf && (kind == "type_identifier" || kind == "identifier" ||
+            kind == "simple_identifier" || kind == "named_type") {
+            ctx.pending(tree, node, tree.text(node), role)
+        }
+        let i = tree.named_child_count(node)
+        while i > 0 {
+            i -= 1
+            if tree.named_child(node, i) is .Some(child) { stack.push(child) }
+        }
+    }
+}
+
+priv fn swift_declaration(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node, kind: str) -> Visit needs { bloodcodegraph.syntax.TreeSitter } {
+    let name = swift_name(tree, node, kind)
+    if name.is_empty() { return .Children }
+    let symbol = swift_symbol(ctx, tree, node, kind)
+    let extra = NodeExtra { visibility: .Some(.Internal) }
+    if swift_child(tree, node, "modifiers") is .Some(mods) {
+        let text = tree.text(mods)
+        if text.contains("public") { extra.visibility = .Some(.Public) }
+        else if text.contains("private") { extra.visibility = .Some(.Private) }
+        extra.is_static = text.contains("static") || text.contains("class")
+        extra.asynchronous = text.contains("async")
+    }
+    if symbol == .Import { extra.signature = .Some(tree.text(node).trim()) }
+    if kind == "function_declaration" {
+        extra.return_type = swift_return(tree, node)
+        if tree.field(node, "parameter") is .Some(params) {
+            let sig = tree.text(params)
+            if tree.field(node, "return_type") is .Some(ret) { sig.push(" -> "); sig.push(tree.text(ret)) }
+            extra.signature = .Some(sig)
+        }
+    }
+    let .Some(index) = ctx.create_node(tree, node, symbol, name, extra) else { return .Skip }
+    if symbol == .Import {
+        ctx.pending(tree, node, name, .Imports)
+        return .Skip
+    }
+    ctx.push_scope(index)
+    if symbol == .TypeAlias {
+        let value = node
+        for i in 0..tree.named_child_count(node) {
+            let .Some(child) = tree.named_child(node, i) else { continue }
+            if tree.kind(child) != "type_identifier" && tree.kind(child) != "type_parameters" { value = child }
+        }
+        swift_refs(mut ctx, tree, tree.field(node, "value") ?? value, .TypeOf)
+        return .Skip
+    }
+    if kind == "function_declaration" {
+        swift_refs(mut ctx, tree, node, .TypeOf)
+    } else {
+        for i in 0..tree.named_child_count(node) {
+            if tree.named_child(node, i) is .Some(child) && tree.kind(child) == "inheritance_specifier" {
+                swift_refs(mut ctx, tree, child, .Extends)
+            }
+        }
+    }
+    if symbol != .Interface { swift_attributes(mut ctx, tree, node) }
+    .Only("body")
+}
