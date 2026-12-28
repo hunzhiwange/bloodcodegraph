@@ -14,6 +14,8 @@ pub struct Status {
     pub ready: bool = false
     pub reason: Option<str> = .None
     pub pending: Vec<str> = []
+    pub events: Map<str, PendingPath> = Map.new()
+    pub indexing: bool = false
     pub full_scan: bool = false
     pub attempts: u64 = 0
 }
@@ -35,6 +37,17 @@ priv linear struct Job {
 
 pub fn Runtime.status(r: Runtime) -> Status {
     std.sync.Shared.with_mutex(r.state, { mut s => s.clone() })
+}
+
+/// Dispatchers can request cancellation without waiting for native attach or close.
+/// The owner must still call stop to join the worker and release the shared state.
+pub fn Runtime.request_stop(r: Runtime) {
+    std.sync.Shared.with_mutex(r.state, { mut s => s.active = false })
+}
+
+pub fn Runtime.finished(r: Runtime) -> bool {
+    if r.worker is .Some(t) { return t.is_finished() }
+    true
 }
 
 pub fn stop(move runtime: Option<Runtime>) {
@@ -109,6 +122,7 @@ priv fn listen(job: Job) -> str
     let backend = watch.Watch.open(move cfg) ?? return "native watch open failed"
     defer backend.close()
     if backend.attach(job.root).is_none() || backend.watch_errors() > 0 { return "native watch attach failed" }
+    if !std.sync.Shared.with_mutex(job.state, { mut s => s.active }) { return "stopped" }
     let g = bloodcodegraph.api.CodeGraph.open_sync(job.root, job.data) ?? return "watch database unavailable"
     defer g.destroy()
     if !g.matches_watch_identity(job.identity) { return "project changed" }
@@ -145,6 +159,7 @@ priv fn listen(job: Job) -> str
             paths.sort()
             std.sync.Shared.with_mutex(job.state, { mut s =>
                 s.pending = paths.clone()
+                s.events = q.pending.paths.clone()
                 s.full_scan = q.pending.full_scan
             })
         }
@@ -154,6 +169,7 @@ priv fn listen(job: Job) -> str
         let pressure = limit > 0 && (std.perf.rss_bytes() ?? 0) > limit
         let ok = false
         if !pressure {
+            std.sync.Shared.with_mutex(job.state, { mut s => s.indexing = true })
             let paths = q.pending.paths.keys()
             if q.pending.full_scan { paths.clear() }
             let result: Option<bloodcodegraph.model.SyncResult> = try g.sync_watch_batch_with_progress(paths) { _ => }
@@ -169,9 +185,11 @@ priv fn listen(job: Job) -> str
             retry_ms = std.num.min(retry_ms * 2, 30000)
         }
         std.sync.Shared.with_mutex(job.state, { mut s =>
+            s.indexing = false
             s.attempts += 1
             if ok {
                 s.pending.clear()
+                s.events = Map.new()
                 s.full_scan = false
                 s.reason = .None
             } else {

@@ -1,0 +1,173 @@
+namespace bloodcodegraph.mcp
+
+test "list and missing project leave no files, status skips catch-up and lock failure retries" {
+    provide { std.sys.Host, std.os.Libc, std.sys.Threads.Live, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let pool = WatchRegistry.new()
+        defer pool.destroy()
+        let e = MCPEngine.new("", "", ToolCatalog.direct(""), false)
+        defer e.close(mut pool)
+        assert e.list_tools().len() == 8
+        let args = std.json.Value.parse(r#"{"query":"survivor"}"#)?
+        assert e.execute(mut pool, root, root, "search", args).content[0].text.contains("indexing is the user's decision")
+        assert std.sys.Fs.list(root)?.is_empty()
+        let g = bloodcodegraph.api.CodeGraph.init_sync(root, "")?
+        defer g.destroy()
+        std.sys.write_text("$root/a.ts", "function survivor() {}")?
+        let status = e.execute(mut pool, root, root, "status", std.json.Value.Null)
+        assert status.content[0].text.contains("Indexed: 0 files")
+        assert status.content[0].text.contains("--no-watch")
+        {
+            let .Held(owner) = bloodcodegraph.project.acquire_project_lock(root, "") else { assert false; return }
+            defer bloodcodegraph.project.release_project_lock(owner)
+            let failed = e.execute(mut pool, root, root, "search", args)
+            assert failed.is_error.is_none() && failed.content[0].text.contains("retry")
+            assert g.connection()?.graph_strings("SELECT name FROM nodes")?.is_empty()
+        }
+        let ok = e.execute(mut pool, root, root, "search", args)
+        assert ok.content[0].text.contains("Found 1 result") && !ok.content[0].text.contains("retry")
+        std.sys.Fs.remove("$root/a.ts")?
+        assert e.execute(mut pool, root, root, "search", args).content[0].text.contains("Found 1 result")
+        assert pool.count() == 0
+    }
+}
+
+test "canonical leases share one native worker until last disconnect" {
+    provide { std.sys.Host, std.os.Libc, std.sys.Threads.Live, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let g = bloodcodegraph.api.CodeGraph.init_sync(root, "")?
+        defer g.destroy()
+        let pool = WatchRegistry.new()
+        defer pool.destroy()
+        let a = MCPEngine.new("", "", ToolCatalog.direct(""), true)
+        let b = MCPEngine.new("", "", ToolCatalog.direct(""), true)
+        defer b.close(mut pool)
+        defer a.close(mut pool)
+        a.start_watcher(mut pool, root)
+        provide { std.sys.Threads.Denied } {
+            b.start_watcher(mut pool, "$root/.")
+            assert b.watch_status(pool).active
+        }
+        assert pool.count() == 1
+        a.close(mut pool)
+        a.close(mut pool)
+        assert pool.count() == 1 && a.list_tools().is_empty()
+        std.sys.write_text("$root/new.ts", "function updated() {}")?
+        let start = std.sys.Clock.now()
+        while std.sys.Clock.now() - start < 6000000000 {
+            if g.connection()?.graph_strings("SELECT name FROM nodes WHERE kind='function'")? == ["updated"] { break }
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
+        assert g.connection()?.graph_strings("SELECT name FROM nodes WHERE kind='function'")? == ["updated"]
+        b.close(mut pool)
+        assert pool.count() == 0
+        let end = std.sys.Clock.now()
+        while pool.slots[0].runtime.is_some() && std.sys.Clock.now() - end < 3000000000 {
+            std.sys.Clock.sleep(std.time.millis(10))
+            pool.reap()
+        }
+        assert pool.slots[0].runtime.is_none()
+    }
+}
+
+test "pending file is a banner only for referenced paths and degradation supersedes it" {
+    provide { std.sys.Host } {
+        let state = bloodcodegraph.watch.Status { active: true, pending: ["src/a.ts"], indexing: true }
+        state.events.insert("src/a.ts", bloodcodegraph.watch.PendingPath { first_seen_ms: 1, last_seen_ms: 2, kind: .Create })
+        let notices = engine_notices(state)
+        assert notices.pending[0].last_seen_ms == 2
+        let hit = text_result("function in src/a.ts")
+        annotate(mut hit, notices)
+        assert hit.content[0].text.starts_with("⚠️ Some files referenced") && hit.content[0].text.contains("indexing in progress")
+        let other = text_result("src/b.ts")
+        annotate(mut other, notices)
+        assert other.content[0].text.starts_with("src/b.ts\n\n(Note: 1 file")
+        assert other.content[0].text.contains("src/a.ts")
+        state.active = false
+        state.reason = .Some("watch thread unavailable")
+        let stopped = text_result("src/a.ts")
+        annotate(mut stopped, engine_notices(state))
+        assert stopped.content[0].text.starts_with("⚠️ BloodCodeGraph auto-sync is DISABLED")
+        assert stopped.content[0].text.contains("watch thread unavailable") && stopped.is_error.is_none()
+    }
+}
+
+test "denied registration degrades a query then retries without a second lease" {
+    provide { std.sys.Host, std.os.Libc, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let g = bloodcodegraph.api.CodeGraph.init_sync(root, "")?
+        defer g.destroy()
+        let pool = WatchRegistry.new()
+        defer pool.destroy()
+        let e = MCPEngine.new("", "", ToolCatalog.direct(""), true)
+        defer e.close(mut pool)
+        provide { std.sys.Threads.Denied } {
+            let failed = e.execute(mut pool, root, root, "files", std.json.Value.Null)
+            assert failed.is_error.is_none() && failed.content[0].text.contains("watch thread unavailable")
+        }
+        provide { std.sys.Threads.Live } {
+            e.start_watcher(mut pool, root)
+            assert e.watch_status(pool).active && pool.count() == 1
+        }
+    }
+}
+
+test "startup gate reconciles the attach gap exactly once after readiness" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let g = bloodcodegraph.api.CodeGraph.init_sync(root, "")?
+        defer g.destroy()
+        let .Some(id) = index_id(root, "") else { assert false; return }
+        let e = MCPEngine.new("", "", ToolCatalog.direct(""), true)
+        std.sys.write_text("$root/a.ts", "function initial() {}")?
+        assert catch_up_once(mut e, root, id, true)
+        std.sys.Fs.remove("$root/a.ts")?
+        assert catch_up_once(mut e, root, id, true)
+        assert g.connection()?.graph_strings("SELECT name FROM nodes WHERE kind='function'")? == ["initial"]
+        assert catch_up_once(mut e, root, id, false)
+        assert g.connection()?.graph_strings("SELECT name FROM nodes")?.is_empty()
+        std.sys.write_text("$root/a.ts", "function next() {}")?
+        assert catch_up_once(mut e, root, id, false)
+        assert g.connection()?.graph_strings("SELECT name FROM nodes")?.is_empty()
+    }
+}
+
+test "disabled calls cannot start a watcher and an override only catches up its own index" {
+    provide { std.sys.Host, std.os.Libc, std.sys.Threads.Live, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = "${tmp.path()}/default"
+        let other = "${tmp.path()}/other"
+        std.sys.Fs.create_dir(root)?
+        std.sys.Fs.create_dir(other)?
+        let g = bloodcodegraph.api.CodeGraph.init_sync(root, "")?
+        defer g.destroy()
+        let second = bloodcodegraph.api.CodeGraph.init_sync(other, "")?
+        defer second.destroy()
+        std.sys.write_text("$root/main.ts", "function original() {}")?
+        std.sys.write_text("$other/override.ts", "function selected() {}")?
+        let pool = WatchRegistry.new()
+        defer pool.destroy()
+        let limited = MCPEngine.new("", "", ToolCatalog.direct("status"), true)
+        defer limited.close(mut pool)
+        let args = std.json.Value.parse(r#"{"query":"selected"}"#)?
+        let denied = limited.execute(mut pool, root, root, "search", args)
+        assert denied.is_error == .Some(true) && denied.content[0].text.contains("disabled via")
+        assert pool.count() == 0
+        let e = MCPEngine.new("", "", ToolCatalog.direct(""), false)
+        defer e.close(mut pool)
+        let hit = e.execute(mut pool, root, other, "search", args)
+        assert hit.content[0].text.contains("override.ts")
+        assert g.connection()?.graph_strings("SELECT name FROM nodes")?.is_empty()
+        let files = e.execute(mut pool, root, root, "files", std.json.Value.Null)
+        assert files.content[0].text.contains("main.ts") && !files.content[0].text.contains("override.ts")
+    }
+}

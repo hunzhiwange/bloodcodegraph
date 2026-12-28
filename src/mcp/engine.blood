@@ -1,0 +1,209 @@
+namespace bloodcodegraph.mcp
+
+// Owned by the request dispatcher. Workers only share their own status mutex.
+priv linear struct Registration {
+    root: str
+    id: std.sys.FileId
+    refs: u64
+    runtime: Option<bloodcodegraph.watch.Runtime>
+}
+
+pub linear struct WatchRegistry {
+    priv slots: Vec<Registration>
+}
+
+pub fn WatchRegistry.new() -> WatchRegistry {
+    WatchRegistry { slots: Vec.new_linear<Registration>() }
+}
+
+pub fn WatchRegistry.destroy(move pool: WatchRegistry) {
+    let WatchRegistry { slots } = move pool
+    for slot in move slots {
+        let Registration { runtime, .. } = move slot
+        bloodcodegraph.watch.stop(move runtime)
+    }
+}
+
+/// Reap finished workers on the dispatch loop. Shutdown joins any still retiring.
+pub fn WatchRegistry.reap(mut pool: WatchRegistry) {
+    for i in 0..pool.slots.len_linear() {
+        if pool.slots[i].refs == 0 && pool.slots[i].runtime is .Some(r) && r.finished() {
+            bloodcodegraph.watch.stop(std.mem.replace(mut pool.slots[i].runtime, .None))
+        }
+    }
+}
+
+pub fn WatchRegistry.count(pool: WatchRegistry) -> u64 {
+    let n: u64 = 0
+    for i in 0..pool.slots.len_linear() {
+        if pool.slots[i].refs > 0 { n += 1 }
+    }
+    n
+}
+
+pub struct MCPEngine {
+    priv session: MCPSession
+    priv enabled: bool
+    priv lease: Option<u64> = .None
+    priv disabled: Option<str> = .None
+    priv caught: Map<str, std.sys.FileId> = Map.new()
+    priv startup_sync: bool = false
+}
+
+pub fn MCPEngine.new(home: str, directory: str, catalog: ToolCatalog, watch_enabled: bool) -> MCPEngine {
+    MCPEngine { session: MCPSession.new("", home, bloodcodegraph.project.data_dir_name(directory), catalog), enabled: watch_enabled }
+}
+
+pub fn MCPEngine.list_tools(e: MCPEngine) -> Vec<ToolDefinition> { e.session.list_tools() }
+
+pub fn MCPEngine.watch_status(e: MCPEngine, pool: WatchRegistry) -> bloodcodegraph.watch.Status {
+    if e.lease is .Some(i) && pool.slots[i].runtime is .Some(r) { return r.status() }
+    bloodcodegraph.watch.Status { reason: e.disabled.clone() }
+}
+
+priv fn MCPEngine.release(mut e: MCPEngine, mut pool: WatchRegistry) {
+    e.startup_sync = false
+    e.disabled = .None
+    let .Some(i) = e.lease else { return }
+    e.lease = .None
+    pool.slots[i].refs -= 1
+    if pool.slots[i].refs == 0 && pool.slots[i].runtime is .Some(r) {
+        r.request_stop()
+    }
+}
+
+pub fn MCPEngine.close(mut e: MCPEngine, mut pool: WatchRegistry) {
+    e.release(mut pool)
+    e.caught = Map.new()
+    e.session.close()
+}
+
+priv fn index_id(root: str, directory: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    let .Ready(path) = bloodcodegraph.project.database_path(root, directory) else { return .None }
+    let st = std.sys.Fs.stat(path) ?? return .None
+    if !(st.kind is .File) || st.nlink != 1 { return .None }
+    st.file_id()
+}
+
+/// Bind only the negotiated default. A projectPath override never moves this lease.
+pub fn MCPEngine.start_watcher(mut e: MCPEngine, mut pool: WatchRegistry, path: str)
+    needs { std.sys.Threads, std.sys.Fs, std.sys.Env, std.os.Libc, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, std.sys.Process, std.sys.Clock } {
+    if e.session.closed { return }
+    pool.reap()
+    if path.trim().is_empty() || path.contains("\x00") { e.release(mut pool); e.session.root = ""; return }
+    let .Ready(root) = bloodcodegraph.project.validate_project_path(path, e.session.home) else {
+        e.release(mut pool)
+        e.session.root = ""
+        return
+    }
+    if e.session.root != root {
+        e.release(mut pool)
+        e.session.root = root.clone()
+        e.caught = Map.new()
+    }
+    let .Some(id) = index_id(root, e.session.directory) else {
+        e.release(mut pool)
+        return
+    }
+    if e.lease is .Some(i) {
+        if pool.slots[i].id == id && e.watch_status(pool).active { return }
+        e.release(mut pool)
+    }
+    e.disabled = if e.enabled { bloodcodegraph.watch.watch_disabled_reason(root) } else { .Some("--no-watch") }
+    if e.disabled.is_some() { return }
+    let _ = e.caught.remove(root)
+    let free = pool.slots.len_linear()
+    for i in 0..pool.slots.len_linear() {
+        if pool.slots[i].refs == 0 {
+            if pool.slots[i].runtime.is_none() { free = i }
+            continue
+        }
+        if pool.slots[i].root == root && pool.slots[i].id == id {
+            pool.slots[i].refs += 1
+            e.lease = .Some(i)
+            if e.watch_status(pool).active { return }
+            free = i
+            break
+        }
+    }
+    // Native attach runs in the worker, never wait for readiness here.
+    let runtime = bloodcodegraph.watch.start(root, e.session.directory, .Some(id), bloodcodegraph.watch.WatchOptions {})
+    if free == pool.slots.len_linear() {
+        pool.slots.push_linear(Registration { root: root.clone(), id, refs: 1, runtime: .Some(move runtime) })
+    } else {
+        pool.slots[free].root = root.clone()
+        pool.slots[free].id = id
+        if pool.slots[free].refs == 0 { pool.slots[free].refs = 1 }
+        bloodcodegraph.watch.stop(std.mem.replace(mut pool.slots[free].runtime, .Some(move runtime)))
+    }
+    e.lease = .Some(free)
+}
+
+priv fn catch_up_once(mut e: MCPEngine, root: str, id: std.sys.FileId, starting: bool) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+    if e.caught.lookup(root) == .Some(id) || (starting && e.startup_sync) { return true }
+    let g = bloodcodegraph.api.CodeGraph.open_sync(root, e.session.directory) ?? return false
+    defer g.destroy()
+    let result = g.try_sync() ?? return false
+    if result.memory_skipped { return false }
+    // Changes before native attach may produce no event. Reconcile again once ready.
+    if starting { e.startup_sync = true }
+    else { e.caught.insert(root.clone(), id) }
+    true
+}
+
+priv fn engine_notices(state: bloodcodegraph.watch.Status) -> bloodcodegraph.tools.StatusNotices needs { std.sys.Clock } {
+    let notices = bloodcodegraph.tools.StatusNotices { now_ms: (std.sys.Clock.now() / 1000000).to_i64() }
+    if !state.active { notices.degraded = state.reason.clone() }
+    for path in state.pending {
+        if state.events.lookup(path) is .Some(event) {
+            notices.pending.push(PendingFile { path: path.clone(), last_seen_ms: event.last_seen_ms.to_i64(), indexing: state.indexing })
+        }
+    }
+    notices
+}
+
+priv fn annotate(mut result: ToolResult, notices: bloodcodegraph.tools.StatusNotices) {
+    if result.content.is_empty() { return }
+    if notices.degraded.is_some() {
+        result.prepend_text_notice(format_degraded_banner(notices.degraded))
+        return
+    }
+    let referenced: Vec<PendingFile> = []
+    for file in notices.pending {
+        if result.content[0].text.contains(file.path) { referenced.push(file.clone()) }
+    }
+    if !referenced.is_empty() {
+        result.prepend_text_notice(format_stale_banner(referenced, notices.now_ms))
+    } else if !notices.pending.is_empty() {
+        result.append_text_notice(format_stale_footer(notices.pending, notices.now_ms))
+    }
+}
+
+/// Pass RootSession.root() and the per-call Dispatch root, respectively.
+pub fn MCPEngine.execute(mut e: MCPEngine, mut pool: WatchRegistry, default_root: str, path: str, name: str, args: std.json.Value)
+    -> ToolResult needs { std.sys.Threads, std.sys.Fs, std.sys.Env, std.os.Libc, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, std.sys.Process, std.sys.Clock } {
+    if e.session.validate(name, args) is .Some(err) { return err }
+    if path.trim().is_empty() || path.contains("\x00") { return error_result("Invalid project path") }
+    let selected = bloodcodegraph.project.validate_project_path(path, e.session.home)
+    if selected is .Sensitive { return error_result("Refusing to operate on sensitive directory: $path") }
+    let .Ready(root) = selected else { return text_result(unindexed_project_path_message(path)) }
+    e.start_watcher(mut pool, default_root)
+    let .Some(id) = index_id(root, e.session.directory) else {
+        if path == default_root { return text_result(not_indexed_message(.Some(path.clone()))) }
+        return text_result(unindexed_project_path_message(path))
+    }
+    let state = if root == e.session.root { e.watch_status(pool) } else { bloodcodegraph.watch.Status {} }
+    let diagnostic = short_tool_name(name) == "status"
+    let synced = diagnostic || catch_up_once(mut e, root, id, state.active && !state.ready)
+    let g = bloodcodegraph.api.CodeGraph.open_read_only(root, e.session.directory) ?? return error_result("Failed to open BloodCodeGraph index")
+    defer g.destroy()
+    let notices = engine_notices(state)
+    let result = e.session.execute_on(g, name, args, notices)
+    if result.is_error == .Some(true) { return result }
+    if !diagnostic { annotate(mut result, notices) }
+    if !synced || (state.active && state.reason.is_some()) {
+        result.prepend_text_notice("Automatic sync deferred. Results may be stale. BloodCodeGraph will retry.")
+    }
+    result
+}
