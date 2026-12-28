@@ -1,0 +1,224 @@
+namespace bloodcodegraph.extract
+
+pub fn extract_erlang(path: str, source: str) -> bloodcodegraph.model.ExtractionResult
+    needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    extract_with_hook(path, source, .Erlang, LanguageExtractor {}) { ctx, tree, node, kind =>
+        if kind == "source_file" {
+            erl_forms(mut ctx, tree, node)
+            return .Skip
+        }
+        .Delegate
+    }
+}
+
+priv fn erl_unquote(raw: str, quote: u8) -> str {
+    let start: u64 = 0
+    let end = raw.len()
+    while start < end && raw.byte(start) == quote { start += 1 }
+    while end > start && raw.byte(end - 1) == quote { end -= 1 }
+    raw[start..end].clone()
+}
+
+priv fn erl_atom(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    -> str needs { bloodcodegraph.syntax.TreeSitter } {
+    erl_unquote(tree.text(node), 39)
+}
+
+priv fn erl_arity(tree: bloodcodegraph.syntax.Tree, args: bloodcodegraph.syntax.Node)
+    -> u64 needs { bloodcodegraph.syntax.TreeSitter } {
+    let count: u64 = 0
+    for i in 0..tree.named_child_count(args) {
+        if tree.named_child(args, i) is .Some(arg) && tree.kind(arg) != "comment" { count += 1 }
+    }
+    count
+}
+
+priv fn erl_export_all(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    -> bool needs { bloodcodegraph.syntax.TreeSitter } {
+    if tree.kind(node) == "atom" { return erl_atom(tree, node) == "export_all" }
+    for i in 0..tree.named_child_count(node) {
+        if tree.named_child(node, i) is .Some(child) && erl_export_all(tree, child) { return true }
+    }
+    false
+}
+
+priv fn erl_identity(tree: bloodcodegraph.syntax.Tree, form: bloodcodegraph.syntax.Node)
+    -> Option<(str, str)> needs { bloodcodegraph.syntax.TreeSitter } {
+    if tree.kind(form) != "fun_decl" { return .None }
+    for i in 0..tree.named_child_count(form) {
+        let .Some(clause) = tree.named_child(form, i) else { continue }
+        if tree.kind(clause) != "function_clause" { continue }
+        let .Some(atom) = tree.field(clause, "name") else { return .None }
+        if tree.kind(atom) != "atom" { return .None }
+        let .Some(args) = tree.field(clause, "args") else { return .None }
+        let name = erl_atom(tree, atom)
+        return .Some((name.clone(), "$name/${erl_arity(tree, args)}"))
+    }
+    .None
+}
+
+priv fn erl_forms(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree, root: bloodcodegraph.syntax.Node)
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    let exports: Map<str, bool> = Map.new()
+    let all = false
+    let module_index: Option<u64> = .None
+    let prefix = ""
+    let count = tree.named_child_count(root)
+    for i in 0..count {
+        let .Some(form) = tree.named_child(root, i) else { continue }
+        match tree.kind(form) {
+            "module_attribute" => {
+                let .Some(atom) = tree.field(form, "name") else { continue }
+                let name = erl_atom(tree, atom)
+                module_index = ctx.create_node(tree, form, .Namespace, name, NodeExtra { qualified_name: .Some(name.clone()) })
+                prefix = "${name}::"
+            },
+            "export_attribute" => {
+                for j in 0..tree.named_child_count(form) {
+                    let .Some(fa) = tree.named_child(form, j) else { continue }
+                    if tree.kind(fa) != "fa" { continue }
+                    let .Some(key) = tree.field(fa, "fun") else { continue }
+                    let .Some(arity) = tree.field(fa, "arity") else { continue }
+                    let .Some(value) = tree.field(arity, "value") else { continue }
+                    let n = std.num.parse_u64(tree.text(value)) ?? continue
+                    exports.insert("${erl_atom(tree, key)}/$n", true)
+                }
+            },
+            "compile_options_attribute" => all = all || erl_export_all(tree, form),
+            _ => ()
+        }
+    }
+    if module_index is .Some(index) { ctx.push_scope(index) }
+    let depth = ctx.depth()
+    // Each clause is a sibling form. Keep the function scope across comments only.
+    let previous = ""
+    for i in 0..count {
+        let .Some(form) = tree.named_child(root, i) else { continue }
+        if tree.kind(form) == "comment" { continue }
+        let .Some((name, key)) = erl_identity(tree, form) else {
+            ctx.scopes.truncate(depth)
+            previous = ""
+            erl_directive(mut ctx, tree, form)
+            continue
+        }
+        if previous == key {
+            let span = tree.range(form)
+            let owner = ctx.owner()
+            ctx.result.nodes[owner].end_line = span.end_row.to_u64() + 1
+            ctx.result.nodes[owner].end_column = span.end_column.to_u64()
+        } else {
+            ctx.scopes.truncate(depth)
+            previous = ""
+            let head = tree.text(form).split("->")[0].clone()
+            let extra = NodeExtra {
+                qualified_name: .Some("$prefix$key"), exported: all || exports.contains(key),
+                signature: .Some(std.text.join(std.text.split_whitespace(head), " "))
+            }
+            let .Some(index) = ctx.create_node(tree, form, .Function, name, extra) else { continue }
+            ctx.push_scope(index)
+            previous = key
+        }
+        erl_refs(mut ctx, tree, form)
+    }
+}
+
+priv fn erl_directive(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree, form: bloodcodegraph.syntax.Node)
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    let kind = tree.kind(form)
+    match kind {
+        "behaviour_attribute" => {
+            if tree.field(form, "name") is .Some(name) && tree.kind(name) == "atom" {
+                ctx.pending(tree, form, erl_atom(tree, name), .Implements)
+            }
+        },
+        "pp_include" | "pp_include_lib" | "import_attribute" => {
+            let field = if kind == "import_attribute" { "module" } else { "file" }
+            let .Some(name) = tree.field(form, field) else { return }
+            if tree.kind(name) == "atom" || tree.kind(name) == "string" {
+                ctx.pending(tree, form, erl_unquote(erl_unquote(tree.text(name), '"'), 39), .Imports)
+            }
+        },
+        "pp_define" => {
+            let .Some(lhs) = tree.field(form, "lhs") else { return }
+            let .Some(name) = tree.field(lhs, "name") else { return }
+            let .Some(index) = ctx.create_node(tree, form, .Constant, tree.text(name), NodeExtra {}) else { return }
+            if tree.field(form, "replacement") is .Some(body) {
+                let depth = ctx.depth()
+                ctx.push_scope(index)
+                erl_refs(mut ctx, tree, body)
+                ctx.scopes.truncate(depth)
+            }
+        },
+        _ => ()
+    }
+}
+
+priv fn erl_prefix(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    -> Option<str> needs { bloodcodegraph.syntax.TreeSitter } {
+    if tree.kind(node) == "atom" { return .Some("${erl_atom(tree, node)}::") }
+    if tree.kind(node) == "macro_call_expr" && tree.field(node, "name") is .Some(name) &&
+        tree.text(name) == "MODULE" { return .Some("") }
+    .None
+}
+
+priv fn erl_call(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree, call: bloodcodegraph.syntax.Node,
+    args: bloodcodegraph.syntax.Node, site: bloodcodegraph.syntax.Node, prefix: str)
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    if tree.field(call, "expr") is .Some(fun) && tree.kind(fun) == "atom" {
+        ctx.pending(tree, site, "$prefix${erl_atom(tree, fun)}/${erl_arity(tree, args)}", .Calls)
+    }
+}
+
+priv fn erl_refs(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    let kind = tree.kind(node)
+    match kind {
+        "spec" | "callback" | "type_alias" | "opaque" | "record_decl" => return,
+        "remote" => {
+            if tree.field(node, "module") is .Some(wrapper) && tree.field(wrapper, "module") is .Some(target) &&
+                tree.field(node, "fun") is .Some(call) && tree.kind(call) == "call" {
+                // Never revisit the inner call of a remote as a local call.
+                if tree.field(call, "args") is .Some(args) {
+                    if erl_prefix(tree, target) is .Some(prefix) {
+                        erl_call(mut ctx, tree, call, args, node, prefix)
+                    }
+                    erl_refs(mut ctx, tree, args)
+                }
+                return
+            }
+        },
+        "call" => {
+            if tree.field(node, "args") is .Some(args) { erl_call(mut ctx, tree, node, args, node, "") }
+        },
+        "internal_fun" | "external_fun" => {
+            let prefix = ""
+            if kind == "external_fun" {
+                let .Some(wrapper) = tree.field(node, "module") else { return }
+                let .Some(target) = tree.field(wrapper, "name") else { return }
+                let .Some(p) = erl_prefix(tree, target) else { return }
+                prefix = p
+            }
+            let .Some(fun) = tree.field(node, "fun") else { return }
+            let .Some(arity) = tree.field(node, "arity") else { return }
+            let .Some(value) = tree.field(arity, "value") else { return }
+            if tree.kind(fun) == "atom" && tree.kind(value) == "integer" {
+                ctx.pending(tree, node, "$prefix${erl_atom(tree, fun)}/${tree.text(value)}", .References)
+            }
+            return
+        },
+        "macro_call_expr" => {
+            if tree.field(node, "name") is .Some(key) {
+                let name = tree.text(key)
+                match name {
+                    "MODULE" | "MODULE_STRING" | "FILE" | "LINE" | "FUNCTION_NAME" |
+                    "FUNCTION_ARITY" | "MACHINE" | "OTP_RELEASE" => (),
+                    _ => ctx.pending(tree, node, name, if tree.field(node, "args") is .Some(_) { .Calls } else { .References })
+                }
+            }
+        },
+        _ => ()
+    }
+    for i in 0..tree.named_child_count(node) {
+        if tree.named_child(node, i) is .Some(child) { erl_refs(mut ctx, tree, child) }
+    }
+}

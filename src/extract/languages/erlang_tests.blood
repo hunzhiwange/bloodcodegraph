@@ -1,0 +1,76 @@
+namespace bloodcodegraph.extract
+
+priv fn erl_sample(path: str, source: str, owners: Vec<u64>)
+    -> bloodcodegraph.model.ExtractionResult needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    let r = extract_erlang(path, source)
+    let again = extract_erlang(path, source)
+    r.duration_ms = 0
+    again.duration_ms = 0
+    assert std.json.encode(r) == std.json.encode(again)
+    assert r.errors.is_empty() && r.nodes.len() == owners.len() + 1
+    assert r.nodes[0].kind == .File && r.nodes[0].language == .Erlang
+    assert r.edges.len() == owners.len()
+    for i in 0..owners.len() {
+        assert r.edges[i].kind == .Contains && r.edges[i].source == r.nodes[owners[i]].id
+        assert r.edges[i].target == r.nodes[i + 1].id
+    }
+    r
+}
+
+test "Erlang separates same-line arities and merges clauses across comments" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = erl_sample("m.erl", "-module('m').\n-compile({tag, \"export_all\"}). % export_all\n-export([f/1]).\nf() -> ok. f(0) -> first();\n% next\nf(X) -> net:send(X, f()).\n", [0, 1, 1])
+        assert r.nodes[1].kind == .Namespace && r.nodes[1].qualified_name == "m"
+        let a = r.nodes[2]
+        let b = r.nodes[3]
+        assert a.kind == .Function && a.qualified_name == "m::f/0" && a.is_exported == .Some(false)
+        assert b.kind == .Function && b.qualified_name == "m::f/1" && b.is_exported == .Some(true)
+        assert a.id != b.id && a.start_line == 4 && a.end_column == 10
+        assert b.start_line == 4 && b.start_column == 11 && b.end_line == 6 && b.end_column == 25
+        assert b.signature == .Some("f(0)")
+        assert r.unresolved_references.len() == 3
+        expect_ref(r, 3, .Calls, "first/0", 4, 19)
+        expect_ref(r, 3, .Calls, "net::send/2", 6, 8)
+        expect_ref(r, 3, .Calls, "f/0", 6, 20)
+    }
+}
+
+test "Erlang keeps nested arguments but suppresses dynamic targets and types" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = erl_sample("runner.erl", "-module(runner).\n-compile([export_all]).\n-callback decode(binary()) -> term().\nrun(M) -> M:decode(inner()), ?MODULE:decode(ok, []),\n  fun local/1, fun 'lib':'go'/2, fun M:skip/0.\n", [0, 1])
+        assert r.nodes[2].qualified_name == "runner::run/1" && r.nodes[2].is_exported == .Some(true)
+        assert r.unresolved_references.len() == 4
+        expect_ref(r, 2, .Calls, "inner/0", 4, 19)
+        expect_ref(r, 2, .Calls, "decode/2", 4, 29)
+        expect_ref(r, 2, .References, "local/1", 5, 2)
+        expect_ref(r, 2, .References, "lib::go/2", 5, 15)
+    }
+}
+
+test "Erlang attributes and macro replacements retain their owners" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = erl_sample("m.erl", "-module(m).\n-behaviour(contract).\n-import('io', [put/1]).\n-include(\"a.hrl\").\n-include_lib(\"b.hrl\").\n-define(F(X), wrap(X)).\ng() -> ?F(?VALUE), ?LINE.\n", [0, 1, 1])
+        assert r.nodes[2].kind == .Constant && r.nodes[2].name == "F"
+        assert r.nodes[3].qualified_name == "m::g/0"
+        assert r.unresolved_references.len() == 7
+        expect_ref(r, 1, .Implements, "contract", 2, 0)
+        expect_ref(r, 1, .Imports, "io", 3, 0)
+        expect_ref(r, 1, .Imports, "a.hrl", 4, 0)
+        expect_ref(r, 1, .Imports, "b.hrl", 5, 0)
+        expect_ref(r, 2, .Calls, "wrap/1", 6, 14)
+        expect_ref(r, 3, .Calls, "F", 7, 7)
+        expect_ref(r, 3, .References, "VALUE", 7, 10)
+    }
+}
+
+test "Erlang preserves header and script files without a module" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let empty = erl_sample("records.hrl", "", [])
+        assert empty.unresolved_references.is_empty()
+        let script = erl_sample("tool.escript", "%% 中文\nmain( % comment\n  _) -> \"你好🌍\".", [0])
+        assert script.nodes[1].qualified_name == "main/1" && script.unresolved_references.is_empty()
+        let broken = extract_erlang("broken.erl", "-module(broken). run( ->")
+        assert broken.nodes[0].kind == .File && broken.nodes[0].language == .Erlang
+        assert broken.unresolved_references.is_empty()
+    }
+}
