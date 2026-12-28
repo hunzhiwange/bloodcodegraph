@@ -1,0 +1,197 @@
+namespace bloodcodegraph.extract
+
+priv struct MapperTag {
+    priv name: str = ""
+    priv attrs: Map<str, str> = Map.new<str, str>()
+    priv closing: bool = false
+    priv empty: bool = false
+    priv start: u64 = 0
+    priv end: u64 = 0
+}
+
+priv fn xml_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+// Scan only the input bytes. Declarations (including internal subsets) are
+// opaque, and no entity, DTD or other external resource is ever resolved.
+priv fn mapper_tag(s: str, start: u64) -> Option<MapperTag> {
+    let i = start + 1
+    let n = s.len()
+    if i >= n { return .None }
+    let tag = MapperTag { start }
+    for pair in [("!--", "-->"), ("![CDATA[", "]]>"), ("?", "?>")] {
+        if s[i..n].starts_with(pair.0) {
+            i += pair.0.len()
+            let offset = s[i..n].find(pair.1) catch { std.NotFound {} => return .None }
+            tag.end = i + offset + pair.1.len()
+            return .Some(tag)
+        }
+    }
+    if s.byte(i) == '!' {
+        let quote: u8 = 0
+        let depth: u64 = 0
+        while i < n {
+            let b = s.byte(i)
+            i += 1
+            if quote != 0 {
+                if b == quote { quote = 0 }
+            } else if b == 34 || b == 39 { quote = b }
+            else if b == '[' { depth += 1 }
+            else if b == ']' && depth > 0 { depth -= 1 }
+            else if b == '>' && depth == 0 {
+                tag.end = i
+                return .Some(tag)
+            }
+        }
+        return .None
+    }
+    if s.byte(i) == '/' {
+        tag.closing = true
+        i += 1
+    }
+    let first = i
+    while i < n && !xml_space(s.byte(i)) && s.byte(i) != '/' && s.byte(i) != '>' { i += 1 }
+    if i == first { return .None }
+    tag.name = s[first..i].clone()
+    while i < n {
+        let before = i
+        while i < n && xml_space(s.byte(i)) { i += 1 }
+        if i >= n { return .None }
+        if s.byte(i) == '/' && !tag.closing {
+            tag.empty = true
+            i += 1
+        }
+        if i < n && s.byte(i) == '>' {
+            tag.end = i + 1
+            return .Some(tag)
+        }
+        if tag.closing || tag.empty || before == i { return .None }
+        let key = i
+        while i < n && !xml_space(s.byte(i)) && s.byte(i) != '=' && s.byte(i) != '>' { i += 1 }
+        if key == i { return .None }
+        let attr = s[key..i].clone()
+        while i < n && xml_space(s.byte(i)) { i += 1 }
+        if i >= n || s.byte(i) != '=' || tag.attrs.contains(attr) { return .None }
+        i += 1
+        while i < n && xml_space(s.byte(i)) { i += 1 }
+        if i >= n || (s.byte(i) != 34 && s.byte(i) != 39) { return .None }
+        let delimiter = s.byte(i)
+        i += 1
+        let value = i
+        while i < n && s.byte(i) != delimiter && s.byte(i) != '<' { i += 1 }
+        if i >= n || s.byte(i) != delimiter { return .None }
+        tag.attrs.insert(attr, s[value..i].clone())
+        i += 1
+    }
+    .None
+}
+
+priv fn mapper_signature(tag: MapperTag) -> str {
+    if tag.name == "sql" { return "<sql>" }
+    let signature = tag.name.ascii_upper_str()
+    let param = tag.attrs.get_cloned("parameterType") ?? ""
+    let result = tag.attrs.get_cloned("resultType") ?? ""
+    if !param.is_empty() { signature.push(" param=$param") }
+    if !result.is_empty() { signature.push(" result=$result") }
+    signature
+}
+
+// Text runs are separated by markup. Keep only the first 200 scalars,
+// even when a dynamic statement contains many nested elements.
+priv struct SqlPreview {
+    priv text: str = ""
+    priv count: u64 = 0
+}
+
+priv fn SqlPreview.append(mut preview: SqlPreview, body: str) {
+    let gap = preview.count > 0
+    for c in body.chars() {
+        if preview.count == 200 { break }
+        if std.text.is_whitespace(c) {
+            gap = preview.count > 0
+            continue
+        }
+        if gap {
+            preview.text.push(" ")
+            preview.count += 1
+            gap = false
+            if preview.count == 200 { break }
+        }
+        std.text.push_scalar(mut preview.text, c)
+        preview.count += 1
+    }
+}
+
+priv fn mapper_statement(tag: MapperTag) -> bool {
+    tag.name == "select" || tag.name == "insert" || tag.name == "update" ||
+        tag.name == "delete" || tag.name == "sql"
+}
+
+pub fn extract_mybatis(path: str, source: str) -> bloodcodegraph.model.ExtractionResult needs { std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let index = bloodcodegraph.model.LineIndex.new(source)
+    let result = resource_file(path, .Xml, index.position(source.len()))
+    let scope = ""
+    let stack: Vec<str> = []
+    let statement = MapperTag {}
+    let preview = SqlPreview {}
+    let includes: Vec<(str, u64)> = []
+    let pos: u64 = if source.starts_with("\u{feff}") { 3 } else { 0 }
+    while pos < source.len() {
+        let start = pos
+        while start < source.len() && source.byte(start) != '<' { start += 1 }
+        if start == source.len() { break }
+        if stack.is_empty() && !source[pos..start].trim().is_empty() { break }
+        if !statement.name.is_empty() {
+            preview.append(source[pos..start])
+        }
+        let tag = mapper_tag(source, start) ?? break
+        pos = tag.end
+        if tag.name.is_empty() { continue }
+        if stack.is_empty() {
+            if tag.name != "mapper" || tag.closing || tag.empty { break }
+            scope = tag.attrs.get_cloned("namespace") ?? ""
+            if scope.trim().is_empty() { break }
+            stack.push(tag.name.clone())
+            continue
+        }
+        if tag.closing {
+            if (stack.pop() ?? "") != tag.name || stack.is_empty() { break }
+            if stack.len() != 1 || statement.name.is_empty() { continue }
+            let line = index.position(statement.start).line
+            let name = statement.attrs.get_cloned("id") ?? ""
+            let qualified = "$scope::$name"
+            let id = bloodcodegraph.model.generate_node_id(path, .Method, qualified, line)
+            result.nodes.push(bloodcodegraph.model.Node {
+                id: id.clone(), kind: .Method, name, qualified_name: qualified, file_path: path.clone(),
+                language: .Xml, start_line: line, end_line: index.position(pos).line,
+                start_column: 0, end_column: 0, signature: .Some(mapper_signature(statement)),
+                docstring: .Some(preview.text.clone()), updated_at: std.sys.Clock.wall().ns / 1000000
+            })
+            result.edges.push(bloodcodegraph.model.Edge {
+                source: result.nodes[0].id.clone(), target: id.clone(), kind: .Contains
+            })
+            for entry in includes {
+                result.unresolved_references.push(resource_reference(id, entry.0, entry.1))
+            }
+            statement = MapperTag {}
+            preview = SqlPreview {}
+            includes = []
+            continue
+        }
+        if stack.len() == 1 && !tag.empty && mapper_statement(tag) {
+            let name = tag.attrs.get_cloned("id") ?? ""
+            if !name.trim().is_empty() { statement = tag.clone() }
+        } else if !statement.name.is_empty() && tag.name == "include" {
+            let refid = tag.attrs.get_cloned("refid") ?? ""
+            if !refid.trim().is_empty() {
+                let target = if refid.contains(".") { refid.replace(".", "::") } else { "$scope::$refid" }
+                includes.push((target, index.position(start).line))
+            }
+        }
+        if !tag.empty { stack.push(tag.name.clone()) }
+    }
+    result.duration_ms = (std.sys.Clock.now() - started) / 1000000
+    result
+}

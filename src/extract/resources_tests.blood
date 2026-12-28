@@ -1,0 +1,97 @@
+namespace bloodcodegraph.extract
+
+test "DFM and FMX keep duplicate names under their declaring parents" {
+    provide { std.sys.Clock.Live } {
+        let source = "inherited Form: TForm\n  object A: TPanel\n    inline Btn: TButton [0]\n    OnClick = First\n    end\n  end\n  object Btn: TButton\n  OnClick = Second\n  end\nend\n"
+        for path in ["ui/Form.dfm", "ui\\Form.fmx"] {
+            let r = extract_dfm(path, source)
+            assert r.nodes.len() == 5 && r.edges.len() == 4
+            assert r.nodes[0].language == .Pascal && r.nodes[0].end_line == 11
+            assert r.nodes[0].name.starts_with("Form.")
+            assert r.nodes[0].id == bloodcodegraph.model.generate_node_id(path, .File, path, 1)
+            assert r.nodes[3].signature == .Some("TButton")
+            assert r.nodes[3].qualified_name == "$path#Btn"
+            assert r.nodes[3].id == bloodcodegraph.model.generate_node_id(path, .Component, "Btn", 3)
+            assert r.nodes[3].id != r.nodes[4].id
+            assert r.edges[2].kind == .Contains && r.edges[2].source == r.nodes[2].id
+            assert r.edges[2].target == r.nodes[3].id && r.edges[3].source == r.nodes[1].id
+            assert r.unresolved_references.len() == 2
+            assert r.unresolved_references[0].from_node_id == r.nodes[3].id
+            assert r.unresolved_references[0].reference_kind == .References
+            assert r.unresolved_references[0].line == 4 && r.unresolved_references[0].reference_name == "First"
+            assert r.unresolved_references[1].from_node_id == r.nodes[4].id
+            assert r.unresolved_references[1].line == 8 && r.unresolved_references[1].reference_name == "Second"
+        }
+    }
+}
+
+test "collection and list contents cannot pop components or bind events" {
+    provide { std.sys.Clock.Live } {
+        let r = extract_dfm("a.dfm", "object 表单: TForm\r\nItems = <\nend\nOnClick = Fake\nend>\nLines = (\nobject X: T\n)\nOnClick = 'text'\nOnShow = ShowForm")
+        assert r.nodes.len() == 2 && r.nodes[1].name == "表单"
+        assert r.nodes[1].end_column == "object 表单: TForm\r".len()
+        assert r.unresolved_references.len() == 1 && r.unresolved_references[0].line == 10
+        assert r.unresolved_references[0].from_node_id == r.nodes[1].id
+    }
+}
+
+test "mapper scopes method identities and include positions" {
+    provide { std.sys.Clock.Live } {
+        for scope in ["a.User", "b.User"] {
+            let xml = "<?xml version=\"1.0\"?>\n<!DOCTYPE mapper SYSTEM \"unused.dtd\">\n<mapper namespace=\"$scope\">\n<sql id=\"cols\">id</sql>\n<select\n id=\"find\" resultType=\"User\" parameterType=\"Long\">\n SELECT <include refid=\"cols\"/>\n <if test=\"x > 0\"><include refid=\"other.M.where\"/></if> FROM users\n</select>\n</mapper>"
+            let r = extract_mybatis("m.xml", xml)
+            assert r.nodes.len() == 3 && r.edges.len() == 2
+            assert r.nodes[0].language == .Xml && r.nodes[0].end_line == 10
+            assert r.nodes[1].signature == .Some("<sql>")
+            let qualified = "$scope::find"
+            assert r.nodes[2].qualified_name == qualified && r.nodes[2].name == "find"
+            assert r.nodes[2].id == bloodcodegraph.model.generate_node_id("m.xml", .Method, qualified, 5)
+            assert r.nodes[2].start_line == 5 && r.nodes[2].end_line == 9
+            assert r.nodes[2].signature == .Some("SELECT param=Long result=User")
+            assert r.nodes[2].docstring == .Some("SELECT FROM users")
+            assert r.edges[1].source == r.nodes[0].id && r.edges[1].target == r.nodes[2].id
+            assert r.unresolved_references.len() == 2
+            assert r.unresolved_references[0].from_node_id == r.nodes[2].id
+            assert r.unresolved_references[0].reference_name == "$scope::cols" && r.unresolved_references[0].line == 7
+            assert r.unresolved_references[1].reference_name == "other::M::where" && r.unresolved_references[1].line == 8
+        }
+    }
+}
+
+test "unrelated XML and inert markup never create statements" {
+    provide { std.sys.Clock.Live } {
+        for xml in [
+            r#"<root><select id="x"></select></root>"#,
+            r#"<mapper><delete id="x"></delete></mapper>"#,
+            r#"<root><mapper namespace="a"><sql id="x">x</sql></mapper></root>"#,
+            r#"<mapper namespace="a"><!--<sql id="x">x</sql>--><![CDATA[<sql id="x">x</sql>]]><select data-id="bad"></select><update id="open"></mapper>"#,
+            r#"<mapper namespace="a"><resultMap id="x"/><insert id="x"/></mapper>"#
+        ] {
+            let r = extract_mybatis("x.xml", xml)
+            assert r.nodes.len() == 1 && r.edges.is_empty() && r.unresolved_references.is_empty()
+        }
+    }
+}
+
+test "mapper limits Unicode previews and keeps writes separate from dynamic tags" {
+    provide { std.sys.Clock.Live } {
+        let sql = std.text.repeat("列", 201)
+        let xml = "<mapper namespace=\"M\"><insert id=\"add\">$sql</insert>\n<update id=\"edit\"><set> x = 1 </set></update>\n<delete id=\"drop\"> DELETE </delete><resultMap id=\"R\"><select id=\"nested\"></select></resultMap></mapper>"
+        let r = extract_mybatis("m.xml", xml)
+        assert r.nodes.len() == 4 && r.edges.len() == 3
+        assert r.nodes[1].signature == .Some("INSERT")
+        assert r.nodes[1].docstring == .Some(std.text.repeat("列", 200))
+        assert r.nodes[2].signature == .Some("UPDATE") && r.nodes[2].docstring == .Some("x = 1")
+        assert r.nodes[3].signature == .Some("DELETE") && r.nodes[3].qualified_name == "M::drop"
+    }
+}
+
+test "only complete statements own include candidates and declarations stay opaque" {
+    provide { std.sys.Clock.Live } {
+        let xml = r#"<!DOCTYPE mapper [<!ENTITY e '<select id="x">x</select>'>]><mapper namespace="M"><sql id="ok"><!--<include refid="bad"/>-->&e;</sql><update id="open"><include refid="missing"/></mapper>"#
+        let r = extract_mybatis("m.xml", xml)
+        assert r.nodes.len() == 2 && r.nodes[1].qualified_name == "M::ok"
+        assert r.nodes[1].docstring == .Some("&e;")
+        assert r.unresolved_references.is_empty()
+    }
+}

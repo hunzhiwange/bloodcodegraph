@@ -1,0 +1,87 @@
+namespace bloodcodegraph.extract
+
+// Both resource formats count the empty line after a final LF.
+priv fn resource_file(path: str, lang: bloodcodegraph.model.Language, end: bloodcodegraph.model.SourcePosition)
+    -> bloodcodegraph.model.ExtractionResult needs { std.sys.Clock } {
+    let parts = path.replace("\\", "/").split("/")
+    let file = bloodcodegraph.model.Node {
+        id: bloodcodegraph.model.generate_node_id(path, .File, path, 1),
+        kind: .File, name: parts[parts.len() - 1].clone(), qualified_name: path.clone(),
+        file_path: path.clone(), language: lang, start_line: 1, start_column: 0,
+        end_line: end.line, end_column: end.column, updated_at: std.sys.Clock.wall().ns / 1000000
+    }
+    bloodcodegraph.model.ExtractionResult {
+        nodes: [file], edges: [], unresolved_references: [], errors: [], duration_ms: 0
+    }
+}
+
+priv fn resource_reference(owner: str, name: str, line: u64) -> bloodcodegraph.model.UnresolvedReference {
+    bloodcodegraph.model.UnresolvedReference {
+        from_node_id: owner.clone(), reference_name: name.clone(), reference_kind: .References,
+        line, column: 0
+    }
+}
+
+priv fn dfm_word(text: str) -> str {
+    let word = ""
+    for c in text.chars() {
+        if !regex.is_word_scalar(c) { break }
+        std.text.push_scalar(mut word, c)
+    }
+    word
+}
+
+pub fn extract_dfm(path: str, source: str) -> bloodcodegraph.model.ExtractionResult needs { std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let lines = source.split("\n")
+    let result = resource_file(path, .Pascal, bloodcodegraph.model.SourcePosition {
+        line: lines.len(), column: lines[lines.len() - 1].len()
+    })
+    let stack: Vec<str> = [result.nodes[0].id.clone()]
+    let terminator = ""
+    for i in 0..lines.len() {
+        let text = lines[i].trim()
+        if !terminator.is_empty() {
+            if text.ends_with(terminator) { terminator = "" }
+            continue
+        }
+        if text == "end" {
+            if stack.len() > 1 { let _ = try stack.pop() }
+            continue
+        }
+        let line = i + 1
+        let eq = text.find("=") ?? text.len()
+        if eq < text.len() {
+            let value = text[eq + 1..text.len()].trim()
+            if value == "(" || value == "<" {
+                terminator = if value == "(" { ")" } else { ">" }
+                continue
+            }
+            let event = text[0..eq].trim()
+            if event.starts_with("On") && event.len() > 2 && dfm_word(event) == event &&
+                !value.is_empty() && dfm_word(value) == value {
+                result.unresolved_references.push(resource_reference(stack[stack.len() - 1], value, line))
+            }
+            continue
+        }
+        let colon = text.find(":") catch { std.NotFound {} => continue }
+        let fields = std.text.split_whitespace(text[0..colon])
+        if fields.len() != 2 || (fields[0] != "object" && fields[0] != "inherited" && fields[0] != "inline") { continue }
+        let name = fields[1].clone()
+        let signature = dfm_word(text[colon + 1..text.len()].trim())
+        if dfm_word(name) != name || signature.is_empty() { continue }
+        let id = bloodcodegraph.model.generate_node_id(path, .Component, name, line)
+        result.nodes.push(bloodcodegraph.model.Node {
+            id: id.clone(), kind: .Component, name: name.clone(), qualified_name: "$path#$name",
+            file_path: path.clone(), language: .Pascal, start_line: line, end_line: line,
+            start_column: 0, end_column: lines[i].len(), signature: .Some(signature),
+            updated_at: std.sys.Clock.wall().ns / 1000000
+        })
+        result.edges.push(bloodcodegraph.model.Edge {
+            source: stack[stack.len() - 1].clone(), target: id.clone(), kind: .Contains
+        })
+        stack.push(id)
+    }
+    result.duration_ms = (std.sys.Clock.now() - started) / 1000000
+    result
+}
