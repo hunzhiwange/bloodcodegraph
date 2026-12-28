@@ -1,0 +1,116 @@
+namespace bloodcodegraph.resolve
+
+test "JSONC aliases skip overlapping captures and prefer indexed TS over emitted JS" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = "${tmp.path()}/repo"
+        std.sys.Fs.make_dir_all("$root/src/right")?
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        for path in ["src/a.ts", "src/a.js", "src/right/bc.ts", "src/link.ts", "src/b.mts", "src/c.cts", "src/d.tsx"] {
+            db.upsert_file(bloodcodegraph.model.FileRecord { path: path.clone(), content_hash: "x", language: .TypeScript,
+                size: 0, modified_at: 1, indexed_at: 1, node_count: 0 })?
+            if path != "src/link.ts" { std.sys.write_text("$root/$path", "")? }
+        }
+        std.sys.write_text("${tmp.path()}/outside.ts", "")?
+        std.sys.Fs.symlink("${tmp.path()}/outside.ts", "$root/src/link.ts")?
+        std.sys.write_text("$root/src/untracked.ts", "")?
+        std.sys.write_text("$root/tsconfig.json", r#"{
+            // a prefix and suffix may overlap
+            "compilerOptions":{"baseUrl":"./src","paths":{
+                "ab*bc":["wrong/*"],"a*":["right/*"],"@/*":["missing/*","./*"],
+                "@/escape":["../../outside.ts"],"@/exact":["a.js"], /* trailing */ },},
+        }"#)?
+        let ctx = ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let maps = load_module_maps(mut ctx)?
+        assert maps.alias_source == "tsconfig.json"
+        assert maps.resolve_js("abc", .TypeScript) == ["src/right/bc.ts"]
+        assert maps.resolve_js("@/a.js", .TypeScript) == ["src/a.ts", "src/a.js"]
+        assert maps.resolve_js("@/exact", .JavaScript) == ["src/a.js"]
+        assert maps.resolve_js("@/b.mjs", .TypeScript) == ["src/b.mts"]
+        assert maps.resolve_js("@/c.cjs", .TypeScript) == ["src/c.cts"]
+        assert maps.resolve_js("@/d.jsx", .Tsx) == ["src/d.tsx"]
+        for key in ["@/escape", "@/link", "@/untracked", "@/missing"] {
+            assert maps.resolve_js(key, .TypeScript).is_empty()
+        }
+    }
+}
+
+test "workspace manifests retain provenance and rebuild after package and alias renames" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        for dir in ["lib/core", "apps/web"] {
+            std.sys.Fs.make_dir_all("$root/$dir")?
+            std.sys.write_text("$root/$dir/index.ts", "")?
+            db.upsert_file(bloodcodegraph.model.FileRecord { path: "$dir/index.ts", content_hash: "x", language: .TypeScript,
+                size: 0, modified_at: 1, indexed_at: 1, node_count: 0 })?
+        }
+        let ctx = ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let empty = load_module_maps(mut ctx)?
+        assert empty.packages.len() == 0 && empty.patterns.is_empty()
+        std.sys.write_text("$root/package.json", r#"{"workspaces":{"packages":["lib/*"]}}"#)?
+        std.sys.write_text("$root/pnpm-workspace.yaml", "packages:\n  - 'apps/*'\n")?
+        std.sys.write_text("$root/lib/core/package.json", r#"{"name":"@team/core"}"#)?
+        std.sys.write_text("$root/apps/web/package.json", r#"{"name":"web"}"#)?
+        std.sys.write_text("$root/tsconfig.json", "{")?
+        std.sys.write_text("$root/jsconfig.json", r#"{"compilerOptions":{"paths":{"old":["lib/core"]}}}"#)?
+        let first = load_module_maps(mut ctx)?
+        assert first.alias_source == "jsconfig.json"
+        assert first.resolve_js("old", .TypeScript) == ["lib/core/index.ts"]
+        assert first.resolve_js("@team/core/index", .TypeScript) == ["lib/core/index.ts"]
+        assert first.resolve_js("@team/corex", .TypeScript).is_empty()
+        assert first.packages.get("web")?.source == "pnpm-workspace.yaml"
+        assert first.resolve_js("web", .TypeScript) == ["apps/web/index.ts"]
+        std.sys.write_text("$root/lib/core/package.json", r#"{"name":"renamed"}"#)?
+        std.sys.write_text("$root/tsconfig.json", r#"{"compilerOptions":{"paths":{"new":["apps/web"]}}}"#)?
+        let next = load_module_maps(mut ctx)?
+        assert next.resolve_js("old", .TypeScript).is_empty()
+        assert next.resolve_js("@team/core", .TypeScript).is_empty()
+        assert next.resolve_js("renamed", .TypeScript) == ["lib/core/index.ts"]
+        assert next.resolve_js("new", .TypeScript) == ["apps/web/index.ts"]
+    }
+}
+
+test "Cargo respects exclusions and depth while Go matches indexed package directories exactly" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        std.sys.write_text("$root/Cargo.toml", "[workspace]\nmembers = ['crates/*', 'crates/bad']\nexclude = ['crates/bad']")?
+        for dir in ["good", "bad", "target", "a/b/c/d/e/f/deep"] {
+            std.sys.Fs.make_dir_all("$root/crates/$dir")?
+            std.sys.write_text("$root/crates/$dir/Cargo.toml", "[package]\nname = 'lib-$dir'")?
+            std.sys.write_text("$root/crates/$dir/lib.rs", "")?
+            db.upsert_file(bloodcodegraph.model.FileRecord { path: "crates/$dir/lib.rs", content_hash: "x", language: .Rust,
+                size: 0, modified_at: 1, indexed_at: 1, node_count: 0 })?
+        }
+        std.sys.write_text("$root/go.mod", "// module wrong\nmodule \"example.org/app\" // main")?
+        std.sys.Fs.make_dir_all("$root/pkg")?
+        for path in ["main.go", "pkg/run.go"] {
+            std.sys.write_text("$root/$path", "")?
+            db.upsert_file(bloodcodegraph.model.FileRecord { path: path.clone(), content_hash: "x", language: .Go,
+                size: 0, modified_at: 1, indexed_at: 1, node_count: 0 })?
+        }
+        let ctx = ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let maps = load_module_maps(mut ctx)?
+        assert maps.crates.len() == 2
+        assert maps.crates.get("lib_good")?.dir == "crates/good"
+        assert maps.crates.get("lib-good")?.manifest == "crates/good/Cargo.toml"
+        assert maps.go_source == "go.mod"
+        assert maps.resolve_go("example.org/app") is .Some("")
+        assert maps.resolve_go("example.org/app/pkg") is .Some("pkg")
+        for spec in ["example.org/app2/pkg", "example.org/app/missing", "example.org/app/crates/good", "other/pkg"] {
+            assert maps.resolve_go(spec) is .None
+        }
+    }
+}

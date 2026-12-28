@@ -1,0 +1,144 @@
+namespace bloodcodegraph.resolve
+
+pub struct AliasPattern {
+    pub prefix: str
+    pub suffix: str
+    pub wildcard: bool
+    pub replacements: Vec<str>
+}
+
+pub struct ModuleMaps {
+    pub root: str
+    pub alias_source: str = ""
+    pub base_url: str = "."
+    pub patterns: Vec<AliasPattern> = []
+    pub packages: Map<str, WorkspaceMember> = Map.new()
+    pub crates: Map<str, WorkspaceMember> = Map.new()
+    pub go_source: str = ""
+    pub go_module: str = ""
+    priv files: Set<str> = Set.new()
+    priv go_dirs: Set<str> = Set.new()
+}
+
+// A rebuild must also discard cached misses for newly added manifests.
+pub fn load_module_maps(mut ctx: ResolutionContext) -> ModuleMaps
+    needs { std.sys.Fs, bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    ctx.clear_caches()
+    let maps = ModuleMaps { root: ctx.get_project_root() }
+    let seen = Set.new<str>()
+    let dirs: Vec<str> = []
+    for file in ctx.get_all_files()? {
+        let path = bloodcodegraph.project.normalize_path(file)
+        if std.path.is_abs_in(std.path.host_flavor(), path) || std.path.normalize(path) != path || !ctx.file_exists(path) { continue }
+        let _ = maps.files.insert(path.clone())
+        let dir = std.path.parent(path) ?? ""
+        if path.ends_with(".go") { let _ = maps.go_dirs.insert(dir.clone()) }
+        while !dir.is_empty() && dir != "." && dir != "/" && seen.insert(dir.clone()) {
+            dirs.push(dir.clone())
+            dir = std.path.parent(dir) ?? ""
+        }
+    }
+    dirs.sort()
+    load_aliases(mut ctx, mut maps)
+    load_workspaces(mut ctx, mut maps, dirs)
+    move maps
+}
+
+priv fn load_aliases(mut ctx: ResolutionContext, mut maps: ModuleMaps) needs { std.sys.Fs } {
+    for name in ["tsconfig.json", "jsconfig.json"] {
+        let .Some(raw) = ctx.read_file(name) else { continue }
+        let doc = bloodcodegraph.install.parse_jsonc(raw) catch { _ => continue }
+        maps.alias_source = name.clone()
+        let options = doc.get("compilerOptions") ?? return
+        maps.base_url = (options.get("baseUrl") ?? std.json.Value.Null).as_str() ?? "."
+        if maps.base_url.is_empty() { maps.base_url = "." }
+        let .Object { keys, values } = (options.get("paths") ?? return) else { return }
+        for i in 0..keys.len() {
+            let .List { items } = values.get(i) else { continue }
+            let targets: Vec<str> = []
+            for j in 0..items.len() {
+                if items.get(j).as_str() is .Some(s) { targets.push(s.clone()) }
+            }
+            if targets.is_empty() { continue }
+            let key = keys.get(i)
+            let star = key.find("*") ?? key.len()
+            let suffix = if star < key.len() { key[star + 1..key.len()].clone() } else { "" }
+            maps.patterns.push(AliasPattern { prefix: key[0..star].clone(), suffix,
+                wildcard: star < key.len(), replacements: move targets })
+        }
+        maps.patterns.sort_by({ a, b =>
+            if a.prefix.len() != b.prefix.len() { b.prefix.len().cmp(a.prefix.len()) }
+            else if a.wildcard != b.wildcard { if a.wildcard { .Greater } else { .Less } }
+            else { a.suffix.cmp(b.suffix) }
+        })
+        return
+    }
+}
+
+priv fn alias_bases(maps: ModuleMaps, spec: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for rule in maps.patterns {
+        // Test the combined length before slicing: ab*bc cannot capture "abc".
+        if spec.len() < rule.prefix.len() + rule.suffix.len() || !spec.starts_with(rule.prefix) ||
+            !spec.ends_with(rule.suffix) || (!rule.wildcard && spec != rule.prefix) { continue }
+        let capture = spec[rule.prefix.len()..spec.len() - rule.suffix.len()]
+        for target in rule.replacements {
+            let path = target.clone()
+            if rule.wildcard && (try target.find("*")) is .Ok(i) {
+                path = "${target[0..i]}$capture${target[i + 1..target.len()]}"
+            }
+            let value = bloodcodegraph.project.normalize_path(path)
+            if std.path.is_abs_in(std.path.host_flavor(), value) { out.push(value.clone()) }
+            else { out.push("${maps.base_url}/$value") }
+        }
+        break
+    }
+    move out
+}
+
+priv fn js_extensions(lang: bloodcodegraph.model.Language) -> Vec<str> {
+    match lang {
+        .TypeScript => [".ts", ".tsx", ".d.ts", ".js", ".jsx", "/index.ts", "/index.tsx", "/index.js"],
+        .Tsx => [".tsx", ".ts", ".d.ts", ".js", ".jsx", "/index.tsx", "/index.ts", "/index.js"],
+        .Jsx => [".jsx", ".js", "/index.jsx", "/index.js"],
+        _ => [".js", ".jsx", ".mjs", ".cjs", "/index.js", "/index.jsx"]
+    }
+}
+
+priv fn add_indexed(maps: ModuleMaps, mut out: Vec<str>, path: str) {
+    if maps.files.contains(path) && !out.contains(path) { out.push(path.clone()) }
+}
+
+pub fn ModuleMaps.resolve_js(maps: ModuleMaps, spec: str, lang: bloodcodegraph.model.Language) -> Vec<str> needs { std.sys.Fs } {
+    let bases = alias_bases(maps, spec)
+    if workspace_base(maps, spec) is .Some(base) { bases.push(base.clone()) }
+    let out: Vec<str> = []
+    for base in bases {
+        if !(bloodcodegraph.project.within_root(maps.root, base) is .Ready(_)) { continue }
+        let normalized = std.path.normalize(bloodcodegraph.project.normalize_path(base))
+        let path = if std.path.is_abs_in(std.path.host_flavor(), normalized) {
+            std.path.relative(maps.root, normalized)
+        } else { normalized.clone() }
+        if lang == .TypeScript || lang == .Tsx {
+            if path.ends_with(".js") {
+                let stem = path[0..path.len() - 3]
+                add_indexed(maps, mut out, "$stem.ts")
+                add_indexed(maps, mut out, "$stem.tsx")
+            } else if path.ends_with(".jsx") || path.ends_with(".mjs") || path.ends_with(".cjs") {
+                let ext = if path.ends_with(".jsx") { ".tsx" } else if path.ends_with(".mjs") { ".mts" } else { ".cts" }
+                add_indexed(maps, mut out, "${path[0..path.len() - 4]}$ext")
+            }
+        }
+        for ext in js_extensions(lang) { add_indexed(maps, mut out, "$path$ext") }
+        add_indexed(maps, mut out, path)
+    }
+    move out
+}
+
+pub fn ModuleMaps.resolve_go(maps: ModuleMaps, spec: str) -> Option<str> {
+    let name = maps.go_module
+    if name.is_empty() || (spec != name && !spec.starts_with("$name/")) { return .None }
+    let dir = if spec == name { "" } else { spec[name.len() + 1..spec.len()].clone() }
+    if maps.go_dirs.contains(dir) { return .Some(dir.clone()) }
+    .None
+}

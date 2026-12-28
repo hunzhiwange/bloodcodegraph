@@ -1,0 +1,148 @@
+namespace bloodcodegraph.resolve
+
+pub struct WorkspaceMember {
+    pub dir: str
+    pub source: str
+    pub manifest: str
+}
+
+priv fn workspace_base(maps: ModuleMaps, spec: str) -> Option<str> {
+    let end = spec.len()
+    while end > 0 {
+        if maps.packages.get_view(spec[0..end]) is .Some(member) {
+            return .Some("${member.dir}${spec[end..spec.len()]}")
+        }
+        end = std.text.rfind(spec[0..end], "/") ?? break
+    }
+    .None
+}
+
+priv fn unquote(text: str) -> str {
+    std.text.trim_bytes(text.trim(), { b => b == '"' || b == 39 })
+}
+
+priv fn go_name(raw: str) -> str {
+    for line in raw.split("\n") {
+        let end = line.find("//") ?? line.len()
+        let value = line[0..end].trim()
+        if value.starts_with("module ") || value.starts_with("module\t") {
+            return unquote(value[6..value.len()])
+        }
+    }
+    ""
+}
+
+priv fn pnpm_patterns(raw: str) -> Vec<str> {
+    let active = false
+    let out: Vec<str> = []
+    for line in raw.split("\n") {
+        let s = line.trim()
+        if s.starts_with("packages:") { active = true }
+        else if active && s.starts_with("- ") { out.push(unquote(s[2..s.len()])) }
+        else if !s.is_empty() && !s.starts_with("#") && !line.starts_with(" ") && !line.starts_with("\t") { active = false }
+    }
+    move out
+}
+
+priv fn package_patterns(raw: str) -> Vec<str> {
+    let doc = std.json.Value.parse(raw) ?? return []
+    let ws = doc.get("workspaces") ?? return []
+    let .List { items } = (ws.get("packages") ?? ws.clone()) else { return [] }
+    let out: Vec<str> = []
+    for j in 0..items.len() {
+        if items.get(j).as_str() is .Some(s) { out.push(s.clone()) }
+    }
+    move out
+}
+
+priv fn cargo_patterns(ws: toml.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in ws.get_array(key) ?? [] {
+        if item is .Str(s) { out.push(s.clone()) }
+    }
+    move out
+}
+
+// Expand only against ancestors of indexed files. The depth limit starts
+// after the literal prefix, as in the Cargo resolver's directory walk.
+priv fn members(patterns: Vec<str>, dirs: Vec<str>, cargo: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen = Set.new<str>()
+    for raw in patterns {
+        let pattern = std.path.normalize(bloodcodegraph.project.normalize_path(raw))
+        if pattern.is_empty() || pattern.starts_with("!") || pattern.starts_with("../") || pattern.starts_with("/") { continue }
+        let prefix: str = ""
+        for part in pattern.split("/") {
+            if part.contains("*") || part.contains("?") || part.contains("[") || part.contains("{") { break }
+            prefix.push("$part/")
+        }
+        let literal = prefix == "$pattern/"
+        // The reference Cargo matcher lets a single star span directories.
+        let star = pattern.find("*") ?? pattern.len()
+        let single = cargo && star < pattern.len() && !pattern[star + 1..pattern.len()].contains("*") &&
+            !pattern.contains("?") && !pattern.contains("[") && !pattern.contains("{")
+        let glob = walk.Glob.parse("/$pattern")
+        for dir in dirs {
+            if seen.contains(dir) { continue }
+            if literal {
+                if pattern != dir { continue }
+            } else {
+                if !dir.starts_with(prefix) { continue }
+                let tail = dir[prefix.len()..dir.len()].clone().split("/")
+                if tail.len() > 6 { continue }
+                let skip = false
+                for part in tail {
+                    if part.starts_with(".") || part == "node_modules" ||
+                        (cargo && (part == "target" || part == "dist" || part == "build")) { skip = true }
+                }
+                if skip { continue }
+                if single {
+                    if !dir.starts_with(pattern[0..star]) || !dir.ends_with(pattern[star + 1..pattern.len()]) { continue }
+                } else if !glob.matches(dir, .Dir) { continue }
+            }
+            let _ = seen.insert(dir.clone())
+            out.push(dir.clone())
+        }
+    }
+    move out
+}
+
+priv fn add_packages(mut ctx: ResolutionContext, mut maps: ModuleMaps, dirs: Vec<str>, source: str, patterns: Vec<str>) needs { std.sys.Fs } {
+    for dir in members(patterns, dirs, false) {
+        let manifest = "$dir/package.json"
+        let .Some(raw) = ctx.read_file(manifest) else { continue }
+        let doc = std.json.Value.parse(raw) ?? continue
+        let .Some(name) = (doc.get("name") ?? continue).as_str() else { continue }
+        if name.is_empty() || maps.packages.get_view(name) is .Some(_) { continue }
+        maps.packages.insert(name.clone(), WorkspaceMember { dir: dir.clone(), source: source.clone(), manifest })
+    }
+}
+
+priv fn load_workspaces(mut ctx: ResolutionContext, mut maps: ModuleMaps, dirs: Vec<str>) needs { std.sys.Fs } {
+    if ctx.read_file("go.mod") is .Some(raw) {
+        maps.go_source = "go.mod"
+        maps.go_module = go_name(raw)
+    }
+    if ctx.read_file("package.json") is .Some(raw) {
+        add_packages(mut ctx, mut maps, dirs, "package.json", package_patterns(raw))
+    }
+    if ctx.read_file("pnpm-workspace.yaml") is .Some(raw) {
+        add_packages(mut ctx, mut maps, dirs, "pnpm-workspace.yaml", pnpm_patterns(raw))
+    }
+    let .Some(raw) = ctx.read_file("Cargo.toml") else { return }
+    let doc = toml.parse(raw) ?? return
+    let .Some(ws) = doc.get_table("workspace") else { return }
+    let excluded = members(cargo_patterns(ws, "exclude"), dirs, true)
+    for dir in members(cargo_patterns(ws, "members"), dirs, true) {
+        if excluded.contains(dir) { continue }
+        let manifest = "$dir/Cargo.toml"
+        let .Some(text) = ctx.read_file(manifest) else { continue }
+        let member = toml.parse(text) ?? continue
+        let .Some(pkg) = member.get_table("package") else { continue }
+        let .Some(name) = pkg.get_str("name") else { continue }
+        if name.is_empty() { continue }
+        let entry = WorkspaceMember { dir: dir.clone(), source: "Cargo.toml", manifest }
+        maps.crates.insert(name.clone(), entry.clone())
+        if name.contains("-") { maps.crates.insert(name.replace("-", "_"), move entry) }
+    }
+}
