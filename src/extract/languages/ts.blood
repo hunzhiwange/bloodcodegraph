@@ -184,16 +184,23 @@ priv fn ts_contracts(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree
     }
 }
 
-priv struct TsHook {
-    priv binding: bloodcodegraph.syntax.Node
-    priv name: str
-    priv endpoint: str
-    priv callback: bloodcodegraph.syntax.Node
+pub struct TsHook {
+    pub binding: bloodcodegraph.syntax.Node
+    pub name: str
+    pub endpoint: str
+    pub callback: bloodcodegraph.syntax.Node
 }
 
-priv fn ts_visit(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+/// Borrowed syntax nodes remain valid only while the caller owns the tree.
+pub fn rtk_hooks(tree: bloodcodegraph.syntax.Tree) -> Vec<TsHook> needs { bloodcodegraph.syntax.TreeSitter } {
+    let state = TsState {}
+    ts_register(mut state, tree, tree.root())
+    state.hooks.clone()
+}
+
+priv fn registered_script_visit(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
     node: bloodcodegraph.syntax.Node, kind: str,
-    rules: LanguageExtractor, mut state: TsState) -> Visit needs { bloodcodegraph.syntax.TreeSitter } {
+    mut state: TsState) -> Visit needs { bloodcodegraph.syntax.TreeSitter } {
     if kind == "program" {
         if ctx.source.contains("pinia") || ctx.source.contains("vuex") || ctx.source.contains("namespaced") ||
             ctx.source.contains("@reduxjs/toolkit/query/react") { ts_register(mut state, tree, node) }
@@ -217,6 +224,27 @@ priv fn ts_visit(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
     if !state.routes.is_empty() && tree.parent(node) is .Some(parent) {
         if state.routes.get_cloned(ts_span(tree, parent)) is .Some(route) && route != .CallbackBody { return .Skip }
     }
+    if !state.hooks.is_empty() && kind == "variable_declarator" && tree.field(node, "name") is .Some(key) {
+        if tree.kind(key) == "object_pattern" {
+            let matched = false
+            for hook in state.hooks {
+                if ts_span(tree, hook.binding) == id {
+                    matched = true
+                    let extra = NodeExtra { signature: .Some("= RTK Query generated hook"), exported: exported_decl(tree, node) }
+                    let _ = ctx.create_node(tree, node, .Function, hook.name, extra)
+                }
+            }
+            if matched { return .Skip }
+        }
+    }
+    .Delegate
+}
+
+priv fn ts_visit(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node, kind: str,
+    rules: LanguageExtractor, mut state: TsState) -> Visit needs { bloodcodegraph.syntax.TreeSitter } {
+    let registered = registered_script_visit(mut ctx, tree, node, kind, mut state)
+    if !(registered is .Delegate) { return registered }
     let owner = ctx.result.nodes[ctx.owner()].kind
     if owner == .Property {
         // Keep callback reads in field initializers without treating a
@@ -227,15 +255,6 @@ priv fn ts_visit(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
     if kind == "variable_declarator" {
         if owner == .Function || owner == .Method { return .Children }
         let .Some(key) = tree.field(node, "name") else { return .Skip }
-        if tree.kind(key) == "object_pattern" {
-            for hook in state.hooks {
-                if ts_span(tree, hook.binding) == id {
-                    let extra = NodeExtra { signature: .Some("= RTK Query generated hook"), exported: exported_decl(tree, node) }
-                    let _ = ctx.create_node(tree, node, .Function, hook.name, extra)
-                }
-            }
-            return .Skip
-        }
         if tree.kind(key) != "identifier" { return .Skip }
         if tree.field(node, "value") is .Some(value) && exported_decl(tree, node) {
             if tree.kind(value) == "object" {

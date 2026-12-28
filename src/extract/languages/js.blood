@@ -68,7 +68,9 @@ priv fn visit_js(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
 /// JSX elements are containers. Only expressions within them can introduce calls.
 pub fn extract_js(path: str, source: str, language: bloodcodegraph.model.Language)
     -> bloodcodegraph.model.ExtractionResult needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    let state = TsState {}
     extract_with_hook(path, source, language, js_rules()) { ctx, tree, node, kind =>
-        visit_js(mut ctx, tree, node, kind)
+        let registered = registered_script_visit(mut ctx, tree, node, kind, mut state)
+        if registered is .Delegate { visit_js(mut ctx, tree, node, kind) } else { registered }
     }
 }

@@ -1,0 +1,219 @@
+namespace bloodcodegraph.dispatch
+
+priv fn store_file(db: bloodcodegraph.db.Connection, root: str, path: str, source: str)
+    needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { std.sys.IoError, bloodcodegraph.db.SqlError } {
+    std.sys.write_text("$root/$path", source)?
+    let lang = bloodcodegraph.extract.detect_language(path, .None)
+    let result = bloodcodegraph.extract.extract_native(path, source, lang)
+    assert result.errors.is_empty()
+    db.replace_file_nodes(bloodcodegraph.model.FileRecord { path: path.clone(), content_hash: source.clone(),
+        language: lang, size: source.len(), modified_at: 1, indexed_at: 1, node_count: result.nodes.len() }, .None, result.nodes)?
+}
+
+priv fn store_id(mut ctx: bloodcodegraph.resolve.ResolutionContext, file: str, name: str, line: u64) -> str
+    needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    for n in ctx.get_nodes_in_file(file)? {
+        if n.name == name && n.start_line == line { return n.id.clone() }
+    }
+    ""
+}
+
+priv fn expect_store(edges: Vec<bloodcodegraph.model.Edge>, source: str, target: str, line: u64, meta: str) {
+    assert !source.is_empty() && !target.is_empty()
+    for e in edges {
+        if e.source != source || e.target != target { continue }
+        assert e.kind == .Calls && e.provenance == .Some(.Heuristic)
+        assert e.line == .Some(line) && e.metadata_key() == .Some(meta.clone())
+        return
+    }
+    assert false
+}
+
+test "thunks require registered imports and immediate unshadowed dispatch" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let kit = "import {createAsyncThunk as make} from '@reduxjs/toolkit';\n"
+        let child = "export const deep=make('deep',async()=>1);"
+        for file in ["one.ts","two.ts"] { store_file(db,root,file,"$kit$child")? }
+        store_file(db,root,"main.ts",r#"import {createAsyncThunk as make} from '@reduxjs/toolkit';
+import {deep as next} from './one';
+export const outer=make('outer',async(_,{dispatch})=>{
+  dispatch(next()); dispatch(next()); dispatch(deep());
+});
+export const bad=make('bad',async(next,{dispatch})=>dispatch(next()));
+export const later=make('later',async(_,{dispatch})=>()=>dispatch(next()));
+export const fake=make('fake',async()=>dispatch(next()));"#)?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root,
+            bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let edges = redux_thunk_edges(mut ctx)?
+        assert edges.len() == 1
+        expect_store(edges,store_id(mut ctx,"main.ts","outer",3)?,store_id(mut ctx,"one.ts","deep",2)?,4,
+            r#"{"registeredAt":"main.ts:4","synthesizedBy":"redux-thunk","via":"next"}"#)
+        store_file(db,root,"one.ts","import {createAsyncThunk as make} from './fake';\n$child")?
+        assert redux_thunk_edges(mut ctx)?.is_empty()
+    }
+}
+
+test "query hooks bind to exact API callbacks and disappear with bindings" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root,
+            bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let api = r#"import {createApi as make} from '@reduxjs/toolkit/query/react';
+export const a=make({endpoints:b=>({
+ read:b.query({query:()=>1})
+})});
+export const b=make({endpoints(x){return {
+ read:x.query({queryFn(){return 2}})
+}}});"#
+        store_file(db,root,"api.ts","$api\nexport const {useLazyReadQuery: first}=a;\nexport const {useReadQuery: second}=b;")?
+        let edges = rtk_query_edges(mut ctx)?
+        assert edges.len() == 2
+        expect_store(edges,store_id(mut ctx,"api.ts","first",8)?,store_id(mut ctx,"api.ts","read",3)?,8,
+            r#"{"registeredAt":"api.ts:8","synthesizedBy":"rtk-query"}"#)
+        expect_store(edges,store_id(mut ctx,"api.ts","second",9)?,store_id(mut ctx,"api.ts","read",6)?,9,
+            r#"{"registeredAt":"api.ts:9","synthesizedBy":"rtk-query"}"#)
+        store_file(db,root,"api.ts",api)?
+        assert rtk_query_edges(mut ctx)?.is_empty()
+    }
+}
+
+test "Pinia binds only stable instances of the selected store" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root,
+            bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        store_file(db,root,"accounts.ts",r#"import {defineStore as make} from 'pinia';
+export const one=make('one',{actions:{login(){}}});
+export const two=make('two',{actions:{login(){}}});"#)?
+        store_file(db,root,"app.tsx",r#"import {two as selected} from './accounts';
+export function Entry(){const a=selected();a.login();}
+function Bad(selected){const a=selected();a.login();}
+function Changed(){let a=selected();a=other;a.login();}
+function Dynamic(k){const a=selected();a[k]();}"#)?
+        store_file(db,root,"other.ts","function Missing(){const a=two();a.login();}")?
+        let edges = vue_store_edges(mut ctx)?
+        assert edges.len() == 1
+        expect_store(edges,store_id(mut ctx,"app.tsx","Entry",2)?,store_id(mut ctx,"accounts.ts","login",3)?,2,
+            r#"{"registeredAt":"app.tsx:2","synthesizedBy":"pinia-store","via":"login"}"#)
+        db.delete_file("accounts.ts")?
+        assert vue_store_edges(mut ctx)?.is_empty()
+    }
+}
+
+test "Vuex registered module routes context commits and retracts with module" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root,
+            bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        store_file(db,root,"user.ts",r#"const actions={
+ login({commit}){commit('SAVE');}
+};
+const mutations={
+ SAVE(){}
+};
+export default {namespaced:true,actions,mutations};"#)?
+        let setup = "import {createStore as make} from 'vuex';\nimport user from './user';\n"
+        store_file(db,root,"store.ts","${setup}export const store=make({modules:{account:user}});")?
+        store_file(db,root,"app.js",r#"import {store as selected} from './store.ts';
+export function Entry(){selected.dispatch('account/login');}
+function Other(selected){selected.dispatch('account/login');}
+function Bad(key){selected.dispatch(key);selected.dispatch('login');}"#)?
+        let edges = vue_store_edges(mut ctx)?
+        assert edges.len() == 2
+        let login = store_id(mut ctx,"user.ts","login",2)?
+        expect_store(edges,store_id(mut ctx,"app.js","Entry",2)?,login,2,
+            r#"{"registeredAt":"app.js:2","synthesizedBy":"vuex-dispatch","via":"account/login"}"#)
+        expect_store(edges,login,store_id(mut ctx,"user.ts","SAVE",5)?,2,
+            r#"{"registeredAt":"user.ts:2","synthesizedBy":"vuex-dispatch","via":"account/SAVE"}"#)
+        store_file(db,root,"store.ts","${setup}export const store=make({modules:{}});")?
+        assert vue_store_edges(mut ctx)?.is_empty()
+    }
+}
+
+test "JS and JSX registrations expose mutation hooks and root Vuex actions" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root,
+            bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        for file in ["api.js","api.jsx","api.tsx"] {
+            store_file(db,root,file,r#"import {createApi} from '@reduxjs/toolkit/query/react';
+export const api=createApi({endpoints:b=>({
+ change:b.mutation({query:()=>1})
+})});
+export const {useChangeMutation}=api;"#)?
+        }
+        let edges = rtk_query_edges(mut ctx)?
+        assert edges.len() == 3
+        for file in ["api.js","api.jsx","api.tsx"] {
+            expect_store(edges,store_id(mut ctx,file,"useChangeMutation",5)?,store_id(mut ctx,file,"change",3)?,5,
+                "{\"registeredAt\":\"$file:5\",\"synthesizedBy\":\"rtk-query\"}")
+        }
+        store_file(db,root,"root.js",r#"import {createStore} from 'vuex';
+export const store=createStore({actions:{
+ load({commit}){commit('SAVE');}
+},mutations:{
+ SAVE(){}
+}});
+export function Start(){store.dispatch('load');}
+export function Save(){store.commit('SAVE');}"#)?
+        let calls = vue_store_edges(mut ctx)?
+        assert calls.len() == 3
+        expect_store(calls,store_id(mut ctx,"root.js","Save",8)?,store_id(mut ctx,"root.js","SAVE",5)?,8,
+            r#"{"registeredAt":"root.js:8","synthesizedBy":"vuex-dispatch","via":"SAVE"}"#)
+    }
+}
+
+test "local thunk chain excludes nonregistered and unresolved package lookalikes" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root,
+            bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        store_file(db,root,"actions.ts",r#"import {createAsyncThunk} from '@reduxjs/toolkit';
+import {leaf as missing} from 'actions.ts';
+export const leaf=createAsyncThunk('leaf',async()=>1);
+export const mid=createAsyncThunk('mid',async(_,{dispatch})=>dispatch(leaf()));
+export const top=createAsyncThunk('top',async(_,{dispatch})=>{
+ dispatch(mid()); dispatch(missing()); dispatch(plain()); dispatch(top());
+});
+function plain(){}"#)?
+        let edges = redux_thunk_edges(mut ctx)?
+        assert edges.len() == 2
+        let mid = store_id(mut ctx,"actions.ts","mid",4)?
+        expect_store(edges,mid,store_id(mut ctx,"actions.ts","leaf",3)?,4,
+            r#"{"registeredAt":"actions.ts:4","synthesizedBy":"redux-thunk","via":"leaf"}"#)
+        expect_store(edges,store_id(mut ctx,"actions.ts","top",5)?,mid,6,
+            r#"{"registeredAt":"actions.ts:6","synthesizedBy":"redux-thunk","via":"mid"}"#)
+    }
+}

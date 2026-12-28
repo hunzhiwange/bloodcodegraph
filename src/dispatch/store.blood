@@ -1,0 +1,507 @@
+namespace bloodcodegraph.dispatch
+
+priv struct StoreSite {
+    source: str, at: Option<Registration>, line: u64, via: str, mechanism: str
+    binding: str = ""
+    collection: str = ""
+}
+
+priv fn store_edge(mut out: Vec<bloodcodegraph.model.Edge>, site: StoreSite, target: str) {
+    if site.source == target { return }
+    let meta = Map.new<str, std.json.Value>()
+    if !site.via.is_empty() { meta.insert("via", .Str(site.via.clone())) }
+    if edge(site.source, target, .Calls, .Some(site.line), site.mechanism, site.at, meta) is .Some(e) {
+        out.push(e.clone())
+    }
+}
+
+priv fn store_field(t: bloodcodegraph.syntax.Tree, n: bloodcodegraph.syntax.Node, field: str) -> str needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(v) = t.field(n, field) else { return "" }
+    t.text(v)
+}
+
+priv fn store_children(t: bloodcodegraph.syntax.Tree, n: bloodcodegraph.syntax.Node) -> Vec<bloodcodegraph.syntax.Node> needs { bloodcodegraph.syntax.TreeSitter } {
+    let out: Vec<bloodcodegraph.syntax.Node> = []
+    for i in 0..t.named_child_count(n) {
+        if t.named_child(n,i) is .Some(c) && t.kind(c) != "comment" { out.push(c) }
+    }
+    move out
+}
+
+priv fn store_scope(kind: str) -> bool {
+    kind == "arrow_function" || kind == "function_expression" || kind == "function_declaration" ||
+        kind == "method_definition" || kind == "class_declaration"
+}
+
+priv fn store_find(t: bloodcodegraph.syntax.Tree, root: bloodcodegraph.syntax.Node, kinds: Vec<str>, shallow: bool) -> Vec<bloodcodegraph.syntax.Node> needs { bloodcodegraph.syntax.TreeSitter } {
+    let stack: Vec<bloodcodegraph.syntax.Node> = [root]
+    let out: Vec<bloodcodegraph.syntax.Node> = []
+    while !stack.is_empty() {
+        let n = stack.pop() catch { std.NotFound {} => break }
+        let kind = t.kind(n)
+        if kinds.contains(kind) { out.push(n) }
+        if shallow && store_scope(kind) { continue }
+        let i = t.named_child_count(n)
+        while i > 0 {
+            i -= 1
+            if t.named_child(n,i) is .Some(c) { stack.push(c) }
+        }
+    }
+    move out
+}
+
+priv fn store_param(t: bloodcodegraph.syntax.Tree, fn_node: bloodcodegraph.syntax.Node, name: str) -> bool needs { bloodcodegraph.syntax.TreeSitter } {
+    if store_field(t,fn_node,"parameter") == name { return true }
+    let .Some(params) = t.field(fn_node,"parameters") else { return false }
+    for n in store_find(t,params,["identifier","shorthand_property_identifier_pattern"],false) {
+        if t.text(n) == name { return true }
+    }
+    false
+}
+
+priv fn store_local(t: bloodcodegraph.syntax.Tree, scope: bloodcodegraph.syntax.Node, name: str) -> bool needs { bloodcodegraph.syntax.TreeSitter } {
+    for n in store_find(t,scope,["variable_declarator","function_declaration"],false) {
+        if store_field(t,n,"name") == name { return true }
+    }
+    false
+}
+
+priv fn store_stable(t: bloodcodegraph.syntax.Tree, scope: bloodcodegraph.syntax.Node, name: str) -> bool needs { bloodcodegraph.syntax.TreeSitter } {
+    for n in store_find(t,scope,["assignment_expression","augmented_assignment_expression","update_expression"],false) {
+        if store_field(t,n,"left") == name || store_field(t,n,"argument") == name { return false }
+    }
+    true
+}
+
+// Bind names before releasing each tree. A missing import never becomes a global lookup.
+priv fn store_binding(index: bloodcodegraph.resolve.ScriptIndex, m: bloodcodegraph.resolve.ScriptModule,
+    file: str, name: str) -> str needs { std.sys.Fs } {
+    if m.type_only.contains(name) || name.is_empty() { return "" }
+    let key = ""
+    for imp in m.imports {
+        if imp.local_name != name { continue }
+        if !key.is_empty() { return "" }
+        if imp.source == "@reduxjs/toolkit" || imp.source == "pinia" || imp.source == "vuex" {
+            key = "package:${imp.source}:${imp.exported_name}"
+        } else {
+            let .Some(path) = index.path(file,imp.source) else { return "" }
+            key = "$path:${imp.exported_name}"
+        }
+    }
+    if key.is_empty() { return "$file:$name" }
+    key
+}
+
+priv fn thunk_sites(t: bloodcodegraph.syntax.Tree, cb: bloodcodegraph.syntax.Node, id: str, lines: SourceLines, index: bloodcodegraph.resolve.ScriptIndex,
+    m: bloodcodegraph.resolve.ScriptModule, mut sites: Vec<StoreSite>) needs { std.sys.Fs, bloodcodegraph.syntax.TreeSitter } {
+    let .Some(params) = t.field(cb,"parameters") else { return }
+    let .Some(arg) = t.named_child(params,1) else { return }
+    let context = false
+    for n in store_find(t,arg,["shorthand_property_identifier_pattern"],false) {
+        if t.text(n) == "dispatch" { context = true }
+    }
+    let .Some(body) = t.field(cb,"body") else { return }
+    if !context || store_local(t,body,"dispatch") { return }
+    for call in store_find(t,body,["call_expression"],true) {
+        if store_field(t,call,"function") != "dispatch" { continue }
+        let .Some(args) = t.field(call,"arguments") else { continue }
+        let .Some(inner) = t.named_child(args,0) else { continue }
+        if t.kind(inner) != "call_expression" { continue }
+        let .Some(fn_node) = t.field(inner,"function") else { continue }
+        if t.kind(fn_node) != "identifier" { continue }
+        let name = t.text(fn_node)
+        if store_local(t,body,name) || store_param(t,cb,name) { continue }
+        let range = t.range(call)
+        sites.push(StoreSite { source: id.clone(), via: name.clone(), mechanism: "redux-thunk",
+            binding: store_binding(index,m,lines.path,name), line: range.start_row.to_u64()+1, at: lines.registration_at(range) })
+    }
+}
+
+pub fn redux_thunk_edges(mut ctx: bloodcodegraph.resolve.ResolutionContext) -> Vec<bloodcodegraph.model.Edge>
+    needs { std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { bloodcodegraph.db.SqlError } {
+    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return [] }
+    defer parser.close()
+    let index = bloodcodegraph.resolve.ScriptIndex.new(bloodcodegraph.resolve.load_module_maps(mut ctx)?)
+    let targets = Map.new<str,str>()
+    let sites: Vec<StoreSite> = []
+    let lines = SourceLines.new()
+    for file in ctx.javascript_candidate_files()? {
+        if !lines.load(mut ctx,file) || !lines.source.contains("@reduxjs/toolkit") { continue }
+        let m = index.read(mut ctx,file)
+        let nodes = ctx.get_nodes_in_file(file)?
+        if nodes.is_empty() { continue }
+        let t = parser.parse(nodes[0].language.key(),lines.source,0) catch { _ => continue }
+        defer t.close()
+        for decl in store_find(t,t.root(),["variable_declarator"],true) {
+            let .Some(value) = t.field(decl,"value") else { continue }
+            if t.kind(value) != "call_expression" ||
+                store_binding(index,m,file,store_field(t,value,"function")) != "package:@reduxjs/toolkit:createAsyncThunk" { continue }
+            let .Some(args) = t.field(value,"arguments") else { continue }
+            let .Some(cb) = t.named_child(args,1) else { continue }
+            if t.kind(cb) != "arrow_function" && t.kind(cb) != "function_expression" { continue }
+            let name = store_field(t,decl,"name")
+            let span = t.range(decl)
+            let ids: Vec<str> = []
+            for n in nodes {
+                if n.name == name && (n.kind == .Constant || n.kind == .Variable) &&
+                    n.start_line <= span.start_row.to_u64()+1 && n.end_line > span.end_row.to_u64() { ids.push(n.id.clone()) }
+            }
+            if ids.len() != 1 { continue }
+            let key = "$file:$name"
+            let duplicate = targets.contains(key)
+            targets.insert(key, if duplicate { "" } else { ids[0].clone() })
+            thunk_sites(t,cb,ids[0],lines,index,m,mut sites)
+        }
+    }
+    let out: Vec<bloodcodegraph.model.Edge> = []
+    let seen = Map.new<str,Vec<str>>()
+    for site in sites {
+        let .Some(id) = targets.get_cloned(site.binding) else { continue }
+        if id.is_empty() || id == site.source { continue }
+        let ids = seen.remove(site.source).unwrap_or([])
+        if !ids.contains(id) && ids.len() < 24 {
+            store_edge(mut out,site,id)
+            ids.push(id.clone())
+        }
+        seen.insert(site.source.clone(),move ids)
+    }
+    move out
+}
+
+
+pub fn rtk_query_edges(mut ctx: bloodcodegraph.resolve.ResolutionContext) -> Vec<bloodcodegraph.model.Edge>
+    needs { std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { bloodcodegraph.db.SqlError } {
+    ctx.clear_caches()
+    let out: Vec<bloodcodegraph.model.Edge> = []
+    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return [] }
+    defer parser.close()
+    let lines = SourceLines.new()
+    for file in ctx.javascript_candidate_files()? {
+        if !lines.load(mut ctx,file) || !lines.source.contains("@reduxjs/toolkit/query/react") { continue }
+        let nodes = ctx.get_nodes_in_file(file)?
+        if nodes.is_empty() { continue }
+        let t = parser.parse(nodes[0].language.key(),lines.source,0) catch { _ => continue }
+        defer t.close()
+        for hook in bloodcodegraph.extract.rtk_hooks(t) {
+            let span = t.range(hook.binding)
+            let line = span.start_row.to_u64()+1
+            let cb = t.range(hook.callback)
+            let sources: Vec<str> = []
+            let targets: Vec<str> = []
+            for n in nodes {
+                if n.name == hook.name && n.start_line == line && n.signature == .Some("= RTK Query generated hook") {
+                    sources.push(n.id.clone())
+                }
+                if n.name == hook.endpoint && n.start_line <= cb.start_row.to_u64()+1 && n.end_line > cb.end_row.to_u64() {
+                    targets.push(n.id.clone())
+                }
+            }
+            if sources.len() == 1 && targets.len() == 1 {
+                store_edge(mut out,StoreSite { source: sources[0].clone(), via: "", mechanism: "rtk-query",
+                    line, at: lines.registration_at(span) },targets[0])
+            }
+        }
+    }
+    move out
+}
+
+priv struct VueMember { key: str, collection: str, id: str, prefix: str }
+priv struct VueModule { binding: str, prefix: str, name: str }
+priv struct VueConfig {
+    binding: str, pinia: bool, namespaced: bool = false
+    members: Vec<VueMember> = []
+    modules: Vec<VueModule> = []
+}
+
+priv fn vue_text(t: bloodcodegraph.syntax.Tree, n: bloodcodegraph.syntax.Node) -> str needs { bloodcodegraph.syntax.TreeSitter } {
+    let s = t.text(n)
+    if t.kind(n) == "string" && s.len() >= 2 { return s[1..s.len()-1].clone() }
+    s
+}
+
+priv fn vue_key(t: bloodcodegraph.syntax.Tree, n: bloodcodegraph.syntax.Node) -> str needs { bloodcodegraph.syntax.TreeSitter } {
+    let key = t.field(n,"key") ?? t.field(n,"name") ?? n
+    match t.kind(key) {
+        "identifier" | "string" | "shorthand_property_identifier" | "property_identifier" => vue_text(t,key),
+        _ => ""
+    }
+}
+
+priv fn vue_declarations(t: bloodcodegraph.syntax.Tree) -> Vec<bloodcodegraph.syntax.Node> needs { bloodcodegraph.syntax.TreeSitter } {
+    let out: Vec<bloodcodegraph.syntax.Node> = []
+    for stmt in store_children(t,t.root()) {
+        let group = t.field(stmt,"declaration") ?? stmt
+        if t.kind(group) != "lexical_declaration" && t.kind(group) != "variable_declaration" { continue }
+        for n in store_children(t,group) {
+            if t.kind(n) == "variable_declarator" { out.push(n) }
+        }
+    }
+    move out
+}
+
+// Resolve shorthand collections and local aliases without following reassigned objects.
+priv fn vue_object(t: bloodcodegraph.syntax.Tree, decls: Vec<bloodcodegraph.syntax.Node>, node: bloodcodegraph.syntax.Node) -> Option<bloodcodegraph.syntax.Node> needs { bloodcodegraph.syntax.TreeSitter } {
+    let value = node
+    for depth in 0..9 {
+        if t.kind(value) == "object" { return .Some(value) }
+        if t.kind(value) != "identifier" && t.kind(value) != "shorthand_property_identifier" { return .None }
+        let name = t.text(value)
+        if !store_stable(t,t.root(),name) { return .None }
+        let found: Option<bloodcodegraph.syntax.Node> = .None
+        for decl in decls {
+            if store_field(t,decl,"name") != name { continue }
+            if found.is_some() { return .None }
+            found = t.field(decl,"value")
+        }
+        let .Some(next) = found else { return .None }
+        value = next
+    }
+    .None
+}
+
+priv fn vue_namespaced(t: bloodcodegraph.syntax.Tree, obj: bloodcodegraph.syntax.Node) -> bool needs { bloodcodegraph.syntax.TreeSitter } {
+    for prop in store_children(t,obj) {
+        if vue_key(t,prop) == "namespaced" && store_field(t,prop,"value") == "true" { return true }
+    }
+    false
+}
+
+priv fn vue_members(t: bloodcodegraph.syntax.Tree, decls: Vec<bloodcodegraph.syntax.Node>, nodes: Vec<bloodcodegraph.model.Node>, obj: bloodcodegraph.syntax.Node, prefix: str,
+    index: bloodcodegraph.resolve.ScriptIndex, m: bloodcodegraph.resolve.ScriptModule, file: str,
+    depth: u64, mut config: VueConfig) needs { std.sys.Fs, bloodcodegraph.syntax.TreeSitter } {
+    if depth > 8 { return }
+    for prop in store_children(t,obj) {
+        let kind = vue_key(t,prop)
+        if kind != "actions" && kind != "mutations" && kind != "modules" { continue }
+        let .Some(group) = vue_object(t,decls,t.field(prop,"value") ?? prop) else { continue }
+        for item in store_children(t,group) {
+            let name = vue_key(t,item)
+            if name.is_empty() { continue }
+            let value = t.field(item,"value") ?? item
+            if kind == "modules" {
+                if vue_object(t,decls,value) is .Some(child) {
+                    let ns = if vue_namespaced(t,child) { "$prefix$name/" } else { prefix.clone() }
+                    vue_members(t,decls,nodes,child,ns,index,m,file,depth+1,mut config)
+                } else if t.kind(value) == "identifier" || t.kind(value) == "shorthand_property_identifier" {
+                    let binding = store_binding(index,m,file,t.text(value))
+                    if binding.ends_with(":default") {
+                        config.modules.push(VueModule { binding, name: name.clone(), prefix: prefix.clone() })
+                    }
+                }
+                continue
+            }
+            let pos = t.range(value)
+            let ids: Vec<str> = []
+            for node in nodes {
+                if node.name == name && node.start_line == pos.start_row.to_u64()+1 &&
+                    node.start_column == pos.start_column.to_u64() && node.signature == .Some("= Vue store $kind") {
+                    ids.push(node.id.clone())
+                }
+            }
+            if ids.len() == 1 {
+                config.members.push(VueMember { key: "$prefix$name", collection: kind.clone(),
+                    id: ids[0].clone(), prefix: prefix.clone() })
+            }
+        }
+    }
+}
+
+priv fn vue_configs(t: bloodcodegraph.syntax.Tree, decls: Vec<bloodcodegraph.syntax.Node>, nodes: Vec<bloodcodegraph.model.Node>, index: bloodcodegraph.resolve.ScriptIndex,
+    m: bloodcodegraph.resolve.ScriptModule, file: str, mut stores: Vec<VueConfig>, mut modules: Map<str,VueConfig>)
+    needs { std.sys.Fs, bloodcodegraph.syntax.TreeSitter } {
+    for decl in decls {
+        let .Some(call) = t.field(decl,"value") else { continue }
+        if t.kind(call) != "call_expression" { continue }
+        let factory = store_binding(index,m,file,store_field(t,call,"function"))
+        if factory != "package:pinia:defineStore" && factory != "package:vuex:createStore" { continue }
+        let name = store_field(t,decl,"name")
+        if !store_stable(t,t.root(),name) { continue }
+        let .Some(args) = t.field(call,"arguments") else { continue }
+        for obj in store_children(t,args) {
+            if t.kind(obj) != "object" { continue }
+            let config = VueConfig { binding: "$file:$name", pinia: factory == "package:pinia:defineStore" }
+            vue_members(t,decls,nodes,obj,"",index,m,file,0,mut config)
+            stores.push(move config)
+            break
+        }
+    }
+    for stmt in store_children(t,t.root()) {
+        if t.kind(stmt) != "export_statement" || !t.text(stmt).starts_with("export default") { continue }
+        let .Some(value) = t.named_child(stmt,0) else { continue }
+        let .Some(obj) = vue_object(t,decls,value) else { continue }
+        let config = VueConfig { binding: "$file:default", pinia: false, namespaced: vue_namespaced(t,obj) }
+        vue_members(t,decls,nodes,obj,"",index,m,file,0,mut config)
+        modules.insert("$file:default",move config)
+    }
+}
+
+
+priv fn vue_instance(t: bloodcodegraph.syntax.Tree, scope: bloodcodegraph.syntax.Node, decls: Vec<bloodcodegraph.syntax.Node>, receiver: str) -> str needs { bloodcodegraph.syntax.TreeSitter } {
+    if store_param(t,scope,receiver) { return "" }
+    let candidates = store_find(t,scope,["variable_declarator"],false)
+    for d in decls { candidates.push(d) }
+    let factory = ""
+    for d in candidates {
+        if store_field(t,d,"name") != receiver { continue }
+        if !factory.is_empty() { return "" }
+        let .Some(call) = t.field(d,"value") else { return "" }
+        if t.kind(call) != "call_expression" { return "" }
+        factory = store_field(t,call,"function")
+    }
+    if factory.is_empty() || store_param(t,scope,factory) || store_local(t,scope,factory) { return "" }
+    factory
+}
+
+priv fn vue_context(t: bloodcodegraph.syntax.Tree, scope: bloodcodegraph.syntax.Node, method: str) -> bool needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(params) = t.field(scope,"parameters") else { return false }
+    for pattern in store_find(t,params,["object_pattern"],false) {
+        for field in store_children(t,pattern) {
+            if t.kind(field) == "shorthand_property_identifier_pattern" && t.text(field) == method { return true }
+        }
+        break
+    }
+    false
+}
+
+priv fn vue_sites(t: bloodcodegraph.syntax.Tree, decls: Vec<bloodcodegraph.syntax.Node>, nodes: Vec<bloodcodegraph.model.Node>, index: bloodcodegraph.resolve.ScriptIndex,
+    m: bloodcodegraph.resolve.ScriptModule, lines: SourceLines, mut sites: Vec<StoreSite>)
+    needs { std.sys.Fs, bloodcodegraph.syntax.TreeSitter } {
+    for call in store_find(t,t.root(),["call_expression"],false) {
+        let .Some(callee) = t.field(call,"function") else { continue }
+        let bare = t.kind(callee) == "identifier"
+        if !bare && t.kind(callee) != "member_expression" { continue }
+        let method = if bare { t.text(callee) } else { store_field(t,callee,"property") }
+        if bare && method != "commit" && method != "dispatch" { continue }
+        let scope = call
+        while t.parent(scope) is .Some(p) {
+            scope = p
+            if store_scope(t.kind(scope)) { break }
+        }
+        if !store_scope(t.kind(scope)) { continue }
+        let pos = t.range(call)
+        let line = pos.start_row.to_u64()+1
+        let .Some(source) = enclosing_fn(nodes,line) else { continue }
+        let binding = ""
+        if bare {
+            if !vue_context(t,scope,method) || !store_stable(t,scope,method) { continue }
+        } else {
+            let .Some(obj) = t.field(callee,"object") else { continue }
+            if t.kind(obj) != "identifier" { continue }
+            let receiver = t.text(obj)
+            if !store_stable(t,scope,receiver) { continue }
+            let factory = vue_instance(t,scope,decls,receiver)
+            if !factory.is_empty() {
+                let key = store_binding(index,m,lines.path,factory)
+                if !key.is_empty() {
+                    sites.push(StoreSite { source: source.id.clone(), at: lines.registration_at(pos), line,
+                        mechanism: "pinia-store", via: method.clone(), collection: "actions", binding: key.clone() })
+                }
+            }
+            if method != "dispatch" && method != "commit" { continue }
+            if store_param(t,scope,receiver) || store_local(t,scope,receiver) { continue }
+            binding = store_binding(index,m,lines.path,receiver)
+            if binding.is_empty() { continue }
+        }
+        let .Some(args) = t.field(call,"arguments") else { continue }
+        if bare && t.named_child_count(args) > 2 { continue }
+        let .Some(arg) = t.named_child(args,0) else { continue }
+        if t.kind(arg) != "string" { continue }
+        sites.push(StoreSite { source: source.id.clone(), at: lines.registration_at(pos), line,
+            mechanism: "vuex-dispatch", via: vue_text(t,arg), binding,
+            collection: if method == "commit" { "mutations" } else { "actions" } })
+    }
+}
+
+// Only traverse default modules reachable from a concrete store registration.
+priv fn vue_expand(config: VueConfig, modules: Map<str,VueConfig>, prefix: str, depth: u64,
+    mut members: Vec<VueMember>) {
+    if depth > 8 { return }
+    for item in config.members {
+        members.push(VueMember { key: "$prefix${item.key}", prefix: "$prefix${item.prefix}",
+            collection: item.collection.clone(), id: item.id.clone() })
+    }
+    for link in config.modules {
+        let .Some(child) = modules.get_cloned(link.binding) else { continue }
+        let ns = "$prefix${link.prefix}"
+        if child.namespaced { ns.push("${link.name}/") }
+        vue_expand(child,modules,ns,depth+1,mut members)
+    }
+}
+
+priv fn vue_emit(stores: Vec<VueConfig>, sites: Vec<StoreSite>) -> Vec<bloodcodegraph.model.Edge> {
+    let out: Vec<bloodcodegraph.model.Edge> = []
+    for site in sites {
+        let ids: Vec<str> = []
+        let via = ""
+        for config in stores {
+            if config.pinia != (site.mechanism == "pinia-store") { continue }
+            let keys: Vec<str> = []
+            if site.binding.is_empty() {
+                for action in config.members {
+                    if action.collection == "actions" && action.id == site.source {
+                        keys.push("${action.prefix}${site.via}")
+                    }
+                }
+            } else if site.binding == config.binding { keys.push(site.via.clone()) }
+            if keys.is_empty() { continue }
+            for item in config.members {
+                if item.collection == site.collection && keys.contains(item.key) && !ids.contains(item.id) {
+                    ids.push(item.id.clone())
+                    via = item.key.clone()
+                }
+            }
+        }
+        if ids.len() == 1 {
+            let resolved = site.clone()
+            resolved.via = via
+            store_edge(mut out,resolved,ids[0])
+        }
+    }
+    move out
+}
+
+pub fn vue_store_edges(mut ctx: bloodcodegraph.resolve.ResolutionContext) -> Vec<bloodcodegraph.model.Edge>
+    needs { std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { bloodcodegraph.db.SqlError } {
+    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return [] }
+    defer parser.close()
+    let index = bloodcodegraph.resolve.ScriptIndex.new(bloodcodegraph.resolve.load_module_maps(mut ctx)?)
+    let stores: Vec<VueConfig> = []
+    let modules = Map.new<str,VueConfig>()
+    let sites: Vec<StoreSite> = []
+    let lines = SourceLines.new()
+    let files = ctx.javascript_candidate_files()?
+    let candidates = Set.new<str>()
+    for file in files {
+        if ctx.read_file(file) is .Some(s) && (s.contains("pinia") || s.contains("vuex") || s.contains("namespaced")) {
+            candidates.insert(file.clone())
+        }
+    }
+    if candidates.is_empty() { return [] }
+    for file in files {
+        let m = index.read(mut ctx,file)
+        let relevant = candidates.contains(file)
+        if !relevant {
+            for imp in m.imports {
+                if index.path(file,imp.source) is .Some(path) && candidates.contains(path) { relevant = true; break }
+            }
+        }
+        if !relevant || !lines.load(mut ctx,file) { continue }
+        let nodes = ctx.get_nodes_in_file(file)?
+        if nodes.is_empty() { continue }
+        let t = parser.parse(nodes[0].language.key(),lines.source,0) catch { _ => continue }
+        defer t.close()
+        let decls = vue_declarations(t)
+        vue_configs(t,decls,nodes,index,m,file,mut stores,mut modules)
+        vue_sites(t,decls,nodes,index,m,lines,mut sites)
+    }
+    for i in 0..stores.len() {
+        if stores[i].modules.is_empty() { continue }
+        let members: Vec<VueMember> = []
+        vue_expand(stores[i],modules,"",0,mut members)
+        stores[i].members = move members
+    }
+    vue_emit(stores,sites)
+}
