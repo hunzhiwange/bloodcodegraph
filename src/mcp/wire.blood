@@ -1,0 +1,155 @@
+namespace bloodcodegraph.mcp
+
+@derive(Copy, std.Eq, std.Show)
+pub enum WireFormat { Newline, ContentLength }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum WireError { InvalidLength, TooLarge, InvalidHeader, TruncatedBody, InvalidMessage }
+
+/// Errors go to the caller, never directly to the protocol stream.
+@derive(std.Eq, std.Show)
+pub enum WireEvent {
+    Frame { wire: WireFormat, message: jsonrpc.Message },
+    Error { reason: WireError },
+}
+
+priv enum Phase { First, Headers, Body, DiscardLine }
+
+pub struct WireReader {
+    priv buffer: std.bytes.Bytes
+    priv phase: Phase = .First
+    priv length: Option<u64> = .None
+    priv limit: u64
+}
+
+pub fn WireReader.new() -> WireReader {
+    WireReader.with_limit(jsonrpc.DEFAULT_MAX_PAYLOAD_BYTES)
+}
+
+pub fn WireReader.with_limit(limit: u64) -> WireReader {
+    WireReader { buffer: std.bytes.Bytes.new(), limit }
+}
+
+priv fn WireReader.reset(mut r: WireReader) {
+    r.buffer.clear()
+    r.phase = .First
+    r.length = .None
+}
+
+priv fn problem(reason: WireError) -> Option<WireEvent> {
+    .Some(.Error { reason })
+}
+
+priv fn WireReader.decode(mut r: WireReader, wire: WireFormat) -> Option<WireEvent> {
+    let parsed = try jsonrpc.parse_message_bytes_with(r.buffer.view_of(), jsonrpc.Options { max_payload_bytes: r.limit })
+    r.reset()
+    let .Ok(message) = parsed else { return problem(.InvalidMessage) }
+    return .Some(.Frame { wire, message })
+}
+
+priv fn parse_length(value: str) -> Option<u64> {
+    let start: u64 = if value.starts_with("+") { 1 } else { 0 }
+    if start == value.len() { return .None }
+    for i in start..value.len() {
+        if !std.text.is_ascii_digit(value.byte(i)) { return .None }
+    }
+    return .Some(std.num.parse_u64(value[start..value.len()].clone()) ?? return .None)
+}
+
+priv fn WireReader.end_line(mut r: WireReader) -> Option<WireEvent> {
+    let line = r.buffer.to_str() ?? {
+        let header = r.phase is .Headers
+        r.reset()
+        if header { return problem(.InvalidHeader) }
+        return problem(.InvalidMessage)
+    }
+    let end = line.len()
+    while end > 0 && line.byte(end - 1) == '\r' { end -= 1 }
+    let prefix = "Content-Length:"
+    let n = prefix.len()
+    if end >= n && line.is_char_boundary(n) && std.text.eq_ignore_ascii_case(line[0..n].clone(), prefix) {
+        // As in the reference, the last length before the blank line wins.
+        r.length = parse_length(line[n..end].clone().trim())
+        r.phase = .Headers
+        r.buffer.clear()
+        return .None
+    }
+    if r.phase is .Headers {
+        r.buffer.clear()
+        if end != 0 { return .None }
+        let .Some(size) = r.length else { r.reset(); return problem(.InvalidLength) }
+        if size > r.limit { r.reset(); return problem(.TooLarge) }
+        if size == 0 { r.reset(); return problem(.InvalidMessage) }
+        r.phase = .Body
+        return .None
+    }
+    if line.trim().len() == 0 { r.buffer.clear(); return .None }
+    r.buffer.truncate(end)
+    return r.decode(.Newline)
+}
+
+/// Feed raw bytes so a split inside a UTF-8 sequence never requires lossy decoding.
+pub fn WireReader.push(mut r: WireReader, byte: u8) -> Option<WireEvent> {
+    if r.phase is .DiscardLine {
+        if byte == '\n' { r.reset() }
+        return .None
+    }
+    if r.phase is .Body {
+        r.buffer.push_byte(byte)
+        if r.length == .Some(r.buffer.len()) { return r.decode(.ContentLength) }
+        return .None
+    }
+    if byte == '\n' { return r.end_line() }
+    // Permit the CR of a CRLF delimiter after an exact-size payload.
+    if r.buffer.len() >= r.limit && !(byte == '\r' && r.buffer.len() == r.limit) {
+        r.reset()
+        r.phase = .DiscardLine
+        return problem(.TooLarge)
+    }
+    r.buffer.push_byte(byte)
+    return .None
+}
+
+pub fn WireReader.feed(mut r: WireReader, bytes: [u8]) -> Vec<WireEvent> {
+    let events: Vec<WireEvent> = []
+    for byte in bytes {
+        if r.push(byte) is .Some(event) { events.push(move event) }
+    }
+    return events
+}
+
+/// EOF accepts a final JSON line without LF. EOF while reading headers is
+/// clean shutdown in the reference, but a short read of a body is an error.
+pub fn WireReader.finish(mut r: WireReader) -> Option<WireEvent> {
+    let short = r.phase is .Body
+    let last: Option<WireEvent> = if r.phase is .First && r.buffer.len() > 0 { r.end_line() } else { .None }
+    r.reset()
+    if short { return problem(.TruncatedBody) }
+    return last
+}
+
+pub fn encode_wire(wire: WireFormat, message: jsonrpc.Message) -> str fails { jsonrpc.Error } {
+    let body = jsonrpc.encode_message(message)?
+    let size = body.len()
+    match wire {
+        .ContentLength => "Content-Length: $size\r\n\r\n$body",
+        .Newline => {
+            // Valid JSON strings already escape CR/LF. Only raw JSON whitespace remains.
+            let line = body.replace("\r", "").replace("\n", "")
+            "$line\n"
+        },
+    }
+}
+
+/// Notifications and responses never generate a reply.
+pub fn wire_result(wire: WireFormat, message: jsonrpc.Message, result: str) -> str fails { jsonrpc.Error } {
+    let .Request { request } = message else { return "" }
+    let response = jsonrpc.Response.ok_raw(request.id.clone(), result.clone())?
+    return encode_wire(wire, .Response { response })?
+}
+
+pub fn wire_error(wire: WireFormat, message: jsonrpc.Message, error: jsonrpc.RpcError) -> str fails { jsonrpc.Error } {
+    let .Request { request } = message else { return "" }
+    let response = jsonrpc.Response.err(request.id.clone(), error.clone())
+    return encode_wire(wire, .Response { response })?
+}

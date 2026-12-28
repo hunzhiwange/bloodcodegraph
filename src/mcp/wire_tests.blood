@@ -1,0 +1,133 @@
+namespace bloodcodegraph.mcp
+
+priv const CALL: str = r#"{"jsonrpc":"2.0","id":"中😀","method":"initialize","params":{"text":"你好😀"}}"#;
+
+test "bytewise and whole input preserve message, id and reply framing" {
+    let message = jsonrpc.parse_message(CALL)?
+    for format in [WireFormat.Newline, WireFormat.ContentLength] {
+        let frame = encode_wire(format, message)?
+        let body = jsonrpc.encode_message(message)?
+        let size = body.len()
+        if format == .ContentLength { assert frame == "Content-Length: $size\r\n\r\n$body" }
+        else { assert frame == "$body\n" }
+        let reader = WireReader.new()
+        let whole = reader.feed(frame)
+        assert whole.len() == 1
+        let split: Vec<WireEvent> = []
+        for i in 0..frame.len() {
+            if reader.push(frame.byte(i)) is .Some(event) { split.push(move event) }
+        }
+        assert split == whole
+        let .Frame { wire, message: decoded } = whole[0] else { assert false; return }
+        assert wire == format
+        assert decoded == message
+        let reply = wire_result(wire, decoded, r#"{"answer":"中文😀"}"#)?
+        let events = reader.feed(reply)
+        assert events.len() == 1
+        let .Frame { wire: kind, message: response } = events[0] else { assert false; return }
+        assert kind == format
+        let .Response { response: result } = response else { assert false; return }
+        assert result.id == jsonrpc.Id.str("中😀")
+        assert result == jsonrpc.Response.ok_raw(jsonrpc.Id.str("中😀"), r#"{"answer":"中文😀"}"#)?
+        assert reader.finish() is .None
+    }
+}
+
+test "blank lines, last length, extra headers and adjacent mixed frames" {
+    let reader = WireReader.new()
+    let note = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+    let size = note.len()
+    let numeric = r#"{"jsonrpc":"2.0","method":"tools/list","id":-7}"#
+    let events = reader.feed(" \t\r\n\ncOnTeNt-LeNgTh: bad\nOther: text\r\nContent-Length: $size \n\n$note$numeric\r\n$note\n")
+    assert events.len() == 3
+    let .Frame { wire, message } = events[1] else { assert false; return }
+    assert wire == .Newline
+    let .Request { request } = message else { assert false; return }
+    assert request.id == jsonrpc.Id.int(-7)
+    for i in [0u64, 2u64] {
+        let .Frame { wire: kind, message: notification } = events[i] else { assert false; return }
+        assert (kind == .ContentLength) == (i == 0)
+        assert notification is .Notification
+        assert wire_result(kind, notification, "null")? == ""
+    }
+    let reply = wire_result(wire, message, "[\n  1,\r\n  2\n]")?
+    let results = reader.feed(reply)
+    assert results.len() == 1
+    let .Frame { message: answer, .. } = results[0] else { assert false; return }
+    let .Response { response } = answer else { assert false; return }
+    assert response.id == jsonrpc.Id.int(-7)
+    assert response.decode_result<Vec<i64>>()? == [1i64, 2i64]
+}
+
+test "bad lengths are bounded and leave the following frame readable" {
+    let reader = WireReader.with_limit(128)
+    for value in ["-1", "1.2", "", "18446744073709551616", "5junk"] {
+        let events = reader.feed("Content-Length: $value\r\n\r\n$CALL\n")
+        assert events.len() == 2
+        assert events[0] == WireEvent.Error { reason: .InvalidLength }
+        assert events[1] is .Frame
+    }
+    assert reader.feed("Content-Length: 18446744073709551615\n\n") == [WireEvent.Error { reason: .TooLarge }]
+    assert reader.feed("Content-Length: 0\n\n") == [WireEvent.Error { reason: .InvalidMessage }]
+    let events = reader.feed("$CALL$CALL\n$CALL\n")
+    assert events.len() == 2
+    assert events[0] == WireEvent.Error { reason: .TooLarge }
+    assert events[1] is .Frame
+}
+
+test "EOF separates truncated bodies from clean shutdown and final lines" {
+    let reader = WireReader.new()
+    assert reader.finish() is .None
+    assert reader.feed("Content-Length: 100\r\n").len() == 0
+    assert reader.finish() is .None
+    assert reader.feed("Content-Length: 100\r\n\r\n$CALL").len() == 0
+    assert reader.finish() == .Some(WireEvent.Error { reason: .TruncatedBody })
+    assert reader.finish() is .None
+    assert reader.feed(CALL).len() == 0
+    assert reader.finish() == .Some(WireEvent.Frame { wire: .Newline, message: jsonrpc.parse_message(CALL)? })
+    assert reader.finish() is .None
+}
+
+test "malformed payloads consume only the broken frames" {
+    let reader = WireReader.new()
+    let events = reader.feed("bad\nContent-Length: 2\n\n{}$CALL\n")
+    assert events.len() == 3
+    assert events[0] == WireEvent.Error { reason: .InvalidMessage }
+    assert events[1] == WireEvent.Error { reason: .InvalidMessage }
+    assert events[2] is .Frame
+    assert reader.feed("Content-Length: 1\n\n").len() == 0
+    assert reader.push(255u8) == .Some(WireEvent.Error { reason: .InvalidMessage })
+    assert reader.feed("Content-Length: 1\n").len() == 0
+    assert reader.push(255u8) is .None
+    assert reader.push('\n') == .Some(WireEvent.Error { reason: .InvalidHeader })
+}
+
+test "payload limit excludes CRLF and error replies preserve request ids" {
+    let reader = WireReader.with_limit(CALL.len())
+    let frames = reader.feed("$CALL\r\nContent-Length: ${CALL.len()}\r\n\r\n$CALL")
+    assert frames.len() == 2
+    for event in frames {
+        let .Frame { wire, message } = event else { assert false; return }
+        let output = wire_error(wire, message, jsonrpc.RpcError.method_not_found())?
+        let decoder = WireReader.new()
+        let replies = decoder.feed(output)
+        assert replies.len() == 1
+        let .Frame { wire: kind, message: reply } = replies[0] else { assert false; return }
+        assert wire == kind
+        let .Response { response } = reply else { assert false; return }
+        assert response == jsonrpc.Response.err(jsonrpc.Id.str("中😀"), jsonrpc.RpcError.method_not_found())
+        assert wire_error(kind, reply, jsonrpc.RpcError.invalid_request())? == ""
+    }
+}
+
+test "invalid UTF-8 inside a length-framed string cannot corrupt the next frame" {
+    let reader = WireReader.new()
+    let prefix = r#"{"jsonrpc":"2.0","method":""#
+    let size = prefix.len() + 3
+    assert reader.feed("Content-Length: $size\r\n\r\n$prefix").len() == 0
+    assert reader.push(255u8) is .None
+    let events = reader.feed("\"}$CALL\n")
+    assert events.len() == 2
+    assert events[0] == WireEvent.Error { reason: .InvalidMessage }
+    assert events[1] is .Frame
+}
