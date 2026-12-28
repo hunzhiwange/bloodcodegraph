@@ -1,0 +1,173 @@
+namespace bloodcodegraph.project
+
+priv fn fixture_git(root: str, args: Vec<str>) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let cmd = project_git_command(root)?
+    for arg in ["-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+        "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false"] { std.sys.arg(mut cmd, arg) }
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    let out = std.sys.Process.run_status(cmd)?
+    if !(out.status is .Code { code: 0 }) { fail std.sys.io(.Invalid, out.stderr) }
+}
+
+test "plain walk scopes nested rules and excludes defaults and external links" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = "${tmp.path()}/plain"
+        for dir in ["src", "target", "bazel-bin", ".bloodcodegraph-old"] {
+            std.sys.Fs.make_dir_all("$root/$dir")?
+            std.sys.write_text("$root/$dir/drop.ts", "")?
+        }
+        std.sys.write_text("$root/.gitignore", "*.py\n")?
+        std.sys.write_text("$root/src/.gitignore", "*.ts\n!keep.ts\n")?
+        std.sys.write_text("$root/src/keep.ts", "")?
+        std.sys.write_text("$root/src/hide.py", "")?
+        std.sys.write_text("$root/drop.ts", "")?
+        std.sys.write_text("${tmp.path()}/outside.ts", "")?
+        std.sys.Fs.symlink("${tmp.path()}/outside.ts", "$root/link.ts")?
+        let listing = try_scan_directory(root)?
+        assert !listing.git
+        assert std.text.join(listing.files, "|") == "drop.ts|src/keep.ts"
+        std.sys.write_text("$root/src/.gitignore", "keep.ts\n")?
+        assert std.text.join(try_scan_directory(root)?.files, "|") == "drop.ts|src/drop.ts"
+    }
+}
+
+test "git empty listing stays empty and tracked paths survive rule changes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = "${tmp.path()}/repo with spaces"
+        std.sys.Fs.make_dir_all(root)?
+        fixture_git(root, ["init", "-q"])?
+        std.sys.write_text("$root/.git/info/exclude", "hidden.ts\n")?
+        std.sys.write_text("$root/hidden.ts", "")?
+        let empty = try_scan_directory(root)?
+        assert empty.git && empty.files.is_empty()
+        std.sys.write_text("$root/-a b.ts", "")?
+        std.sys.write_text("$root/deleted.ts", "")?
+        fixture_git(root, ["add", "--", "-a b.ts", "deleted.ts"])?
+        std.sys.Fs.remove("$root/deleted.ts")?
+        std.sys.write_text("$root/.gitignore", "*.ts\n!z*.ts\n")?
+        std.sys.write_text("$root/z\tline\n2.ts", "")?
+        assert std.text.join(try_scan_directory(root)?.files, "|") == "-a b.ts|z\tline\n2.ts"
+        std.sys.write_text("$root/.gitignore", "*.ts\n")?
+        assert std.text.join(try_scan_directory(root)?.files, "|") == "-a b.ts"
+    }
+}
+
+test "gitlinks exclude descendants while ignored embedded repositories own their rules" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = "${tmp.path()}/main"
+        let lib = "${tmp.path()}/lib"
+        let inner = "$root/libs/library"
+        for dir in [root.clone(), lib.clone(), inner.clone()] {
+            std.sys.Fs.make_dir_all(dir)?
+            fixture_git(dir, ["init", "-q"])?
+            std.sys.write_text("$dir/app.ts", "")?
+        }
+        fixture_git(lib, ["add", "app.ts"])?
+        fixture_git(lib, ["commit", "-qm", "fixture"])?
+        fixture_git(root, ["-c", "protocol.file.allow=always", "submodule", "add", "-q", lib.clone(), "libs/lib"])?
+        std.sys.write_text("$root/libs/lib/new.ts", "")?
+        std.sys.write_text("$root/.gitignore", "libs/\n")?
+        std.sys.write_text("$inner/.gitignore", "hide.ts\n")?
+        std.sys.write_text("$inner/hide.ts", "")?
+        assert std.text.join(try_scan_directory(root)?.files, "|") == "app.ts|libs/library/app.ts"
+        assert std.text.join(try_scan_directory("$root/libs/lib")?.files, "|") == "app.ts|new.ts"
+    }
+}
+
+test "failed git listing or invalid directory cannot produce a snapshot" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        fixture_git(root, ["init", "-q"])?
+        std.sys.write_text("$root/app.ts", "")?
+        std.sys.write_text("$root/.git/index", "invalid")?
+        assert scan_failure(root).contains("git ls-files failed")
+        assert !scan_failure("$root/app.ts").is_empty()
+        assert !scan_failure("$root/missing").is_empty()
+    }
+}
+
+test "git file roots are distinct and ordinary index directories do not warn" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        let child = "$root/child"
+        std.sys.Fs.make_dir_all("$child/src")?
+        fixture_git(root, ["init", "-q"])?
+        fixture_git(child, ["init", "-q", "--separate-git-dir=$root/.git/other"])?
+        std.sys.write_text("$child/src/main.ts", "")?
+        assert std.text.join(try_scan_directory(child)?.files, "|") == "src/main.ts"
+        assert try_scan_directory(root)?.files.is_empty()
+        assert detect_worktree_index_mismatch("$child/src", child).is_none()
+        assert detect_worktree_index_mismatch(child, "$child/src").is_none()
+        let .Some(m) = detect_worktree_index_mismatch(child, root) else { assert false; return }
+        assert m.worktree_root == child && m.index_root == root
+        assert worktree_mismatch_warning(m).contains("bloodcodegraph init -i")
+        assert !worktree_mismatch_notice(m).contains("\n")
+    }
+}
+
+priv fn scan_failure(root: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let _ = try_scan_directory(root) catch { std.sys.IoError { path, .. } => return path.clone() }
+    ""
+}
+
+test "a directly ignored deep repository remains independent beyond the shallow search" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let dir = "$root/a/b/c/d/e/deep"
+        std.sys.Fs.make_dir_all(dir)?
+        fixture_git(root, ["init", "-q"])?
+        fixture_git(dir, ["init", "-q"])?
+        std.sys.write_text("$root/.gitignore", "a/b/c/d/e/deep/\n")?
+        std.sys.write_text("$dir/main.ts", "")?
+        assert std.text.join(try_scan_directory(root)?.files, "|") == "a/b/c/d/e/deep/main.ts"
+    }
+}
+
+test "an embedded git directory becomes excluded when the parent records a gitlink" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let dir = "$root/child repo"
+        std.sys.Fs.make_dir_all(dir)?
+        fixture_git(root, ["init", "-q"])?
+        fixture_git(dir, ["init", "-q"])?
+        std.sys.write_text("$dir/main.ts", "")?
+        fixture_git(dir, ["add", "main.ts"])?
+        fixture_git(dir, ["commit", "-qm", "fixture"])?
+        assert std.text.join(try_scan_directory(root)?.files, "|") == "child repo/main.ts"
+        fixture_git(root, ["add", "--", "child repo"])?
+        assert try_scan_directory(root)?.files.is_empty()
+    }
+}
+
+test "unreadable subtree fails the entire plain scan" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("$root/locked")?
+        std.sys.write_text("$root/visible.ts", "")?
+        std.sys.write_text("$root/locked/hidden.ts", "")?
+        if std.os.windows() { return }
+        let lock = std.sys.argv_command(["/bin/chmod", "000", "$root/locked"])
+        let unlock = std.sys.argv_command(["/bin/chmod", "700", "$root/locked"])
+        let _ = std.sys.Process.run(lock)?
+        let failure = scan_failure(root)
+        let _ = std.sys.Process.run(unlock)?
+        assert failure.contains("locked")
+        assert std.text.join(try_scan_directory(root)?.files, "|") == "locked/hidden.ts|visible.ts"
+    }
+}

@@ -1,0 +1,50 @@
+namespace bloodcodegraph.project
+
+pub struct WorktreeIndexMismatch {
+    pub worktree_root: str
+    pub index_root: str
+}
+
+pub fn project_git_command(root: str) -> std.sys.Command needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let .Some(git) = std.sys.which("git", .BinaryOnly) else { fail std.sys.io(.NotFound, "git") }
+    let cmd = std.sys.command(git)
+    cmd.cwd = root.clone()
+    cmd
+}
+
+pub fn run_project_git(root: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    if args.is_empty() { fail std.sys.io(.Invalid, "missing git command") }
+    let cmd = project_git_command(root)?
+    for arg in ["--no-optional-locks", "-c", "core.fsmonitor=false"] { std.sys.arg(mut cmd, arg) }
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    let out = std.sys.Process.run_status(cmd)?
+    // Git can warn about an unreadable subtree and still exit successfully.
+    if !(out.status is .Code { code: 0 }) || !out.stderr.is_empty() {
+        fail std.sys.io(.Invalid, "git ${args[0]} failed in $root: ${out.stderr}")
+    }
+    out.stdout.clone()
+}
+
+pub fn git_worktree_root(dir: str) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let out = run_project_git(dir, ["rev-parse", "--show-toplevel"]) ?? ""
+    if out.is_empty() { return .None }
+    let path = if out.ends_with("\n") { out[0..out.len()-1].clone() } else { out.clone() }
+    if path.is_empty() { return .None }
+    .Some(std.path.resolve(path) catch { std.sys.IoError { .. } => return .None })
+}
+
+pub fn detect_worktree_index_mismatch(start: str, index: str) -> Option<WorktreeIndexMismatch>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let .Some(root) = git_worktree_root(start) else { return .None }
+    let real = std.path.resolve(index) catch { std.sys.IoError { .. } => return .None }
+    if real == root || git_worktree_root(real) != .Some(real.clone()) { return .None }
+    .Some(WorktreeIndexMismatch { worktree_root: root.clone(), index_root: real })
+}
+
+pub fn worktree_mismatch_warning(m: WorktreeIndexMismatch) -> str {
+    "This BloodCodeGraph index belongs to a different git working tree.\n  Running in: ${m.worktree_root}\n  Index from: ${m.index_root}\nResults reflect that tree's code. Run \"bloodcodegraph init -i\" in this worktree for a worktree-local index."
+}
+
+pub fn worktree_mismatch_notice(m: WorktreeIndexMismatch) -> str {
+    "⚠ BloodCodeGraph results below come from a different git worktree (${m.index_root}) and may omit changes in ${m.worktree_root}. Run \"bloodcodegraph init -i\" here for a worktree-local index."
+}

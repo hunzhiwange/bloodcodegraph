@@ -1,0 +1,49 @@
+namespace bloodcodegraph.project
+
+pub fn default_ignore_dir(name: str) -> bool {
+    match name {
+        "node_modules" | "bower_components" | "jspm_packages" | "web_modules" | ".git" => true
+        ".yarn" | ".pnpm-store" | ".next" | ".nuxt" | ".svelte-kit" => true
+        ".turbo" | ".vite" | ".parcel-cache" | ".angular" | ".docusaurus" => true
+        "storybook-static" | ".vinxi" | ".nitro" | "out-tsc" | ".vercel" => true
+        ".netlify" | ".wrangler" | "dist" | "build" | "out" => true
+        ".output" | "coverage" | ".nyc_output" | "__pycache__" | "__pypackages__" => true
+        ".venv" | "venv" | ".pixi" | ".pdm-build" | ".mypy_cache" => true
+        ".pytest_cache" | ".ruff_cache" | ".tox" | ".nox" | ".hypothesis" => true
+        ".ipynb_checkpoints" | ".eggs" | "target" | ".gradle" | "obj" => true
+        "vendor" | ".build" | "Pods" | "Carthage" | "DerivedData" => true
+        ".swiftpm" | ".dart_tool" | ".pub-cache" | ".cxx" | ".externalNativeBuild" => true
+        "vcpkg_installed" | ".bloop" | ".metals" | "lua_modules" | ".luarocks" => true
+        "__history" | "__recovery" | ".cache" => true
+        _ => false
+    }
+}
+
+pub fn in_submodule(roots: Vec<str>, path: str) -> bool {
+    for root in roots {
+        if path == root || path.starts_with("$root/") { return true }
+    }
+    false
+}
+
+pub fn scan_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let info = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .None }
+            fail std.sys.io(kind, path)
+        }
+    }
+    .Some(info)
+}
+
+pub fn add_ignore_rules(mut rules: walk.Ignore, dir: str, prefix: str)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$dir/.gitignore"
+    if scan_stat(path)? is .Some(info) && info.kind == .File {
+        let content = std.sys.Fs.read_text(path) catch {
+            std.Malformed { .. } => fail std.sys.io(.Invalid, path)
+            std.sys.IoError { kind, .. } => fail std.sys.io(kind, path)
+        }
+        rules.add(prefix, content)
+    }
+}
