@@ -1,0 +1,218 @@
+namespace bloodcodegraph.extract
+
+pub fn extract_terraform(path: str, source: str) -> bloodcodegraph.model.ExtractionResult
+    needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    // The walker visits nodes in source order. Within a providers map only
+    // object values identify configurations, never the module's local keys.
+    let providers_end: u32 = 0
+    extract_with_hook(path, source, .Terraform, LanguageExtractor {}) { ctx, tree, node, kind =>
+        if ctx.owner() == 0 {
+            match kind {
+                "config_file" | "body" => .Children,
+                "block" => if tf_root_block(tree, node) { tf_block(mut ctx, tree, node) } else { .Skip },
+                "attribute" => {
+                    // Only a valid locals block descends without opening a scope.
+                    let .Some(body) = tree.parent(node) else { return .Skip }
+                    let .Some(block) = tree.parent(body) else { return .Skip }
+                    if tree.kind(block) != "block" { return .Skip }
+                    let .Some(id) = tf_child(tree, node, "identifier") else { return .Skip }
+                    let name = tree.text(id)
+                    tf_declare(mut ctx, tree, node, .Constant, name, "local.$name", "local.$name", false)
+                },
+                _ => .Skip
+            }
+        } else {
+            if kind == "attribute" && tf_direct_attribute(tree, node) {
+                return tf_attribute(mut ctx, tree, node, mut providers_end)
+            }
+            if kind == "object_elem" && tree.range(node).start_byte < providers_end {
+                if tree.field(node, "val") is .Some(value) { tf_provider(mut ctx, tree, value) }
+                return .Skip
+            }
+            if kind == "variable_expr" { tf_traversal(mut ctx, tree, node) }
+            .Children
+        }
+    }
+}
+
+priv fn tf_root_block(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    -> bool needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(body) = tree.parent(node) else { return false }
+    let .Some(root) = tree.parent(body) else { return false }
+    tree.kind(body) == "body" && tree.kind(root) == "config_file"
+}
+
+priv fn tf_direct_attribute(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    -> bool needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(body) = tree.parent(node) else { return false }
+    let .Some(block) = tree.parent(body) else { return false }
+    tree.kind(body) == "body" && tree.kind(block) == "block" && tf_root_block(tree, block)
+}
+
+priv fn tf_child(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node, kind: str)
+    -> Option<bloodcodegraph.syntax.Node> needs { bloodcodegraph.syntax.TreeSitter } {
+    for i in 0..tree.named_child_count(node) {
+        if tree.named_child(node, i) is .Some(child) && tree.kind(child) == kind { return .Some(child) }
+    }
+    .None
+}
+
+priv fn tf_declare(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node, kind: bloodcodegraph.model.NodeKind, name: str,
+    address: str, signature: str, exported: bool) -> Visit needs { bloodcodegraph.syntax.TreeSitter } {
+    let extra = NodeExtra { qualified_name: .Some(address.clone()), signature: .Some(signature.clone()), exported }
+    let .Some(index) = ctx.create_node(tree, node, kind, name, extra) else { return .Skip }
+    ctx.push_scope(index)
+    .Children
+}
+
+priv fn tf_block(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    -> Visit needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(head) = tree.named_child(node, 0) else { return .Skip }
+    if tree.kind(head) != "identifier" { return .Skip }
+    let key = tree.text(head)
+    let labels: Vec<str> = []
+    let signature = key.clone()
+    for i in 1..tree.named_child_count(node) {
+        let .Some(child) = tree.named_child(node, i) else { break }
+        let label = child
+        if tree.kind(child) == "string_lit" {
+            let .Some(value) = tf_child(tree, child, "template_literal") else { return .Skip }
+            label = value
+        } else if tree.kind(child) != "identifier" { break }
+        let value = tree.text(label)
+        if value.is_empty() { return .Skip }
+        signature.push(" \"$value\"")
+        labels.push(value)
+    }
+    if key == "locals" && labels.is_empty() { return .Children }
+    if (key == "resource" || key == "data") && labels.len() == 2 {
+        let name = "${labels[0]}.${labels[1]}"
+        let address = if key == "data" { "data.$name" } else { name.clone() }
+        return tf_declare(mut ctx, tree, node, .Class, name, address, signature, false)
+    }
+    if labels.len() != 1 { return .Skip }
+    let name = labels[0]
+    match key {
+        "module" => tf_declare(mut ctx, tree, node, .Module, name, "module.$name", signature, false),
+        "variable" => tf_declare(mut ctx, tree, node, .Variable, name, "var.$name", signature, true),
+        "output" => tf_declare(mut ctx, tree, node, .Variable, name, "output.$name", signature, true),
+        "provider" => {
+            let .Some(address) = tf_provider_address(tree, node, name) else { return .Skip }
+            tf_declare(mut ctx, tree, node, .Namespace, name, address, signature, false)
+        },
+        _ => .Skip
+    }
+}
+
+priv fn tf_provider_address(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node, name: str)
+    -> Option<str> needs { bloodcodegraph.syntax.TreeSitter } {
+    if tf_child(tree, node, "body") is .Some(body) {
+        for i in 0..tree.named_child_count(body) {
+            let .Some(attr) = tree.named_child(body, i) else { continue }
+            if tree.kind(attr) != "attribute" { continue }
+            let .Some(key) = tree.named_child(attr, 0) else { continue }
+            if tree.text(key) != "alias" { continue }
+            let .Some(expr) = tf_child(tree, attr, "expression") else { return .None }
+            let alias = std.json.decode<str>(tree.text(expr).trim()) catch { _ => return .None }
+            if alias.is_empty() || alias.contains(r#"${"#) || alias.contains("%{") { return .None }
+            return .Some("provider.$name.$alias")
+        }
+    }
+    .Some("provider.$name")
+}
+
+priv fn tf_attribute(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node, mut providers_end: u32) -> Visit needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(id) = tf_child(tree, node, "identifier") else { return .Children }
+    let key = tree.text(id)
+    let owner = ctx.owner()
+    let kind = ctx.result.nodes[owner].kind
+    if kind == .Class && key == "provider" {
+        if tf_child(tree, node, "expression") is .Some(expr) { tf_provider(mut ctx, tree, expr) }
+        return .Skip
+    }
+    if kind != .Module { return .Children }
+    let address = ctx.result.nodes[owner].qualified_name.clone()
+    match key {
+        "source" => {
+            if tf_source(tree, node) is .Some(path) {
+                ctx.pending(tree, node, "$address:file:$path", .Imports)
+            }
+        },
+        "providers" => { providers_end = tree.range(node).end_byte },
+        "version" | "count" | "for_each" | "depends_on" => (),
+        _ => ctx.pending(tree, node, "$address:var.$key", .References)
+    }
+    .Children
+}
+
+priv fn tf_source(tree: bloodcodegraph.syntax.Tree, attr: bloodcodegraph.syntax.Node)
+    -> Option<str> needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(expr) = tf_child(tree, attr, "expression") else { return .None }
+    if tree.named_child_count(expr) != 1 { return .None }
+    let .Some(literal) = tf_child(tree, expr, "literal_value") else { return .None }
+    if tree.named_child_count(literal) != 1 { return .None }
+    let .Some(string) = tf_child(tree, literal, "string_lit") else { return .None }
+    let path = tree.text(string)
+    while path.starts_with("\"") { path = path[1..path.len()].clone() }
+    while path.ends_with("\"") { path = path[0..path.len() - 1].clone() }
+    if !path.starts_with("./") && !path.starts_with("../") { return .None }
+    if path.contains(r#"${"#) || path.contains("%{") { return .None }
+    .Some(path)
+}
+
+priv fn tf_provider(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree, expr: bloodcodegraph.syntax.Node)
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    let count = tree.named_child_count(expr)
+    if count != 1 && count != 2 { return }
+    let .Some(head) = tree.named_child(expr, 0) else { return }
+    if tree.kind(head) != "variable_expr" { return }
+    let .Some(id) = tree.named_child(head, 0) else { return }
+    let name = tree.text(id)
+    if count == 2 {
+        let .Some(attr) = tree.named_child(expr, 1) else { return }
+        if tree.kind(attr) != "get_attr" { return }
+        let .Some(alias) = tree.named_child(attr, 0) else { return }
+        name.push(".${tree.text(alias)}")
+    }
+    ctx.pending(tree, expr, "provider.$name", .References)
+}
+
+// HCL represents traversal steps as siblings. Indices are transparent here
+// and the walker still visits any references inside the index expression.
+priv fn tf_traversal(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(id) = tree.named_child(node, 0) else { return }
+    let head = tree.text(id)
+    match head {
+        "each" | "count" | "self" | "path" | "terraform" | "null" | "true" | "false" => return,
+        _ => ()
+    }
+    let parts: Vec<str> = []
+    let cursor = node
+    while tree.next_named_sibling(cursor) is .Some(step) {
+        cursor = step
+        match tree.kind(step) {
+            "get_attr" => {
+                if tree.named_child(step, 0) is .Some(part) { parts.push(tree.text(part)) }
+                if parts.len() == 3 { break }
+            },
+            "index" | "new_index" | "legacy_index" | "splat" | "attr_splat" | "full_splat" => (),
+            _ => break
+        }
+    }
+    if parts.is_empty() { return }
+    let address = "$head.${parts[0]}"
+    if head == "data" {
+        if parts.len() < 2 { return }
+        address.push(".${parts[1]}")
+    }
+    ctx.pending(tree, node, address, .References)
+    if head == "module" && parts.len() >= 2 {
+        ctx.pending(tree, node, "$address:output.${parts[1]}", .References)
+        if parts.len() == 3 && parts[1] == "outputs" {
+            ctx.pending(tree, node, "$address:remote-output.${parts[2]}", .References)
+        }
+    }
+}

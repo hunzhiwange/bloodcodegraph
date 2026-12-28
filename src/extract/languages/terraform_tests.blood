@@ -1,0 +1,126 @@
+namespace bloodcodegraph.extract
+
+priv fn tf_sample(source: str, addresses: Vec<str>, refs: u64)
+    -> bloodcodegraph.model.ExtractionResult needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    let r = extract_terraform("main.tf", source)
+    let again = extract_terraform("main.tf", source)
+    r.duration_ms = 0
+    again.duration_ms = 0
+    assert std.json.encode(r) == std.json.encode(again)
+    assert r.errors.is_empty() && r.nodes[0].kind == .File
+    assert r.nodes.len() == addresses.len() + 1 && r.edges.len() == addresses.len()
+    for i in 0..addresses.len() {
+        let n = r.nodes[i + 1]
+        assert n.language == .Terraform && n.qualified_name == addresses[i]
+        assert n.signature is .Some(sig) && !sig.is_empty()
+        assert r.edges[i].kind == .Contains && r.edges[i].source == r.nodes[0].id
+        assert r.edges[i].target == n.id
+    }
+    assert r.unresolved_references.len() == refs
+    r
+}
+
+test "Terraform root labels and local attributes own nested traversals" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = tf_sample(r#"resource "aws_bucket" "main" {
+ tags { value = var.region }
+}
+resource aws_bucket other {}
+resource aws_image main {}
+data "aws_image" "latest" {}
+variable "region" {}
+output "address" { value = data.aws_image.latest.id }
+locals {
+ name = "你好"
+ values = [for item in aws_bucket.main.items : item]
+}
+"#, ["aws_bucket.main", "aws_bucket.other", "aws_image.main", "data.aws_image.latest",
+            "var.region", "output.address", "local.name", "local.values"], 3)
+        let n = r.nodes[1]
+        assert n.name == "aws_bucket.main" && n.kind == .Class && n.is_exported == .Some(false)
+        assert n.start_line == 1 && n.end_line == 3 && n.start_column == 0 && n.end_column == 1
+        assert r.nodes[2].signature == .Some("resource \"aws_bucket\" \"other\"")
+        assert r.nodes[4].kind == .Class && r.nodes[4].name == "aws_image.latest"
+        for i in 5..7 { assert r.nodes[i].kind == .Variable && r.nodes[i].is_exported == .Some(true) }
+        assert r.nodes[7].kind == .Constant && r.nodes[7].signature == .Some("local.name")
+        assert r.nodes[7].start_line == 10 && r.nodes[7].end_column == 16
+        expect_ref(r, 1, .References, "var.region", 2, 16)
+        expect_ref(r, 6, .References, "data.aws_image.latest", 8, 27)
+        expect_ref(r, 8, .References, "aws_bucket.main", 11, 23)
+    }
+}
+
+test "Terraform module wiring and remote output hints preserve owners" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = tf_sample(r#"provider "aws" { alias = "west" }
+module "net" {
+ source = "../net"
+ providers = { aws = aws.west }
+ region = var.region
+ count = 1
+}
+resource "aws_bucket" "b" { provider = aws }
+locals {
+ id = module.net[0].outputs.id
+ v = data.terraform_remote_state.core.outputs.v
+}
+"#, ["provider.aws.west", "module.net", "aws_bucket.b", "local.id", "local.v"], 9)
+        assert r.nodes[1].kind == .Namespace && r.nodes[1].name == "aws"
+        assert r.nodes[2].kind == .Module && r.nodes[2].name == "net"
+        expect_ref(r, 2, .Imports, "module.net:file:../net", 3, 1)
+        expect_ref(r, 2, .References, "provider.aws.west", 4, 21)
+        expect_ref(r, 2, .References, "module.net:var.region", 5, 1)
+        expect_ref(r, 2, .References, "var.region", 5, 10)
+        expect_ref(r, 3, .References, "provider.aws", 8, 39)
+        expect_ref(r, 4, .References, "module.net", 10, 6)
+        expect_ref(r, 4, .References, "module.net:output.outputs", 10, 6)
+        expect_ref(r, 4, .References, "module.net:remote-output.id", 10, 6)
+        expect_ref(r, 5, .References, "data.terraform_remote_state.core", 11, 5)
+    }
+}
+
+test "Terraform rejects malformed labels and avoids synthetic dependencies" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        tf_sample("", [], 0)
+        tf_sample(r#"region = var.ignore
+resource "" "bad" {}
+resource "one" {}
+module "a" "extra" {}
+locals "bad" { key = var.ignore }
+unknown { resource "fake" "nested" {} }
+provider "aws" { alias = var.dynamic }
+"#, [], 0)
+        let r = tf_sample(r#"module "dynamic" {
+ source = "./${var.folder}"
+ version = "var.fake"
+ depends_on = [each.key, count.index, self.id, path.root, terraform.workspace]
+ providers = { aws = aws.bad.extra }
+}
+module "remote" { source = "registry/team/vpc" }
+resource "a" "b" { provider = aws[0] } # var.fake
+"#, ["module.dynamic", "module.remote", "a.b"], 1)
+        expect_ref(r, 1, .References, "var.folder", 2, 15)
+    }
+}
+
+test "Terraform provider maps stop at their boundary and indices keep their references" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        tf_sample("resource \"broken\" { x = ", [], 0)
+        let r = tf_sample(r#"provider "aws" {}
+module "app" {
+ source = "./app"
+ providers = { aws = aws }
+ options = { id = aws_instance.web[var.slot].id }
+ for_each = local.hosts
+}
+output "message" { value = "你好🌍" }
+"#, ["provider.aws", "module.app", "output.message"], 6)
+        assert r.nodes[3].end_column == 41
+        expect_ref(r, 2, .Imports, "module.app:file:./app", 3, 1)
+        expect_ref(r, 2, .References, "provider.aws", 4, 21)
+        expect_ref(r, 2, .References, "module.app:var.options", 5, 1)
+        expect_ref(r, 2, .References, "aws_instance.web", 5, 18)
+        expect_ref(r, 2, .References, "var.slot", 5, 35)
+        expect_ref(r, 2, .References, "local.hosts", 6, 12)
+    }
+}
