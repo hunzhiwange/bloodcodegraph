@@ -1,0 +1,466 @@
+namespace bloodcodegraph.dispatch
+
+// Only owned names and positions survive the per-file syntax tree.
+priv struct BusSite {
+    source: str, event: str, single: bool, line: u64, column: u64, at: Option<Registration>
+}
+priv struct BusMap { event: str, listener: str }
+priv struct BusRegistry {
+    listeners: Map<str, Vec<str>> = Map.new()
+    handles: Map<str, Vec<str>> = Map.new()
+    mappings: Vec<BusMap> = []
+}
+
+priv fn bus_add(mut table: Map<str, Vec<str>>, name: str, id: str) {
+    if name.is_empty() { return }
+    let ids = table.remove(name).unwrap_or([])
+    if !ids.contains(id) { ids.push(id.clone()) }
+    table.insert(name.clone(), move ids)
+}
+
+priv fn bus_scope(root: str, file: str, lang: bloodcodegraph.model.Language) -> str needs { std.sys.Fs } {
+    let dir = std.path.parent(file) ?? ""
+    let project: Option<str> = .None
+    loop {
+        let base = std.path.join(root, dir)
+        if lang == .CSharp {
+            if (try std.sys.Fs.list(base)) is .Ok(entries) {
+                for entry in entries {
+                    if entry.name.ends_with(".sln") || entry.name.ends_with(".slnx") { return dir }
+                    if project.is_none() && entry.name.ends_with(".csproj") { project = .Some(dir.clone()) }
+                }
+            }
+        } else {
+            let markers: Vec<str> = if lang == .Php { ["composer.json"] }
+                else { ["pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"] }
+            for marker in markers {
+                if (try std.sys.Fs.stat("$base/$marker")) is .Ok(info) && info.kind == .File { return dir }
+            }
+        }
+        if dir.is_empty() || dir == "." { break }
+        dir = std.path.parent(dir) ?? ""
+    }
+    if project is .Some(path) { return path.clone() }
+    if file.contains("/") { return file.split("/")[0].clone() }
+    ""
+}
+
+priv fn bus_children(t: bloodcodegraph.syntax.Tree, n: bloodcodegraph.syntax.Node, kind: str) -> Vec<bloodcodegraph.syntax.Node> needs { bloodcodegraph.syntax.TreeSitter } {
+    let out: Vec<bloodcodegraph.syntax.Node> = []
+    for i in 0..t.named_child_count(n) {
+        if t.named_child(n, i) is .Some(c) && (kind.is_empty() || t.kind(c) == kind) { out.push(c) }
+    }
+    move out
+}
+
+priv fn bus_child(t: bloodcodegraph.syntax.Tree, n: bloodcodegraph.syntax.Node, kind: str) -> Option<bloodcodegraph.syntax.Node> needs { bloodcodegraph.syntax.TreeSitter } {
+    for i in 0..t.named_child_count(n) {
+        if t.named_child(n, i) is .Some(c) && t.kind(c) == kind { return .Some(c) }
+    }
+    .None
+}
+
+priv fn bus_field(t: bloodcodegraph.syntax.Tree, n: bloodcodegraph.syntax.Node, key: str) -> str needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(c) = t.field(n, key) else { return "" }
+    t.text(c)
+}
+
+priv fn bus_type(t: bloodcodegraph.syntax.Tree, n: bloodcodegraph.syntax.Node) -> str needs { bloodcodegraph.syntax.TreeSitter } {
+    match t.kind(n) {
+        "qualified_name" | "identifier" | "alias_qualified_name" | "type_identifier" | "scoped_type_identifier" =>
+            std.text.join(std.text.split_whitespace(t.text(n)), ""),
+        _ => ""
+    }
+}
+
+priv fn bus_handler(t: bloodcodegraph.syntax.Tree, method: bloodcodegraph.syntax.Node, nodes: Vec<bloodcodegraph.model.Node>, lang: bloodcodegraph.model.Language) -> Option<str> needs { bloodcodegraph.syntax.TreeSitter } {
+    let r = t.range(method)
+    let name = bus_field(t, method, "name")
+    let id: Option<str> = .None
+    for n in nodes {
+        if n.kind != .Method || n.language != lang || n.name != name ||
+            n.start_line != r.start_row.to_u64() + 1 || n.start_column != r.start_column.to_u64() { continue }
+        if id.is_some() { return .None }
+        id = .Some(n.id.clone())
+    }
+    move id
+}
+
+priv fn bus_caller(nodes: Vec<bloodcodegraph.model.Node>, line: u64, column: u64) -> Option<str> {
+    let best: Option<u64> = .None
+    for i in 0..nodes.len() {
+        let n = nodes[i]
+        if n.kind != .Method && n.kind != .Function { continue }
+        if n.start_line > line || n.end_line < line || (n.start_line == line && n.start_column > column) { continue }
+        if best is .Some(j) && (nodes[j].start_line > n.start_line ||
+            (nodes[j].start_line == n.start_line && nodes[j].start_column > n.start_column)) { continue }
+        best = .Some(i)
+    }
+    let .Some(i) = best else { return .None }
+    .Some(nodes[i].id.clone())
+}
+
+// A concrete class must name the same request in the interface and first parameter.
+priv fn mediator_request(t: bloodcodegraph.syntax.Tree, m: bloodcodegraph.syntax.Node) -> str needs { bloodcodegraph.syntax.TreeSitter } {
+    if bus_field(t, m, "name") != "Handle" { return "" }
+    let .Some(body) = t.parent(m) else { return "" }
+    let .Some(cls) = t.parent(body) else { return "" }
+    if t.kind(cls) != "class_declaration" || t.has_error(cls) || bus_child(t, cls, "type_parameter_list").is_some() { return "" }
+    for modifier in bus_children(t, m, "modifier") {
+        if t.text(modifier) == "static" || t.text(modifier) == "abstract" { return "" }
+    }
+    let .Some(params) = t.field(m, "parameters") else { return "" }
+    let .Some(first) = bus_child(t, params, "parameter") else { return "" }
+    let .Some(ty) = t.field(first, "type") else { return "" }
+    let request = bus_type(t, ty)
+    let .Some(bases) = bus_child(t, cls, "base_list") else { return "" }
+    for base in bus_children(t, bases, "") {
+        let generic = base
+        if t.kind(base) == "qualified_name" && t.named_child_count(base) > 0 {
+            let .Some(last) = t.named_child(base, t.named_child_count(base) - 1) else { continue }
+            generic = last
+        }
+        if t.kind(generic) != "generic_name" { continue }
+        let .Some(id) = t.named_child(generic, 0) else { continue }
+        if !t.text(id).starts_with("I") || !t.text(id).ends_with("Handler") { continue }
+        let .Some(args) = bus_child(t, generic, "type_argument_list") else { continue }
+        if t.named_child(args, 0) is .Some(arg) && bus_type(t, arg) == request { return request }
+    }
+    ""
+}
+
+priv fn spring_type(t: bloodcodegraph.syntax.Tree, ty: bloodcodegraph.syntax.Node) -> str needs { bloodcodegraph.syntax.TreeSitter } {
+    let name = bus_type(t, ty)
+    if name.is_empty() || name.contains(".") { return name }
+    let prefix = ""
+    let found = ""
+    let wildcard = false
+    for decl in bus_children(t, t.root(), "") {
+        let kind = t.kind(decl)
+        if kind != "package_declaration" && kind != "import_declaration" { continue }
+        let text = std.text.join(std.text.split_whitespace(t.text(decl)), "")
+        if text.starts_with("importstatic") { continue }
+        if text.contains("*") { wildcard = true }
+        for child in bus_children(t, decl, "") {
+            if t.kind(child) != "identifier" && t.kind(child) != "scoped_identifier" { continue }
+            let path = t.text(child)
+            if kind == "package_declaration" { prefix = "$path." }
+            else if path.ends_with(".$name") || path == name {
+                if !found.is_empty() && found != path { return "" }
+                found = path.clone()
+            }
+            break
+        }
+    }
+    if !found.is_empty() { return found }
+    if wildcard { return "" }
+    "$prefix$name"
+}
+
+priv fn spring_parameter(t: bloodcodegraph.syntax.Tree, m: bloodcodegraph.syntax.Node) -> str needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(mods) = bus_child(t, m, "modifiers") else { return "" }
+    let annotated = false
+    for a in bus_children(t, mods, "") {
+        if t.kind(a) != "annotation" && t.kind(a) != "marker_annotation" { continue }
+        match bus_field(t, a, "name") {
+            "EventListener" | "TransactionalEventListener" | "org.springframework.context.event.EventListener" |
+            "org.springframework.transaction.event.TransactionalEventListener" => { annotated = true },
+            _ => {}
+        }
+    }
+    if !annotated { return "" }
+    let .Some(params) = t.field(m, "parameters") else { return "" }
+    let event = ""
+    for p in bus_children(t, params, "") {
+        if t.kind(p) == "comment" || t.kind(p) == "line_comment" || t.kind(p) == "block_comment" { continue }
+        if !event.is_empty() || t.kind(p) != "formal_parameter" || t.field(p, "dimensions").is_some() { return "" }
+        let .Some(ty) = t.field(p, "type") else { return "" }
+        event = spring_type(t, ty)
+        if event.is_empty() { return "" }
+    }
+    move event
+}
+
+priv fn laravel_absolute(name: str) -> str {
+    let i: u64 = 0
+    while i < name.len() && name.byte(i) == 92 { i += 1 }
+    std.text.ascii_lower_str(name[i..name.len()].clone())
+}
+
+// Limit use clauses to this bracketed namespace or semicolon-delimited section.
+priv fn laravel_name(t: bloodcodegraph.syntax.Tree, at: bloodcodegraph.syntax.Node, raw: str) -> str needs { bloodcodegraph.syntax.TreeSitter } {
+    if raw.is_empty() || raw.starts_with("\\") { return laravel_absolute(raw) }
+    let pos = t.range(at).start_byte
+    let ns = ""
+    let container = t.root()
+    let start: u32 = 0
+    let end = t.range(container).end_byte
+    for decl in bus_children(t, container, "namespace_definition") {
+        let r = t.range(decl)
+        if r.start_byte > pos { end = r.start_byte; break }
+        if t.field(decl, "body") is .Some(body) {
+            if r.end_byte < pos { continue }
+            container = body
+            start = r.start_byte
+        } else { start = r.end_byte }
+        ns = std.text.ascii_lower_str(bus_field(t, decl, "name"))
+    }
+    let aliases: Map<str, str> = Map.new()
+    for decl in bus_children(t, container, "namespace_use_declaration") {
+        let offset = t.range(decl).start_byte
+        if offset < start || offset >= end { continue }
+        if bus_child(t, decl, "namespace_use_group").is_some() { return "" }
+        if t.text(decl).starts_with("use function ") || t.text(decl).starts_with("use const ") { continue }
+        for clause in bus_children(t, decl, "namespace_use_clause") {
+            let words = std.text.split_whitespace(std.text.ascii_lower_str(t.text(clause)))
+            if words.is_empty() { continue }
+            let path = laravel_absolute(words[0])
+            let parts = path.split("\\")
+            let alias = if words.len() == 3 && words[1] == "as" { words[2].clone() }
+                else { parts[parts.len() - 1].clone() }
+            if aliases.contains(alias) { return "" }
+            aliases.insert(move alias, move path)
+        }
+    }
+    let name = std.text.ascii_lower_str(raw)
+    let first = name.split("\\")[0].clone()
+    if (try aliases.get(first)) is .Ok(path) { return "$path${name[first.len()..name.len()]}" }
+    if name.starts_with("namespace\\") { name = name[10..name.len()].clone() }
+    if ns.is_empty() { return name }
+    "$ns\\$name"
+}
+
+priv fn laravel_reference(t: bloodcodegraph.syntax.Tree, n: bloodcodegraph.syntax.Node) -> str needs { bloodcodegraph.syntax.TreeSitter } {
+    if t.kind(n) == "class_constant_access_expression" && t.named_child_count(n) == 2 {
+        let .Some(cls) = t.named_child(n, 0) else { return "" }
+        let .Some(token) = t.named_child(n, 1) else { return "" }
+        if (t.kind(cls) == "name" || t.kind(cls) == "qualified_name") &&
+            std.text.ascii_lower_str(t.text(token)) == "class" { return t.text(cls) }
+    }
+    if t.kind(n) == "string" {
+        let text = t.text(n)
+        if text.len() < 3 { return "" }
+        for i in 1..(text.len() - 1) {
+            let b = text.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != 95 && b != 92 && b < 128 { return "" }
+        }
+        return text[1..text.len() - 1].clone()
+    }
+    ""
+}
+
+priv fn laravel_map(mut reg: BusRegistry, t: bloodcodegraph.syntax.Tree, prop: bloodcodegraph.syntax.Node) needs { bloodcodegraph.syntax.TreeSitter } {
+    for elem in bus_children(t, prop, "property_element") {
+        if bus_field(t, elem, "name") != r#"$listen"# { continue }
+        let .Some(array) = t.field(elem, "default_value") else { continue }
+        if t.kind(array) != "array_creation_expression" { continue }
+        for entry in bus_children(t, array, "array_element_initializer") {
+            if t.named_child_count(entry) != 2 { continue }
+            let .Some(key) = t.named_child(entry, 0) else { continue }
+            let .Some(list) = t.named_child(entry, 1) else { continue }
+            if t.kind(list) != "array_creation_expression" { continue }
+            let event = laravel_name(t, prop, laravel_reference(t, key))
+            if event.is_empty() { continue }
+            for item in bus_children(t, list, "array_element_initializer") {
+                if t.named_child_count(item) != 1 { continue }
+                let .Some(value) = t.named_child(item, 0) else { continue }
+                let listener = laravel_name(t, prop, laravel_reference(t, value))
+                if !listener.is_empty() { reg.mappings.push(BusMap { event: event.clone(), listener: move listener }) }
+            }
+        }
+    }
+}
+
+priv fn laravel_handle(mut reg: BusRegistry, t: bloodcodegraph.syntax.Tree, m: bloodcodegraph.syntax.Node, id: str) needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(body) = t.parent(m) else { return }
+    let .Some(cls) = t.parent(body) else { return }
+    if t.kind(cls) != "class_declaration" { return }
+    bus_add(mut reg.handles, laravel_name(t, m, bus_field(t, cls, "name")), id)
+    let .Some(params) = t.field(m, "parameters") else { return }
+    for p in bus_children(t, params, "") {
+        if t.kind(p) == "comment" { continue }
+        let .Some(ty) = t.field(p, "type") else { return }
+        if t.kind(ty) == "named_type" {
+            bus_add(mut reg.listeners, laravel_name(t, m, t.text(ty)), id)
+        } else if t.kind(ty) == "union_type" || t.kind(ty) == "optional_type" {
+            for part in bus_children(t, ty, "named_type") {
+                bus_add(mut reg.listeners, laravel_name(t, m, t.text(part)), id)
+            }
+        }
+        break
+    }
+}
+
+priv fn bus_receiver(t: bloodcodegraph.syntax.Tree, receiver: bloodcodegraph.syntax.Node, java: bool) -> bool needs { bloodcodegraph.syntax.TreeSitter } {
+    let n = receiver
+    let access = if java { "field_access" } else { "member_access_expression" }
+    while t.kind(n) == access {
+        let .Some(parent) = t.field(n, if java { "object" } else { "expression" }) else { return false }
+        n = parent
+    }
+    if java { return t.kind(n) == "identifier" || t.kind(n) == "this" }
+    if t.kind(n) != "identifier" && t.kind(n) != "this_expression" { return false }
+    let text = std.text.ascii_lower_str(t.text(receiver))
+    text.contains("mediator") || text.contains("publisher") || text.contains("sender")
+}
+
+priv fn bus_publish(t: bloodcodegraph.syntax.Tree, call: bloodcodegraph.syntax.Node, lang: bloodcodegraph.model.Language, mut single: bool) -> str needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(args) = t.field(call, "arguments") else { return "" }
+    if lang != .CSharp && t.named_child_count(args) != 1 { return "" }
+    let .Some(first) = t.named_child(args, 0) else { return "" }
+    let creation = first
+    if lang != .Java {
+        let .Some(value) = t.named_child(first, 0) else { return "" }
+        creation = value
+    }
+    if t.kind(creation) != "object_creation_expression" { return "" }
+    if lang == .Php {
+        let verb = bus_field(t, call, "function")
+        if verb != "event" && verb != "\\event" { return "" }
+        let .Some(cls) = t.named_child(creation, 0) else { return "" }
+        if t.kind(cls) != "name" && t.kind(cls) != "qualified_name" { return "" }
+        return laravel_name(t, call, t.text(cls))
+    }
+    let .Some(ty) = t.field(creation, "type") else { return "" }
+    if lang == .Java {
+        if bus_field(t, call, "name") != "publishEvent" || bus_child(t, creation, "class_body").is_some() { return "" }
+        let .Some(obj) = t.field(call, "object") else { return "" }
+        if !bus_receiver(t, obj, true) { return "" }
+        return spring_type(t, ty)
+    }
+    let .Some(fun) = t.field(call, "function") else { return "" }
+    if t.kind(fun) != "member_access_expression" { return "" }
+    let verb = bus_field(t, fun, "name")
+    if verb != "Send" && verb != "Publish" { return "" }
+    let .Some(receiver) = t.field(fun, "expression") else { return "" }
+    if !bus_receiver(t, receiver, false) { return "" }
+    single = verb == "Send"
+    bus_type(t, ty)
+}
+
+priv fn bus_scan(mut reg: BusRegistry, t: bloodcodegraph.syntax.Tree, nodes: Vec<bloodcodegraph.model.Node>, lang: bloodcodegraph.model.Language, lines: SourceLines)
+    -> Vec<BusSite> needs { bloodcodegraph.syntax.TreeSitter } {
+    let sites: Vec<BusSite> = []
+    let invocation = match lang {
+        .Java => "method_invocation", .Php => "function_call_expression", _ => "invocation_expression"
+    }
+    let stack: Vec<bloodcodegraph.syntax.Node> = [t.root()]
+    while !stack.is_empty() {
+        let n = stack.pop() ?? break
+        let count = t.named_child_count(n)
+        for i in 0..count {
+            if t.named_child(n, count - i - 1) is .Some(child) { stack.push(child) }
+        }
+        let kind = t.kind(n)
+        if t.has_error(n) { continue }
+        if kind == "method_declaration" && t.field(n, "body").is_some() {
+            if lang == .Php {
+                if bus_field(t, n, "name") == "handle" && bus_handler(t, n, nodes, lang) is .Some(id) {
+                    laravel_handle(mut reg, t, n, id)
+                }
+            } else {
+                let event = if lang == .Java { spring_parameter(t, n) } else { mediator_request(t, n) }
+                if !event.is_empty() && bus_handler(t, n, nodes, lang) is .Some(id) {
+                    bus_add(mut reg.listeners, event, id)
+                }
+            }
+        } else if lang == .Php && kind == "property_declaration" {
+            if t.parent(n) is .Some(body) && t.parent(body) is .Some(cls) && t.kind(cls) == "class_declaration" {
+                laravel_map(mut reg, t, n)
+            }
+        } else if kind == invocation {
+            let single = false
+            let event = bus_publish(t, n, lang, mut single)
+            if event.is_empty() { continue }
+            let r = t.range(n)
+            let line = r.start_row.to_u64() + 1
+            let column = r.start_column.to_u64()
+            let .Some(source) = bus_caller(nodes, line, column) else { continue }
+            sites.push(BusSite { source: source.clone(), event: move event, single, line, column,
+                at: lines.registration_at(r) })
+        }
+    }
+    move sites
+}
+
+priv fn bus_emit(reg: BusRegistry, sites: Vec<BusSite>, by: str, mut out: Vec<bloodcodegraph.model.Edge>) {
+    let seen: Set<str> = Set.new()
+    for site in sites {
+        let targets = reg.listeners.get(site.event) ?? continue
+        if site.single && targets.len() != 1 { continue }
+        for target in targets {
+            if seen.len() >= 80 { return }
+            if site.source == target || !seen.insert("${site.source.len()}:${site.source}$target") { continue }
+            let meta: Map<str, std.json.Value> = Map.new()
+            meta.insert("via", .Str(site.event.clone()))
+            if edge(site.source, target, .Calls, .Some(site.line), by, site.at, meta) is .Some(call) {
+                let result = call.clone()
+                result.column = .Some(site.column)
+                out.push(move result)
+            }
+        }
+    }
+}
+
+priv struct BusFile { scope: str, sites: Vec<BusSite> }
+
+priv fn bus_edges(mut ctx: bloodcodegraph.resolve.ResolutionContext, lang: bloodcodegraph.model.Language, suffix: str, by: str)
+    -> Vec<bloodcodegraph.model.Edge> needs { std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { bloodcodegraph.db.SqlError } {
+    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return [] }
+    defer parser.close()
+    let scopes: Map<str, str> = Map.new()
+    let apps: Map<str, BusRegistry> = Map.new()
+    let files: Vec<BusFile> = []
+    let lines = SourceLines.new()
+    for file in ctx.get_all_files()? {
+        if !file.ends_with(suffix) || !lines.load(mut ctx, file) { continue }
+        let .Some(source) = ctx.read_file(file) else { continue }
+        let tree = parser.parse(lang.key(), source, 0) catch { _ => continue }
+        defer tree.close()
+        let dir = std.path.parent(file) ?? ""
+        if !scopes.contains(dir) { scopes.insert(dir.clone(), bus_scope(ctx.get_project_root(), file, lang)) }
+        let scope = scopes.get(dir) ?? continue
+        let reg = apps.remove(scope).unwrap_or(BusRegistry {})
+        let sites = bus_scan(mut reg, tree, ctx.get_nodes_in_file(file)?, lang, lines)
+        apps.insert(scope.clone(), move reg)
+        if !sites.is_empty() { files.push(BusFile { scope: scope.clone(), sites: move sites }) }
+    }
+    // Resolve provider maps only after every file has contributed its handles.
+    for key in apps.keys() {
+        let reg = apps.remove(key).unwrap_or(BusRegistry {})
+        for mapping in reg.mappings {
+            let ids = reg.handles.get(mapping.listener) ?? continue
+            if ids.len() == 1 { bus_add(mut reg.listeners, mapping.event, ids[0]) }
+        }
+        for event in reg.listeners.keys() {
+            let ids = reg.listeners.remove(event).unwrap_or([])
+            ids.sort()
+            reg.listeners.insert(event.clone(), move ids)
+        }
+        apps.insert(key.clone(), move reg)
+    }
+    let out: Vec<bloodcodegraph.model.Edge> = []
+    for file in files {
+        if (try apps.get(file.scope)) is .Ok(reg) { bus_emit(reg, file.sites, by, mut out) }
+    }
+    move out
+}
+
+pub fn mediatr_edges(mut ctx: bloodcodegraph.resolve.ResolutionContext)
+    -> Vec<bloodcodegraph.model.Edge> needs { std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { bloodcodegraph.db.SqlError } {
+    bus_edges(mut ctx, .CSharp, ".cs", "mediatr-dispatch")?
+}
+
+pub fn spring_event_edges(mut ctx: bloodcodegraph.resolve.ResolutionContext)
+    -> Vec<bloodcodegraph.model.Edge> needs { std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { bloodcodegraph.db.SqlError } {
+    bus_edges(mut ctx, .Java, ".java", "spring-event")?
+}
+
+pub fn laravel_event_edges(mut ctx: bloodcodegraph.resolve.ResolutionContext)
+    -> Vec<bloodcodegraph.model.Edge> needs { std.sys.Fs, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { bloodcodegraph.db.SqlError } {
+    bus_edges(mut ctx, .Php, ".php", "laravel-event")?
+}

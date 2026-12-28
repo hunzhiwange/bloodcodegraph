@@ -1,0 +1,144 @@
+namespace bloodcodegraph.dispatch
+
+priv fn bus_fixture(db: bloodcodegraph.db.Connection, root: str, path: str, source: str)
+    needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { std.sys.IoError, bloodcodegraph.db.SqlError } {
+    std.sys.Fs.make_dir_all("$root/${std.path.parent(path) ?? ""}")?
+    std.sys.write_text("$root/$path", source)?
+    let lang = bloodcodegraph.extract.detect_language(path, .None)
+    let result = match lang {
+        .Java => bloodcodegraph.extract.extract_jvm(path, source, lang),
+        .CSharp => bloodcodegraph.extract.extract_csharp(path, source),
+        _ => bloodcodegraph.extract.extract_php(path, source)
+    }
+    assert result.errors.is_empty()
+    db.replace_file_nodes(bloodcodegraph.model.FileRecord { path: path.clone(), content_hash: source.clone(),
+        language: lang, size: source.len(), modified_at: 1, indexed_at: 1, node_count: result.nodes.len() }, .None, result.nodes)?
+}
+
+priv fn check_bus(call: bloodcodegraph.model.Edge, source: str, target: str, meta: str) {
+    assert call.source == source && call.target == target
+    assert call.kind == .Calls && call.provenance == .Some(.Heuristic)
+    assert call.line == .Some(2) && call.column == .Some(4)
+    assert call.metadata_key() == .Some(meta.clone())
+}
+
+test "MediatR requires exact interface and parameter, unique Send and scoped Publish" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        std.sys.write_text("$root/app.sln", "")?
+        let handler = "class H : MediatR.IRequestHandler<Shop.Order,int> { public int Handle(Shop.Order o) => 1; }"
+        bus_fixture(db, root, "lib/H.cs", handler)?
+        bus_fixture(db, root, "lib/W.cs", "class W : IRequestHandler<Other> { public void Handle(Shop.Order o) {} }\nclass Open<T> : ICommandHandler<Shop.Order> { public void Handle(Shop.Order o) {} }")?
+        bus_fixture(db, root, "api/C.cs", "class C { void Run() {\n    mediator.Send(new Shop.Order());\n } void Invalid() { client.Send(new Shop.Order()); factory().mediator.Send(new Shop.Order()); sender.Send(o); }\n void Broadcast() { publisher.Publish(new Shop.Order()); } }")?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root,
+            bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let calls = mediatr_edges(mut ctx)?
+        assert calls.len() == 2
+        let target = ctx.get_nodes_in_file("lib/H.cs")?
+        let id = ""
+        for n in target { if n.name == "Handle" { id = n.id.clone() } }
+        check_bus(calls[0], ctx.get_nodes_by_name("Run")?[0].id, id,
+            r#"{"registeredAt":"api/C.cs:2","synthesizedBy":"mediatr-dispatch","via":"Shop.Order"}"#)
+        assert calls[1].target == id && calls[1].source == ctx.get_nodes_by_name("Broadcast")?[0].id
+        bus_fixture(db, root, "lib/B.cs", handler)?
+        ctx.clear_caches()
+        let multi = mediatr_edges(mut ctx)?
+        assert multi.len() == 2 && multi[0].target != multi[1].target
+        for call in multi { assert call.source == calls[1].source }
+        db.delete_file("lib/B.cs")?
+        db.delete_file("lib/H.cs")?
+        ctx.clear_caches()
+        assert mediatr_edges(mut ctx)?.is_empty()
+    }
+}
+
+test "Spring resolves imports and method annotations within Gradle modules" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let listener = "package a; class L { @org.springframework.context.event.EventListener public void accept(Changed e) {} }"
+        bus_fixture(db, root, "src/a/L.java", listener)?
+        bus_fixture(db, root, "src/b/L.java", listener)?
+        for dir in ["a", "b"] { std.sys.write_text("$root/src/$dir/build.gradle.kts", "")? }
+        bus_fixture(db, root, "src/a/W.java", "package a; @EventListener class W { void plain(Changed e) {} @EventListener void wrong(b.Changed e) {} @EventListener void many(Changed a, Changed b) {} }")?
+        bus_fixture(db, root, "src/a/C.java", "package api; import a.Changed; class C { void run() {\n    this.bus.publishEvent(new Changed());\n } void invalid() { bus.publishEvent(new Changed() {}); factory().publishEvent(new Changed()); } }")?
+        bus_fixture(db, root, "src/a/A.java", "import a.Changed; import b.Changed; class A { void conflict() { bus.publishEvent(new Changed()); } }")?
+        bus_fixture(db, root, "src/a/D.java", "package a; import other.*; class D { void bad() { bus.publishEvent(new Changed()); } }")?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root,
+            bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let calls = spring_event_edges(mut ctx)?
+        assert calls.len() == 1
+        let id = ""
+        for n in ctx.get_nodes_in_file("src/a/L.java")? { if n.name == "accept" { id = n.id.clone() } }
+        check_bus(calls[0], ctx.get_nodes_by_name("run")?[0].id, id,
+            r#"{"registeredAt":"src/a/C.java:2","synthesizedBy":"spring-event","via":"a.Changed"}"#)
+        bus_fixture(db, root, "src/a/B.java", "class B { @TransactionalEventListener void second(a.Changed e) {} }")?
+        ctx.clear_caches()
+        let multi = spring_event_edges(mut ctx)?
+        let other = ctx.get_nodes_by_name("second")?[0].id.clone()
+        assert multi.len() == 2 && multi[0].target != multi[1].target
+        for call in multi {
+            assert call.source == calls[0].source && (call.target == id || call.target == other)
+        }
+        db.delete_file("src/a/B.java")?
+        bus_fixture(db, root, "src/a/L.java", "package a; class L { public void accept(Changed e) {} }")?
+        ctx.clear_caches()
+        assert spring_event_edges(mut ctx)?.is_empty()
+    }
+}
+
+test "Laravel combines union and mapped listeners with aliases and composer scopes" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let listener = r#"<?php namespace App { class L { function handle($e) {} }
+class T { function handle(Other|Changed $e) {} } }
+namespace Wrong { class L { function handle(Changed $e) {} } }"#
+        for dir in ["a", "b"] {
+            bus_fixture(db, root, "src/$dir/L.php", listener)?
+            std.sys.write_text("$root/src/$dir/composer.json", "{}")?
+        }
+        bus_fixture(db, root, "src/a/P.php", r#"<?php namespace App; class P { protected $listen = [Changed::class => [L::class, 'T']]; }"#)?
+        bus_fixture(db, root, "src/a/C.php", r#"<?php namespace Web; use App\Changed as Selected; function run() {
+    event(new Selected());
+} function invalid() { event($e); other(new Selected()); event(new $class()); }"#)?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root,
+            bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let calls = laravel_event_edges(mut ctx)?
+        assert calls.len() == 2 && calls[0].target != calls[1].target
+        for call in calls {
+            let .Some(n) = ctx.get_node_by_id(call.target)? else { fail std.sys.io(.Invalid, "missing listener") }
+            assert n.file_path == "src/a/L.php" && n.name == "handle" && n.start_line <= 2
+            check_bus(call, ctx.get_nodes_by_name("run")?[0].id, n.id,
+                r#"{"registeredAt":"src/a/C.php:2","synthesizedBy":"laravel-event","via":"app\\changed"}"#)
+        }
+        bus_fixture(db, root, "src/a/Duplicate.php", r#"<?php namespace App; class L { function handle($e) {} }"#)?
+        ctx.clear_caches()
+        let ambiguous = laravel_event_edges(mut ctx)?
+        assert ambiguous.len() == 1
+        db.delete_file("src/a/Duplicate.php")?
+        db.delete_file("src/a/P.php")?
+        ctx.clear_caches()
+        let typed = laravel_event_edges(mut ctx)?
+        assert typed.len() == 1
+        let .Some(t) = ctx.get_node_by_id(typed[0].target)? else { fail std.sys.io(.Invalid, "missing typed listener") }
+        assert t.start_line == 2 && ambiguous[0].target == t.id
+        db.delete_file("src/a/L.php")?
+        ctx.clear_caches()
+        assert laravel_event_edges(mut ctx)?.is_empty()
+    }
+}
