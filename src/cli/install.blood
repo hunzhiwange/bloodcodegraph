@@ -1,0 +1,94 @@
+namespace bloodcodegraph.cli
+
+// The command line exposes a smaller set than the full agent registry.
+priv fn cli_targets() -> Vec<str> { ["codex", "cursor", "opencode"] }
+
+priv fn install_targets(flag: str, home: str, local: bool) -> Vec<str>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let targets: Vec<str> = []
+    if flag == "auto" {
+        if std.sys.Fs.exists(std.path.join(home, ".codex"))? { targets.push("codex") }
+        if local || std.sys.Fs.exists(std.path.join(home, ".cursor"))? { targets.push("cursor") }
+        if local || std.sys.Fs.exists(std.path.join(home, ".config/opencode"))? { targets.push("opencode") }
+        if targets.is_empty() { targets.push("codex") }
+    } else if flag == "all" {
+        for id in cli_targets() { targets.push(id.clone()) }
+    } else {
+        for item in flag.split(",") {
+            let id = item.trim()
+            if cli_targets().contains(id) { targets.push(move id) }
+        }
+    }
+    targets
+}
+
+priv fn install_json(id: str, local: bool) -> std.json.Value fails { std.sys.IoError } {
+    if id == "opencode" {
+        return std.json.Value.parse(r#"{"type":"local","command":["bloodcodegraph","serve","--mcp"],"enabled":true}"#) catch {
+            _ => fail std.sys.io(.Invalid, id),
+        }
+    }
+    let config = bloodcodegraph.install.McpServerConfig {}
+    if !local {
+        config.args.push("--path")
+        config.args.push(r#"${workspaceFolder}"#)
+    }
+    std.json.Value.parse(std.json.encode(config)) catch { _ => fail std.sys.io(.Invalid, id) }
+}
+
+priv fn install_wrapper(id: str) -> str {
+    if id == "cursor" { "mcpServers" } else { "mcp" }
+}
+
+priv fn run_installer(args: CliArgs) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let local = args.values.get_cloned("--location") == .Some("local")
+    if args.values.get_cloned("--print-config") is .Some(id) {
+        if !cli_targets().contains(id) { return cli_error("unsupported target for --print-config: $id") }
+        let snippet = if id == "codex" {
+            bloodcodegraph.install.toml_server_block(bloodcodegraph.install.McpServerConfig {})
+        } else { bloodcodegraph.install.mcp_json_snippet(install_wrapper(id), install_json(id, local)?) }
+        std.sys.Stdio.write_out("$snippet\n")?
+        return 0
+    }
+
+    let removing = args.command == "uninstall"
+    let flag = args.values.get_cloned("--target") ?? (if removing { "all" } else { "auto" })
+    let home = std.sys.Env.var("HOME") ?? "."
+    let targets = install_targets(flag, home, local)?
+    if targets.is_empty() {
+        std.sys.Stdio.write_out("No ${args.command} targets selected.\n")?
+        return 0
+    }
+    let preview = !args.flags.contains("--yes")
+    if preview {
+        let verb = if removing { "remove" } else { "write" }
+        std.sys.Stdio.write_out("Blood ${args.command}er is non-interactive in this build. Re-run with -y to $verb:\n")?
+    }
+    let base = if local { std.path.resolve(".")? } else { home.clone() }
+    for id in targets {
+        let path = match id {
+            "codex" => std.path.join(home, ".codex/config.toml"),
+            "cursor" => std.path.join(base, ".cursor/mcp.json"),
+            _ => std.path.join(base, if local { "opencode.jsonc" } else { ".config/opencode/opencode.jsonc" }),
+        }
+        if preview {
+            std.sys.Stdio.write_out("  $id: $path\n")?
+            continue
+        }
+        if id == "codex" {
+            let _ = bloodcodegraph.install.update_toml_server(path, .Codex, removing)?
+        } else if removing {
+            let _ = bloodcodegraph.install.remove_mcp_server(path, install_wrapper(id))?
+        } else {
+            let _ = bloodcodegraph.install.upsert_mcp_server_under(path, install_wrapper(id), install_json(id, local)?, true)?
+        }
+        let message = if removing { "Removed $id config from $path" } else { "Configured $id at $path" }
+        std.sys.Stdio.write_out("$message\n")?
+    }
+    0
+}
+
+pub fn command_install(args: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    run_installer(args) catch { e => cli_error("${args.command}: $e") }
+}

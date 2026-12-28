@@ -119,10 +119,8 @@ pub fn TomlTarget.install(t: TomlTarget, opts: InstallOptions) -> WriteResult ne
     if paths.is_empty() {
         return WriteResult { notes: .Some(["Codex CLI has no project-local config - re-run with --location=global to install."]) }
     }
-    let before = read_config(paths[0])?
-    let updated = upsert_server(before.clone() ?? "", t.id == .Grok)?
     let result = WriteResult {}
-    result.files.push(save_change(paths[0], before, updated, false)?)
+    result.files.push(update_toml_server(paths[0], t.id, false)?)
     if t.id == .Codex {
         result.files.push(upsert_instructions(paths[1])?)
     } else {
@@ -137,12 +135,16 @@ pub fn TomlTarget.uninstall(t: TomlTarget) -> WriteResult needs { std.sys.Fs } f
     let paths = t.describe_paths()
     let result = WriteResult {}
     if paths.is_empty() { return result }
-    let before = read_config(paths[0])?
-    if before is .Some(raw) {
-        result.files.push(save_change(paths[0], before, remove_server(raw, t.id == .Codex)?, true)?)
-    } else {
-        result.files.push(FileWrite { path: paths[0].clone(), action: .NotFound })
-    }
+    result.files.push(update_toml_server(paths[0], t.id, true)?)
     if t.id == .Codex { result.files.push(remove_instructions(paths[1])?) }
     result
+}
+
+// The CLI manages only the server table, without companion instruction files.
+pub fn update_toml_server(path: str, id: TargetId, removing: bool) -> FileWrite needs { std.sys.Fs } fails { std.sys.IoError } {
+    let before = read_config(path)?
+    if removing && before is .None { return FileWrite { path: path.clone(), action: .NotFound } }
+    let raw = before.clone() ?? ""
+    let updated = if removing { remove_server(raw, id == .Codex)? } else { upsert_server(raw, id == .Grok)? }
+    save_change(path, before, updated, removing)?
 }

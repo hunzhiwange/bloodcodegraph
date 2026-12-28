@@ -9,7 +9,7 @@ pub struct Reply {
 }
 
 pub fn dispatch(args: Vec<str>) -> Reply {
-    let enabled: Vec<str> = ["version", "serve", "init", "index", "sync", "watch", "status", "unlock", "uninit"]
+    let enabled: Vec<str> = ["version", "serve", "install", "uninstall", "init", "index", "sync", "watch", "status", "unlock", "uninit"]
     for name in bloodcodegraph.cli.query_commands() { enabled.push(name.clone()) }
     match bloodcodegraph.cli.parse_cli(args, enabled) {
         .Help(text) => Reply { code: 0, message: text.clone() },
@@ -26,6 +26,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host, bloodcodegraph.daemon.ProxyPipe, std.sys.ProcSys, std.os.Libc, std.sys.Threads.Live, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
         let reply = dispatch(std.os.args())
         if reply.command is .Some(cmd) {
+            if cmd.command == "install" || cmd.command == "uninstall" { return bloodcodegraph.cli.command_install(cmd) }
             if cmd.command == "serve" { return bloodcodegraph.cli.command_serve(cmd) }
             if bloodcodegraph.cli.query_commands().contains(cmd.command) { return bloodcodegraph.cli.command_query(cmd) }
             return bloodcodegraph.cli.command_project(cmd)

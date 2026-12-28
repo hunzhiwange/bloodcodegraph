@@ -1,0 +1,93 @@
+namespace bloodcodegraph.cli
+
+priv fn invoke_installer(root: str, args: Vec<str>) -> std.sys.Output
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let cmd = std.sys.command(std.sys.Env.var("BCG_BIN") ?? "")
+    cmd.cwd = "$root/project"
+    std.sys.Fs.make_dir_all(cmd.cwd)?
+    cmd.args = args.clone()
+    cmd.env = .Some(["HOME=$root/home", "XDG_CONFIG_HOME=$root/xdg", "PATH=/usr/bin:/bin"])
+    cmd.timeout_ns = 15000000000
+    std.sys.Process.run_status(cmd)?
+}
+
+test "preview, unknown targets and print-config never write" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = std.path.resolve(tmp.path())?
+        let preview = invoke_installer(root, ["install"])?
+        assert preview.status is .Code(0)
+        assert preview.stdout.contains("codex: $root/home/.codex/config.toml")
+        assert !preview.stdout.contains("cursor:") && !preview.stdout.contains("opencode:")
+        let local = invoke_installer(root, ["install", "-l", "local"])?
+        assert local.stdout.contains("cursor:") && local.stdout.contains("opencode:") && !local.stdout.contains("codex:")
+        for action in ["install", "uninstall"] {
+            let unknown = invoke_installer(root, [action.clone(), "-t", "claude,unknown", "-y"])?
+            assert unknown.status is .Code(0) && unknown.stdout.contains("No $action targets selected.")
+        }
+        for id in ["cursor", "opencode", "codex"] {
+            let printed = invoke_installer(root, ["install", "--print-config", id.clone(), "-y"])?
+            assert printed.status is .Code(0)
+            assert printed.stdout.contains("bloodcodegraph") && printed.stdout.contains("--mcp")
+            assert printed.stdout.contains(r#"${workspaceFolder}"#) == (id == "cursor")
+            if id != "codex" { assert std.json.Value.parse(printed.stdout)?.is_object() }
+        }
+        assert invoke_installer(root, ["install", "--print-config", "all", "-y"])?.status is .Code(1)
+        assert !std.sys.Fs.exists("$root/home")? && !std.sys.Fs.exists("$root/xdg")?
+        assert !std.sys.Fs.exists("$root/project/.cursor")? && !std.sys.Fs.exists("$root/project/opencode.jsonc")?
+    }
+}
+
+test "all global targets reinstall byte stably and uninstall only the managed server" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = std.path.resolve(tmp.path())?
+        let home = "$root/home"
+        let files = ["$home/.codex/config.toml", "$home/.cursor/mcp.json", "$home/.config/opencode/opencode.jsonc"]
+        for path in files {
+            std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+            std.sys.write_text(path, if path.ends_with(".toml") { "model = \"keep\"\n" } else { r#"{"other":"keep"}"# })?
+        }
+        assert invoke_installer(root, ["install", "--yes"])?.status is .Code(0)
+        let saved: Vec<str> = []
+        for path in files {
+            let raw = std.sys.Fs.read_text(path)?
+            assert raw.contains("bloodcodegraph") && raw.contains("serve") && raw.contains("--mcp")
+            assert raw.contains(r#"${workspaceFolder}"#) == path.ends_with("mcp.json")
+            saved.push(raw.clone())
+        }
+        assert invoke_installer(root, ["install", "--target=all", "-y"])?.status is .Code(0)
+        assert invoke_installer(root, ["uninstall"])?.stdout.contains("Re-run with -y")
+        for i in 0..files.len() { assert std.sys.Fs.read_text(files[i])? == saved[i] }
+        assert invoke_installer(root, ["uninstall", "-y"])?.status is .Code(0)
+        for path in files {
+            let raw = std.sys.Fs.read_text(path)?
+            assert raw.contains("keep") && !raw.contains("bloodcodegraph")
+        }
+        assert !std.sys.Fs.exists("$home/.codex/AGENTS.md")? && !std.sys.Fs.exists("$home/.config/opencode/AGENTS.md")?
+        assert !std.sys.Fs.exists("$root/xdg")?
+    }
+}
+
+test "local editors use project paths while explicit local codex stays under HOME" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = std.path.resolve(tmp.path())?
+        let project = "$root/project"
+        std.sys.Fs.make_dir_all(project)?
+        std.sys.write_text("$project/opencode.json", "{}")?
+        assert invoke_installer(root, ["install", "--location=local", "-t", "cursor, codex,unknown,opencode", "-y"])?.status is .Code(0)
+        assert std.sys.Fs.read_text("$root/home/.codex/config.toml")?.contains("[mcp_servers.bloodcodegraph]")
+        let cursor = std.sys.Fs.read_text("$project/.cursor/mcp.json")?
+        assert cursor.contains("--mcp") && !cursor.contains("--path")
+        assert std.sys.Fs.read_text("$project/opencode.jsonc")?.contains("bloodcodegraph")
+        assert std.sys.Fs.read_text("$project/opencode.json")? == "{}"
+        assert !std.sys.Fs.exists("$root/home/.cursor")? && !std.sys.Fs.exists("$root/home/.config")?
+        std.sys.write_text("$project/.cursor/mcp.json", "{broken")?
+        assert invoke_installer(root, ["install", "-l", "local", "-t", "cursor", "-y"])?.status is .Code(1)
+        assert std.sys.Fs.read_text("$project/.cursor/mcp.json")? == "{broken"
+    }
+}
