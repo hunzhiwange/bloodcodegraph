@@ -1,0 +1,139 @@
+namespace bloodcodegraph.db
+
+priv const ADD_SYMBOL: str = "INSERT INTO nodes(id,kind,name,qualified_name,file_path,language,start_line,end_line,start_column,end_column,updated_at) VALUES('n','function','alpha','mod.fn','a.rs','rust',1,2,0,1,1)"
+
+priv fn has_row(db: Connection, sql: str) -> bool needs { Sqlite } fails { SqlError } {
+    let s = db.prepare(sql)?
+    defer s.finalize()
+    s.step()?
+}
+
+priv fn finds_alpha(db: Connection) -> bool needs { Sqlite } fails { SqlError } {
+    has_row(db, "SELECT 1 FROM nodes_fts WHERE nodes_fts MATCH 'alpha' AND id='n'")?
+}
+
+test "graph reinitialization preserves nodes and MATCH follows insert rename delete" {
+    provide { std.sys.Host, Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let db = open_graph(tmp.path(), "")?
+        defer db.close()
+        db.exec(ADD_SYMBOL)?
+        assert finds_alpha(db)?
+        db.initialize_schema()?
+        assert has_row(db, "SELECT 1 FROM schema_versions WHERE version=6")?
+        assert finds_alpha(db)?
+        db.exec("UPDATE nodes SET name='beta', docstring='detail', signature='param'")?
+        assert !finds_alpha(db)?
+        assert has_row(db, "SELECT 1 FROM nodes_fts WHERE nodes_fts MATCH 'beta AND detail AND param'")?
+        db.exec("DELETE FROM nodes")?
+        assert !has_row(db, "SELECT 1 FROM nodes_fts WHERE nodes_fts MATCH 'beta'")?
+        db.exec("INSERT INTO nodes_fts(nodes_fts,rank) VALUES('integrity-check',1)")?
+    }
+}
+
+test "reopening rebuilds missed terms after a missing trigger or FTS table" {
+    provide { std.sys.Host, Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        for first in [true, false] {
+            let db = open_graph(tmp.path(), ".custom")?
+            defer db.close()
+            if first {
+                db.exec("DROP TRIGGER nodes_ai")?
+                db.exec(ADD_SYMBOL)?
+                assert !finds_alpha(db)?
+            } else {
+                assert finds_alpha(db)?
+                db.exec("DROP TABLE nodes_fts")?
+            }
+        }
+        let again = open_graph(tmp.path(), ".custom")?
+        defer again.close()
+        assert finds_alpha(again)?
+        again.exec("INSERT INTO nodes_fts(nodes_fts,rank) VALUES('integrity-check',1)")?
+    }
+}
+
+test "unsupported versions are rejected before any repair" {
+    provide { std.sys.Host, Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let db = open_graph(tmp.path(), "")?
+        defer db.close()
+        db.exec(ADD_SYMBOL)?
+        db.exec("DROP TRIGGER nodes_au; INSERT INTO schema_versions VALUES(99,1,'future')")?
+        assert (try db.initialize_schema()) is .Err(SqlError { code: 17, .. })
+        assert has_row(db, "SELECT 1 FROM schema_versions WHERE version=99")?
+        assert !has_row(db, "SELECT 1 FROM sqlite_schema WHERE name='nodes_au'")?
+        assert finds_alpha(db)?
+        db.exec("DELETE FROM schema_versions; INSERT INTO schema_versions VALUES(5,1,'old')")?
+        assert (try db.initialize_schema()).is_err()
+        assert !has_row(db, "SELECT 1 FROM schema_versions WHERE version=6")?
+    }
+}
+
+test "foreign keys cascade across graph, unresolved and pending rows" {
+    provide { std.sys.Host, Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let db = open_graph(tmp.path(), "")?
+        defer db.close()
+        db.exec(ADD_SYMBOL)?
+        db.exec(r#"
+            INSERT INTO edges(source,target,kind) VALUES('n','n','calls');
+            INSERT INTO unresolved_refs(from_node_id,reference_name,reference_kind,line,col) VALUES('n','ref','calls',1,0);
+            INSERT INTO pending_incoming(source,file_path,language,kind,name,qualified_name,fallback,edge_kind)
+                VALUES('n','b.rs','rust','function','f','mod.f',0,'calls');
+            DELETE FROM nodes;
+        "#)?
+        assert !has_row(db, "SELECT 1 FROM edges UNION ALL SELECT 1 FROM unresolved_refs UNION ALL SELECT 1 FROM pending_incoming")?
+        assert (try db.exec("INSERT INTO edges(source,target,kind) VALUES('n','n','calls')")).is_err()
+    }
+}
+
+priv fn can_open_graph(root: str) -> bool needs { Sqlite, std.sys.Fs } {
+    let db = open_graph(root, "") catch { _ => return false }
+    db.close()
+    true
+}
+
+test "invalid files and busy databases are never replaced" {
+    provide { std.sys.Host, Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("$root/.bloodcodegraph")?
+        let path = "$root/.bloodcodegraph/bloodcodegraph.db"
+        std.sys.write_text(path, "invalid database contents")?
+        assert !can_open_graph(root)
+        assert std.sys.Fs.read_text(path)? == "invalid database contents"
+        let db = open_graph(root, ".busy")?
+        defer db.close()
+        db.exec(ADD_SYMBOL)?
+        let other = open_sqlite("$root/.busy/bloodcodegraph.db", false)?
+        defer other.close()
+        other.exec("PRAGMA busy_timeout=0")?
+        db.exec("BEGIN IMMEDIATE")?
+        assert (try other.initialize_schema()) is .Err(SqlError { code: 5, .. })
+        db.exec("ROLLBACK")?
+        assert finds_alpha(other)?
+    }
+}
+
+test "failed search repair rolls back trigger creation and preserves graph rows" {
+    provide { std.sys.Host, Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let db = open_graph(tmp.path(), "")?
+        defer db.close()
+        db.exec(ADD_SYMBOL)?
+        db.exec("DROP TRIGGER nodes_ai; DROP TABLE nodes_fts; CREATE TABLE nodes_fts(sentinel TEXT)")?
+        assert (try db.initialize_schema()).is_err()
+        assert !has_row(db, "SELECT 1 FROM sqlite_schema WHERE name='nodes_ai'")?
+        assert has_row(db, "SELECT 1 FROM nodes WHERE name='alpha'")?
+        db.exec("DROP TABLE nodes_fts")?
+        db.initialize_schema()?
+        assert finds_alpha(db)?
+    }
+}
