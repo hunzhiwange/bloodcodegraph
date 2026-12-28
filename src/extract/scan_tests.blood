@@ -1,0 +1,183 @@
+namespace bloodcodegraph.extract
+
+test "byte positions survive multibyte comments, CRLF and repeated arguments" {
+    let src = "/*中*/ use(cb, cb); // use(fake)\r\n  wrap(() => inner(cb));"
+    let clean = mask_non_code(src, .TypeScript)
+    assert clean.len() == src.len()
+    assert clean.contains("use(cb, cb)")
+    assert !clean.contains("fake")
+    let refs = scan_function_refs(src, .TypeScript)
+    assert refs.len() == 3
+    let index = bloodcodegraph.model.LineIndex.new(clean)
+    let offsets: Vec<u64> = [12, 16, 54]
+    let columns: Vec<u64> = [12, 16, 19]
+    for i in 0..3 {
+        let line: u64 = if i == 2 { 2 } else { 1 }
+        assert refs[i].name == "cb" && refs[i].mode == .Args
+        assert refs[i].line == line && refs[i].column == columns[i]
+        assert refs[i].offset == offsets[i]
+        assert index.offset(line, columns[i]) == .Some(refs[i].offset)
+        assert src[refs[i].offset..refs[i].offset + 2] == "cb"
+    }
+}
+
+test "route literals survive regex stripping but escaped strings hide calls" {
+    let src = "get(\"https://a/\\\"use(fake)\", real); /* bad */ // bad"
+    for lang in bloodcodegraph.model.LANGUAGES {
+        if lang == .TypeScript || lang == .JavaScript || lang == .Java || lang == .Swift || lang == .CSharp {
+            let clean = strip_comments_for_regex(src, lang)
+            assert clean.contains("https://a") && !clean.contains("bad")
+            assert !mask_non_code(src, lang).contains("fake")
+        }
+    }
+    assert scan_function_refs(src, .Jsx).len() == 1
+    assert strip_comments_for_regex("x = '#ok' #bad\n'''bad\n'''\n\"\"\"bad\"\"\"", .Python) == "x = '#ok'     \n      \n   \n         "
+    assert strip_comments_for_regex("  =begin\nbad\n =end\n'a#b' #bad", .Ruby).trim() == "'a#b'"
+    assert strip_comments_for_regex("/* a /* b */ c */ real", .Rust).trim() == "real"
+    assert strip_comments_for_regex("`a\\` //bad", .Go).trim() == "`a\\`"
+    assert strip_comments_for_regex("#bad\n//bad\n/*bad*/ real", .Php).trim() == "real"
+}
+
+test "declarations calls destructuring and self assignments are excluded" {
+    let src = "function f(cb) { cb(); obj.cb = cb; const {x} = obj; if (cb) run(cb(), null); }"
+    assert scan_function_refs(src, .JavaScript).is_empty()
+    assert scan_function_refs("run(cb)", .Yaml).is_empty()
+    assert fn_ref_spec(.Unknown).is_none()
+    let refs = scan_function_refs("const a = cb; o.x = cb; let b = {on: this.cb}; [cb, cb];", .Tsx)
+    assert refs.len() == 5
+    assert refs[0].mode == .Varinit && refs[1].mode == .Rhs
+    assert refs[2].mode == .Value && refs[2].name == "this.cb"
+    assert refs[3].mode == .List && refs[4].mode == .List
+}
+
+test "nested closures retain inner argument positions only" {
+    let refs = scan_function_refs("outer((a,b) => mid(() => send(cb)), tail)", .JavaScript)
+    assert refs.len() == 2
+    assert refs[0].name == "cb" && refs[0].column == 30
+    assert refs[1].name == "tail" && refs[1].column == 36
+}
+
+test "C family initializers, address markers and nested tables" {
+    let refs = scan_function_refs("void f(void) { reg(&cb); reg(*bad); } static T a[] = {{\"get\", get}, {.fn = set}};", .C)
+    assert refs.len() == 3
+    assert refs[0].name == "cb" && refs[0].explicit_ref
+    assert refs[1].name == "get" && refs[1].mode == .List
+    assert refs[2].name == "set" && refs[2].mode == .Value
+    let ptr = scan_function_refs("auto p = &Widget::on_click;", .Cpp)
+    assert ptr.len() == 1 && ptr[0].name == "Widget::on_click"
+    assert ptr[0].column == 10
+}
+
+test "receiver normalization rejects guesses about variables" {
+    let refs = scan_function_refs("reg(A::on, this::go, super::run, m::bad, A::new, bad)", .Java)
+    assert refs.len() == 3
+    assert refs[0].name == "A::on" && refs[0].column == 7
+    assert refs[1].name == "this.go" && refs[2].name == "this.run"
+    assert scan_function_refs("reg(::go, A::run, x::bad)", .Kotlin).len() == 2
+    assert scan_function_refs("reg(self.go, other.bad, key=run)", .Python).len() == 2
+    assert scan_function_refs("reg(this.go, other.bad)", .CSharp)[0].name == "go"
+}
+
+test "PHP callables require a known function or a receiver array" {
+    let refs = scan_function_refs("usort($$items, 'cmp'); other('bad'); reg([$$this, 'save']); reg([Loader::class, 'load']);", .Php)
+    assert refs.len() == 3
+    assert refs[0].name == "cmp" && refs[0].skip_gate
+    assert refs[1].name == "this.save" && refs[2].name == "Loader::load"
+}
+
+test "Ruby hook symbols and method values" {
+    let refs = scan_function_refs("before_action :auth\nvalidates :title\nrescue_from Err, with: :render_500\nreg(method(:run))", .Ruby)
+    assert refs.len() == 3
+    assert refs[0].name == "this.auth" && refs[1].name == "this.render_500"
+    assert refs[2].name == "run"
+}
+
+test "other language wrappers and comments" {
+    assert scan_function_refs("reg(#selector(go))", .Swift)[0].name == "go"
+    assert scan_function_refs("reg(@selector(go))", .ObjC)[0].name == "go"
+    assert scan_function_refs("x := @go; (* reg(bad) *)", .Pascal)[0].name == "go"
+    assert scan_function_refs("reg(go _)", .Scala)[0].name == "go"
+    assert scan_function_refs("reg(go) -- reg(bad)", .Lua).len() == 1
+    assert scan_function_refs("reg(go) --[[ reg(bad) ]]", .Luau).len() == 1
+    assert scan_function_refs("x := go\nreg(go)", .Go).len() == 2
+    assert scan_function_refs("let x = go as Handler; /* /* */ reg(bad) */", .Rust).len() == 1
+    assert scan_function_refs("final x = [go];", .Dart).len() == 1
+}
+
+test "line breaks cannot turn calls or member chains into values" {
+    let src = "send(cb\n(), obj\n.run,\n  real\n); const a =\n  other;"
+    let refs = scan_function_refs(src, .TypeScript)
+    assert refs.len() == 2
+    assert refs[0].name == "real" && refs[0].line == 4 && refs[0].column == 2
+    assert refs[1].name == "other" && refs[1].line == 6
+}
+
+test "declarations and patterns do not dispatch as collection or argument values" {
+    let src = "function f(cb = fallback) { const {x: local} = obj; let name: Handler; } class A { m(cb): T { } }"
+    assert scan_function_refs(src, .TypeScript).is_empty()
+    assert scan_function_refs("def f(cb=default):\n    pass", .Python).is_empty()
+    assert scan_function_refs("reg(|a,b,c| send(cb))", .Rust).len() == 1
+    assert scan_function_refs("reg(lambda a,b,c: send(cb))", .Python).len() == 1
+}
+
+test "typed bindings, Go expression lists and scalar table values" {
+    let refs = scan_function_refs("let x: Handler = cb; static Y: Handler = cb;", .Rust)
+    assert refs.len() == 2 && refs[0].mode == .Varinit && refs[1].mode == .Varinit
+    let go = scan_function_refs("a, b := first, second", .Go)
+    assert go.len() == 2 && go[1].mode == .Rhs
+    let lua = scan_function_refs("local t = {on = cb}", .Lua)
+    assert lua.len() == 1 && lua[0].mode == .Value
+}
+
+test "malformed and multibyte literals keep valid boundaries" {
+    assert mask_non_code("中 /*中\n🙂", .Rust) == "中      \n    "
+    assert scan_function_refs("run(函数, 函数); /* never ends", .JavaScript)[1].column == 12
+    assert scan_function_refs("use(\"unterminated(fake)", .JavaScript).is_empty()
+    assert scan_function_refs(")))reg(cb); }", .C).len() == 1
+}
+
+test "facade expressions normalize casts and explicit scoped references" {
+    assert facade_candidate_from_expr(" (cb as Handler); ", .Rust) == .Some("cb")
+    assert facade_candidate_from_expr("&Widget::handle", .Cpp) == .Some("Widget::handle")
+    assert facade_candidate_from_expr("self.run", .Python) == .Some("this.run")
+    assert facade_candidate_from_expr("m::run", .Java).is_none()
+    assert facade_candidate_from_expr("go()", .Go).is_none()
+    assert facade_expr_is_explicit_fn_ref("@handler")
+    assert !facade_expr_is_explicit_fn_ref("handler")
+    assert facade_assignment_rhs("if a == b || a != c => d").is_none()
+    assert facade_assignment_rhs("x := @cb") == .Some(" @cb")
+    assert facade_callee_before_paren("foo(); obj.$$call_2 ") == .Some("$$call_2")
+    assert facade_callee_before_paren(" () ").is_none()
+}
+
+test "spec separates resolver gates from lexical occurrences" {
+    let count: u64 = 0
+    for lang in bloodcodegraph.model.LANGUAGES {
+        if fn_ref_spec(lang) is .Some(spec) {
+            count += 1
+            assert spec.address_of_only == (lang == .Cpp)
+            assert spec.ungated_tables == (lang == .C || lang == .Cpp || lang == .ObjC)
+        } else {
+            assert scan_function_refs("reg(cb)", lang).is_empty()
+        }
+    }
+    assert count == 21
+    let refs = scan_function_refs("reg(cb, &cb, &ns::Type::run)", .Cpp)
+    assert refs.len() == 3 && !refs[0].explicit_ref && refs[1].explicit_ref
+    assert refs[2].name == "ns::Type::run" && refs[2].explicit_ref
+}
+
+test "Rust lifetimes do not swallow code and raw strings hide quoted calls" {
+    let src = "fn f<'a>(x: &'a str) { let y: &'a str = x; reg(cb); }"
+    assert mask_non_code(src, .Rust) == src
+    let raw = "let x = r##\"quote \" reg(fake) \"##; reg(real);"
+    let refs = scan_function_refs(raw, .Rust)
+    assert refs.len() == 1 && refs[0].name == "real"
+}
+
+test "only selector arguments and supported PHP callbacks escape the literal filter" {
+    assert scan_function_refs("#selector(run)", .Swift).is_empty()
+    assert scan_function_refs("reg(#selector(run(_:)))", .Swift).len() == 1
+    let refs = scan_function_refs("obj->array_map('fake'); array_map('A::run', $$items); reg('bad name');", .Php)
+    assert refs.len() == 1 && refs[0].name == "A::run" && refs[0].skip_gate
+}

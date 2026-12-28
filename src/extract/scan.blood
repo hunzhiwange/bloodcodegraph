@@ -1,0 +1,149 @@
+namespace bloodcodegraph.extract
+
+priv fn scan_at(s: str, i: u64, marker: str) -> bool {
+    i + marker.len() <= s.len() && s.is_char_boundary(i) &&
+        s.is_char_boundary(i + marker.len()) && s[i..i + marker.len()] == marker
+}
+
+priv fn scan_line_end(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() && s.byte(i) != '\n' { i += 1 }
+    i
+}
+
+priv fn ruby_block_end(s: str, start: u64) -> u64 {
+    let i = scan_line_end(s, start)
+    while i < s.len() {
+        i += 1
+        while i < s.len() && (s.byte(i) == 32 || s.byte(i) == 9) { i += 1 }
+        if scan_at(s, i, "=end") { return scan_line_end(s, i) }
+        i = scan_line_end(s, i)
+    }
+    i
+}
+
+priv fn block_end(s: str, start: u64, open: str, close: str, nested: bool) -> u64 {
+    let i = start + open.len()
+    let depth: u64 = 1
+    while i < s.len() {
+        if scan_at(s, i, close) {
+            i += close.len()
+            depth -= 1
+            if depth == 0 { break }
+        } else if nested && scan_at(s, i, open) {
+            depth += 1
+            i += open.len()
+        } else { i += 1 }
+    }
+    i
+}
+
+priv fn quote_end(s: str, start: u64, width: u64, multiline: bool, raw: bool) -> u64 {
+    let i = start + width
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == s.byte(start) && scan_at(s, i, s[start..start + width]) { return i + width }
+        if !multiline && b == '\n' { break }
+        if !raw && b == 92 && i + 1 < s.len() { i += 1 }
+        i += 1
+    }
+    i
+}
+
+@derive(Copy)
+priv struct ScanSpan {
+    pub end: u64
+    pub literal: bool = false
+}
+
+// Only ASCII delimiters can start a span. A zero-length span denotes ordinary code.
+priv fn scan_span(s: str, i: u64, lang: bloodcodegraph.model.Language, regex: bool) -> ScanSpan {
+    let b = s.byte(i)
+    let hash = lang == .Python || lang == .Ruby
+    let lua = lang == .Lua || lang == .Luau
+    if hash && b == '#' || !regex && lang == .Php && b == '#' {
+        return ScanSpan { end: scan_line_end(s, i) }
+    }
+    if lang == .Ruby && b == '=' && scan_at(s, i, "=begin") {
+        let j = i
+        while j > 0 && (s.byte(j - 1) == 32 || s.byte(j - 1) == 9) { j -= 1 }
+        if j == 0 || s.byte(j - 1) == '\n' { return ScanSpan { end: ruby_block_end(s, i) } }
+    }
+    if lua && b == '-' && scan_at(s, i, "--") {
+        if scan_at(s, i, "--[[") { return ScanSpan { end: block_end(s, i, "--[[", "]]", false) } }
+        return ScanSpan { end: scan_line_end(s, i) }
+    }
+    if lua && b == '[' && scan_at(s, i, "[[") {
+        return ScanSpan { end: block_end(s, i, "[[", "]]", false), literal: true }
+    }
+    if lang == .Pascal {
+        if b == '{' { return ScanSpan { end: block_end(s, i, "{", "}", false) } }
+        if b == '(' && scan_at(s, i, "(*") { return ScanSpan { end: block_end(s, i, "(*", "*)", false) } }
+    }
+    if !hash && !lua && b == '/' {
+        if scan_at(s, i, "//") { return ScanSpan { end: scan_line_end(s, i) } }
+        if scan_at(s, i, "/*") { return ScanSpan { end: block_end(s, i, "/*", "*/", lang == .Rust) } }
+    }
+    // The lexical pass must distinguish Rust lifetimes from character literals.
+    // Keep regex mode compatible with the original route scanner.
+    if !regex && lang == .Rust {
+        if b == 39 && i + 1 < s.len() && (std.text.is_ascii_alpha(s.byte(i + 1)) || s.byte(i + 1) == 95) &&
+            (i + 2 == s.len() || s.byte(i + 2) != 39) { return ScanSpan { end: i } }
+        if b == 'r' {
+            let j = i + 1
+            while j < s.len() && s.byte(j) == '#' { j += 1 }
+            if j < s.len() && s.byte(j) == 34 {
+                let close = "\""
+                close.push(s[i + 1..j])
+                return ScanSpan { end: block_end(s, i, s[i..j + 1], close, false), literal: true }
+            }
+        }
+    }
+    let single = !regex || !(lang == .Java || lang == .Swift || lang == .CSharp)
+    if b == 34 || b == 39 && single || b == 96 && !hash && lang != .Rust {
+        if lang == .Python && i + 2 < s.len() && s.byte(i + 1) == b && s.byte(i + 2) == b {
+            return ScanSpan { end: quote_end(s, i, 3, true, false) }
+        }
+        let multi = b == 96 || lang == .Rust && b == 34
+        return ScanSpan { end: quote_end(s, i, 1, multi, lang == .Go && b == 96), literal: true }
+    }
+    ScanSpan { end: i }
+}
+
+priv fn mask_source(s: str, lang: bloodcodegraph.model.Language, regex: bool) -> str {
+    let bytes = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < s.len() {
+        let span = scan_span(s, i, lang, regex)
+        if span.end == i {
+            i += 1
+            continue
+        }
+        if !regex || !span.literal {
+            for j in i..span.end {
+                if s.byte(j) != '\n' { bytes[j] = 32 }
+            }
+        }
+        i = span.end
+    }
+    // The reference PHP regex pass treats every hash as a line comment.
+    if regex && lang == .Php {
+        let blank = false
+        for j in 0..s.len() {
+            if s.byte(j) == '#' { blank = true }
+            if s.byte(j) == '\n' { blank = false }
+            if blank { bytes[j] = 32 }
+        }
+    }
+    std.text.from_utf8(bytes) ?? ""
+}
+
+/// Retain quoted route paths while blanking comments and Python docstrings.
+pub fn strip_comments_for_regex(source: str, lang: bloodcodegraph.model.Language) -> str {
+    mask_source(source, lang, true)
+}
+
+/// One space per masked byte, retaining LF and every original byte offset.
+pub fn mask_non_code(source: str, lang: bloodcodegraph.model.Language) -> str {
+    mask_source(source, lang, false)
+}
