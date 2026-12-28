@@ -1,0 +1,97 @@
+namespace bloodcodegraph.extract
+
+priv fn dart_sample(source: str, owners: Vec<u64>) -> bloodcodegraph.model.ExtractionResult
+    needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    let r = extract_dart("a.dart", source)
+    let again = extract_dart("a.dart", source)
+    r.duration_ms = 0
+    again.duration_ms = 0
+    assert std.json.encode(r) == std.json.encode(again)
+    assert r.errors.is_empty() && r.nodes.len() == owners.len() + 1
+    assert r.nodes[0].kind == .File && r.edges.len() == owners.len()
+    for i in 0..owners.len() {
+        assert r.nodes[i + 1].language == .Dart
+        assert r.edges[i].kind == .Contains && r.edges[i].source == r.nodes[owners[i]].id
+        assert r.edges[i].target == r.nodes[i + 1].id
+    }
+    r
+}
+
+test "Dart constructors preserve the baseline name field and factory wrapper" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = dart_sample("class Tile {\n  Tile();\n  Tile.named(Key key);\n  factory Tile.make(Key k) => Tile.named(k);\n}\n", [0, 1, 1, 1])
+        assert r.nodes[1].kind == .Class && r.nodes[1].end_line == 5
+        assert r.nodes[2].kind == .Method && r.nodes[2].name == "Tile"
+        assert r.nodes[3].qualified_name == "a.dart::Tile::named"
+        assert r.nodes[3].signature == .Some("(Key key)") && r.nodes[3].end_column == 21
+        assert r.nodes[4].kind == .Method && r.nodes[4].name == "<anonymous>"
+        assert r.nodes[4].return_type == .None && r.nodes[4].signature == .None
+        assert r.unresolved_references.len() == 12
+        expect_ref(r, 3, .TypeOf, "Key", 3, 13)
+        expect_ref(r, 4, .TypeOf, "make", 4, 15)
+        for ref in r.unresolved_references { assert ref.reference_kind == .TypeOf }
+    }
+}
+
+test "Dart mixin and component methods keep type ownership and modifiers" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = dart_sample("mixin Log { void log(String s) {} }\nclass Tile extends Widget with Log implements View {\n  final Db db;\n  static Future<Item> _build(Context c) async {\n    return api.load(c);\n  }\n}\n", [0, 1, 0, 3])
+        assert r.nodes[1].kind == .Class && r.nodes[1].name == "Log"
+        assert r.nodes[2].kind == .Method && r.nodes[2].qualified_name == "a.dart::Log::log"
+        assert r.nodes[3].visibility == .Some(.Public)
+        let m = r.nodes[4]
+        assert m.kind == .Method && m.qualified_name == "a.dart::Tile::_build"
+        assert m.is_static == .Some(true) && m.is_async == .Some(true)
+        assert m.start_line == 4 && m.start_column == 2 && m.end_line == 6 && m.end_column == 3
+        assert m.visibility == .Some(.Private) && m.signature == .Some("(Context c)")
+        assert r.unresolved_references.len() == 12
+        expect_ref(r, 2, .TypeOf, "String", 1, 21)
+        expect_ref(r, 3, .Implements, "View", 2, 46)
+        expect_ref(r, 4, .TypeOf, "Item", 4, 16)
+        expect_ref(r, 4, .TypeOf, "Context", 4, 29)
+        for ref in r.unresolved_references { assert ref.reference_name != "Db" && ref.reference_kind != .Calls }
+    }
+}
+
+test "Dart import and export URIs, enum members and aliases stay distinct" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = dart_sample("import 'ui.dart' as ui;\nexport \"models.dart\";\nenum E { a, b; void ignored() {} }\ntypedef Names = List<User>;\n", [0, 0, 0, 3, 3, 0])
+        assert r.nodes[1].kind == .Import && r.nodes[1].signature == .Some("import 'ui.dart' as ui;")
+        assert r.nodes[2].qualified_name == "a.dart::models.dart"
+        assert r.nodes[3].kind == .Enum && r.nodes[3].name == "E"
+        assert r.nodes[4].kind == .EnumMember && r.nodes[4].qualified_name == "a.dart::E::a"
+        assert r.nodes[5].kind == .EnumMember && r.nodes[5].name == "b"
+        assert r.nodes[6].kind == .TypeAlias && r.nodes[6].name == "Names"
+        assert r.unresolved_references.len() == 4
+        expect_ref(r, 0, .Imports, "ui.dart", 1, 0)
+        expect_ref(r, 0, .Imports, "models.dart", 2, 0)
+        expect_ref(r, 6, .TypeOf, "List", 4, 16)
+        expect_ref(r, 6, .TypeOf, "User", 4, 21)
+    }
+}
+
+test "Dart extension getter and top level function use separate scopes" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = dart_sample("extension Ext on String { bool get blank => trim().isEmpty; }\nFuture<User> _fetch() async { return load(); }\nvoid run() {}\n", [0, 1, 0, 0])
+        assert r.nodes[1].kind == .Class && r.nodes[1].name == "Ext"
+        assert r.nodes[2].kind == .Method && r.nodes[2].qualified_name == "a.dart::Ext::blank"
+        assert r.nodes[3].kind == .Function && r.nodes[3].qualified_name == "a.dart::_fetch"
+        assert r.nodes[3].visibility == .Some(.Private) && r.nodes[3].is_async == .Some(true)
+        assert r.nodes[4].visibility == .Some(.Public) && r.nodes[4].is_async == .Some(false)
+        assert r.unresolved_references.len() == 9
+        expect_ref(r, 3, .TypeOf, "User", 2, 7)
+        for ref in r.unresolved_references { assert ref.reference_name != "String" && ref.reference_kind != .Calls }
+    }
+}
+
+test "Dart static final previews truncate only at UTF-8 boundaries" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let prefix = "'a"
+        for i in 0..32 { prefix.push("中") }
+        let r = dart_sample("class Labels {\n  static final message = ${prefix}中中';\n  static final short = 42;\n  final other = 1;\n}", [0, 1, 1])
+        assert r.nodes[2].kind == .Constant && r.nodes[2].qualified_name == "a.dart::Labels::message"
+        assert r.nodes[2].signature == .Some("= ${prefix}...")
+        assert r.nodes[3].signature == .Some("= 42")
+        assert r.unresolved_references.is_empty()
+    }
+}

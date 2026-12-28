@@ -1,0 +1,194 @@
+namespace bloodcodegraph.extract
+
+pub fn extract_dart(path: str, source: str) -> bloodcodegraph.model.ExtractionResult
+    needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    extract_with_hook(path, source, .Dart, LanguageExtractor {}) { ctx, tree, node, kind =>
+        if ctx.result.nodes[ctx.owner()].kind == .Enum && kind != "enum_constant" {
+            return .Children
+        }
+        match kind {
+            "class_declaration" | "class_definition" | "mixin_declaration" | "extension_declaration" =>
+                dart_symbol(mut ctx, tree, node, .Class),
+            "enum_declaration" => dart_symbol(mut ctx, tree, node, .Enum),
+            "enum_constant" => dart_symbol(mut ctx, tree, node, .EnumMember),
+            "type_alias" => dart_symbol(mut ctx, tree, node, .TypeAlias),
+            "function_declaration" | "function_signature" => dart_symbol(mut ctx, tree, node, .Function),
+            "method_declaration" | "method_signature" | "constructor_signature" =>
+                dart_symbol(mut ctx, tree, node, .Method),
+            "static_final_declaration" => {
+                dart_constant(mut ctx, tree, node)
+                .Skip
+            },
+            "import_or_export" => {
+                dart_import(mut ctx, tree, node)
+                .Skip
+            },
+            // Dart's call_types table is empty. A call_expression still contributes
+            // identifiers to the enclosing declaration's type scan.
+            "call_expression" | "type_identifier" | "identifier" => .Children,
+            _ => .Delegate
+        }
+    }
+}
+
+priv fn dart_child(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node, kind: str)
+    -> Option<bloodcodegraph.syntax.Node> needs { bloodcodegraph.syntax.TreeSitter } {
+    for i in 0..tree.child_count(node) {
+        if tree.child(node, i) is .Some(c) && tree.kind(c) == kind { return .Some(c) }
+    }
+    .None
+}
+
+priv fn dart_inner(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    -> bloodcodegraph.syntax.Node needs { bloodcodegraph.syntax.TreeSitter } {
+    let sig = tree.field(node, "signature") ?? node
+    if tree.kind(sig) == "method_signature" {
+        for i in 0..tree.named_child_count(sig) {
+            let .Some(c) = tree.named_child(sig, i) else { continue }
+            match tree.kind(c) {
+                "function_signature" | "getter_signature" | "setter_signature" => return c,
+                _ => ()
+            }
+        }
+    }
+    sig
+}
+
+priv fn dart_name(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node,
+    sig: bloodcodegraph.syntax.Node) -> str needs { bloodcodegraph.syntax.TreeSitter } {
+    // Rust stores the last child for repeated fields (Tile.named). Its ancestor
+    // stubs carry no fields, so a wrapped factory falls back to the outer name.
+    if tree.kind(node) == "constructor_signature" {
+        let name = ""
+        for i in 0..tree.named_child_count(node) {
+            if tree.named_child(node, i) is .Some(c) && tree.kind(c) == "identifier" { name = tree.text(c) }
+        }
+        return name
+    }
+    if tree.field(sig, "name") is .Some(id) { return tree.text(id) }
+    if tree.kind(node) == "method_signature" {
+        if tree.named_child(node, 0) is .Some(inner) && dart_child(tree, inner, "identifier") is .Some(id) {
+            return tree.text(id)
+        }
+    }
+    for i in 0..tree.named_child_count(sig) {
+        let .Some(c) = tree.named_child(sig, i) else { continue }
+        if tree.kind(c) == "identifier" || tree.kind(c) == "type_identifier" { return tree.text(c) }
+    }
+    "<anonymous>"
+}
+
+priv fn dart_symbol(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node, symbol: bloodcodegraph.model.NodeKind)
+    -> Visit needs { bloodcodegraph.syntax.TreeSitter } {
+    let sig = dart_inner(tree, node)
+    let name = dart_name(tree, node, sig)
+    if name.is_empty() { return .Skip }
+    let extra = NodeExtra { visibility: .Some(.Public) }
+    if name.starts_with("_") && (tree.field(sig, "name") is .Some(_) || symbol == .Function || symbol == .Method) {
+        extra.visibility = .Some(.Private)
+    }
+    let signature = ""
+    if dart_child(tree, sig, "type_identifier") is .Some(ty) {
+        signature = tree.text(ty)
+        let valid = !signature.is_empty() && !std.text.is_ascii_digit(signature.byte(0))
+        for i in 0..signature.len() {
+            if !std.text.is_ascii_alnum(signature.byte(i)) && signature.byte(i) != '_' { valid = false }
+        }
+        if valid { extra.return_type = .Some(signature.clone()) }
+    } else if dart_child(tree, sig, "void_type") is .Some(ret) { signature = tree.text(ret) }
+    if dart_child(tree, sig, "formal_parameter_list") is .Some(params) {
+        signature = "$signature ${tree.text(params)}".trim()
+    }
+    if !signature.is_empty() { extra.signature = .Some(signature) }
+    let callable = symbol == .Function || symbol == .Method
+    if callable {
+        let outer = tree.field(node, "signature") ?? node
+        extra.is_static = tree.kind(outer) == "method_signature" && dart_child(tree, outer, "static") is .Some(_)
+        let body = tree.field(node, "body") ?? tree.next_named_sibling(node) ?? node
+        extra.asynchronous = tree.kind(body) == "function_body" && dart_child(tree, body, "async") is .Some(_)
+    }
+    let .Some(index) = ctx.create_node(tree, node, symbol, name, extra) else { return .Skip }
+    if symbol == .EnumMember { return .Skip }
+    ctx.push_scope(index)
+    if callable {
+        dart_refs(mut ctx, tree, node, .TypeOf)
+        return .Only("body")
+    }
+    if symbol == .TypeAlias {
+        let value = node
+        for i in 0..tree.named_child_count(node) {
+            let .Some(c) = tree.named_child(node, i) else { continue }
+            if tree.kind(c) != "type_identifier" && tree.kind(c) != "type_parameters" { value = c }
+        }
+        dart_refs(mut ctx, tree, tree.field(node, "value") ?? value, .TypeOf)
+        return .Skip
+    }
+    if dart_child(tree, node, "superclass") is .Some(base) {
+        // Only direct identifiers count here. The interfaces rule descends through types.
+        for i in 0..tree.named_child_count(base) {
+            let .Some(c) = tree.named_child(base, i) else { continue }
+            if tree.kind(c) == "type_identifier" { ctx.pending(tree, c, tree.text(c), .Extends) }
+            if tree.kind(c) == "mixins" {
+                for j in 0..tree.named_child_count(c) {
+                    if tree.named_child(c, j) is .Some(m) && tree.kind(m) == "type_identifier" {
+                        ctx.pending(tree, m, tree.text(m), .Implements)
+                    }
+                }
+            }
+        }
+    }
+    if dart_child(tree, node, "interfaces") is .Some(list) { dart_refs(mut ctx, tree, list, .Implements) }
+    if tree.field(node, "body") is .Some(_) { return .Only("body") }
+    .Children
+}
+
+priv fn dart_refs(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree, root: bloodcodegraph.syntax.Node,
+    role: bloodcodegraph.model.ReferenceKind) needs { bloodcodegraph.syntax.TreeSitter } {
+    let stack: Vec<bloodcodegraph.syntax.Node> = [root]
+    while !stack.is_empty() {
+        let node = stack.pop() catch { std.NotFound {} => break }
+        let count = tree.named_child_count(node)
+        for i in 0..count {
+            if tree.named_child(node, count - 1 - i) is .Some(c) { stack.push(c) }
+        }
+        let kind = tree.kind(node)
+        if kind == "type_identifier" || (role == .TypeOf && kind == "identifier") {
+            ctx.pending(tree, node, tree.text(node), role)
+        }
+    }
+}
+
+priv fn dart_constant(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node) needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(id) = dart_child(tree, node, "identifier") else { return }
+    let extra = NodeExtra { visibility: .Some(.Public) }
+    if tree.next_named_sibling(id) is .Some(value) {
+        let text = tree.text(value)
+        let preview = bloodcodegraph.model.truncate_utf8_bytes(text, 100)
+        if text.len() > 100 { preview.push("...") }
+        extra.signature = .Some("= $preview")
+    }
+    let _ = ctx.create_node(tree, node, .Constant, tree.text(id), extra)
+}
+
+priv fn dart_import(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node) needs { bloodcodegraph.syntax.TreeSitter } {
+    let queue: Vec<bloodcodegraph.syntax.Node> = [node]
+    let i: u64 = 0
+    while i < queue.len() {
+        let current = queue[i]
+        i += 1
+        if tree.kind(current) == "string_literal" {
+            let uri = tree.text(current).replace("'", "").replace("\"", "")
+            if uri.is_empty() { return }
+            let extra = NodeExtra { signature: .Some(tree.text(node).trim()), visibility: .Some(.Public) }
+            let _ = ctx.create_node(tree, node, .Import, uri, extra)
+            ctx.pending(tree, node, uri, .Imports)
+            return
+        }
+        for j in 0..tree.named_child_count(current) {
+            if tree.named_child(current, j) is .Some(c) { queue.push(c) }
+        }
+    }
+}
