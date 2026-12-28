@@ -1,0 +1,489 @@
+{
+  "commit": "d27ec27940225d253312b2c6df5116aa622c4e27",
+  "version": "2.9.13",
+  "argv": {
+    "init": [
+      "init",
+      "-i",
+      "-q",
+      "<ROOT>"
+    ],
+    "status": [
+      "status",
+      "-j",
+      "-p",
+      "<ROOT>"
+    ],
+    "query": [
+      "query",
+      "outer",
+      "-j",
+      "-p",
+      "<ROOT>"
+    ],
+    "callers": [
+      "callers",
+      "inner",
+      "-p",
+      "<ROOT>"
+    ],
+    "node": [
+      "node",
+      "outer",
+      "-p",
+      "<ROOT>"
+    ],
+    "explore": [
+      "explore",
+      "inner",
+      "outer",
+      "-p",
+      "<ROOT>"
+    ],
+    "sync": [
+      "sync",
+      "<ROOT>"
+    ],
+    "extra": [
+      "query",
+      "extra",
+      "-j",
+      "-p",
+      "<ROOT>"
+    ],
+    "uninit": [
+      "uninit",
+      "-f",
+      "-p",
+      "<ROOT>"
+    ],
+    "default": [
+      "serve",
+      "--mcp",
+      "--no-watch",
+      "-p",
+      "<ROOT>"
+    ],
+    "selected": [
+      "serve",
+      "--mcp",
+      "--no-watch",
+      "-p",
+      "<ROOT>"
+    ]
+  },
+  "mcp": {
+    "RUSTCODEGRAPH_NO_DAEMON": "1",
+    "RUSTCODEGRAPH_MCP_TOOLS": {
+      "default": "",
+      "selected": "node,search"
+    },
+    "stdin": [
+      {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {}
+      },
+      {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/list"
+      }
+    ]
+  },
+  "graph": {
+    "nodes": "SELECT id,kind,name,qualified_name,file_path,start_line,start_column,end_line,end_column,signature FROM nodes ORDER BY id",
+    "edges": "SELECT source,target,kind,line,col,metadata,provenance FROM edges ORDER BY source,target,kind,line,col,metadata,provenance"
+  },
+  "scenarios": [
+    {
+      "name": "unindexed",
+      "project": "unindexed",
+      "inputs": [
+        "variants/unindexed/example.ts"
+      ],
+      "steps": [
+        [
+          "query",
+          "unindexed.query"
+        ],
+        [
+          "status",
+          "unindexed.status"
+        ]
+      ]
+    },
+    {
+      "name": "basic",
+      "project": "main",
+      "inputs": [
+        "basic/example.ts"
+      ],
+      "steps": [
+        [
+          "init",
+          "basic.init"
+        ],
+        [
+          "status",
+          "basic.status"
+        ],
+        [
+          "query",
+          "basic.query"
+        ],
+        [
+          "callers",
+          "basic.callers"
+        ],
+        [
+          "node",
+          "basic.node"
+        ],
+        [
+          "explore",
+          "basic.explore"
+        ],
+        [
+          "extra",
+          "basic.extra"
+        ],
+        [
+          "graph",
+          "basic.graph"
+        ],
+        [
+          "sync",
+          "basic.sync"
+        ],
+        [
+          "default",
+          "basic.default"
+        ],
+        [
+          "selected",
+          "basic.selected"
+        ],
+        [
+          "uninit",
+          "basic.uninit"
+        ]
+      ]
+    },
+    {
+      "name": "overload",
+      "project": "overload",
+      "inputs": [
+        "variants/overload/example.ts"
+      ],
+      "steps": [
+        [
+          "init",
+          "overload.init"
+        ],
+        [
+          "status",
+          "overload.status"
+        ],
+        [
+          "query",
+          "overload.query"
+        ],
+        [
+          "node",
+          "overload.node"
+        ],
+        [
+          "graph",
+          "overload.graph"
+        ],
+        [
+          "uninit",
+          "basic.uninit"
+        ]
+      ]
+    },
+    {
+      "name": "seed",
+      "project": "incremental",
+      "inputs": [
+        "basic/example.ts"
+      ],
+      "steps": [
+        [
+          "init",
+          "basic.init"
+        ]
+      ]
+    },
+    {
+      "name": "modify",
+      "project": "incremental",
+      "inputs": [
+        "variants/modify/example.ts"
+      ],
+      "steps": [
+        [
+          "sync",
+          "modify.sync"
+        ],
+        [
+          "status",
+          "basic.status"
+        ],
+        [
+          "query",
+          "basic.query"
+        ],
+        [
+          "callers",
+          "basic.callers"
+        ],
+        [
+          "node",
+          "modify.node"
+        ],
+        [
+          "explore",
+          "modify.explore"
+        ],
+        [
+          "extra",
+          "basic.extra"
+        ],
+        [
+          "graph",
+          "modify.graph"
+        ]
+      ]
+    },
+    {
+      "name": "modifyFull",
+      "project": "modify",
+      "inputs": [
+        "variants/modify/example.ts"
+      ],
+      "steps": [
+        [
+          "init",
+          "basic.init"
+        ],
+        [
+          "status",
+          "basic.status"
+        ],
+        [
+          "query",
+          "basic.query"
+        ],
+        [
+          "callers",
+          "basic.callers"
+        ],
+        [
+          "node",
+          "modify.node"
+        ],
+        [
+          "explore",
+          "modify.explore"
+        ],
+        [
+          "extra",
+          "basic.extra"
+        ],
+        [
+          "graph",
+          "modify.graph"
+        ],
+        [
+          "uninit",
+          "basic.uninit"
+        ]
+      ]
+    },
+    {
+      "name": "add",
+      "project": "incremental",
+      "inputs": [
+        "variants/add/extra.ts"
+      ],
+      "steps": [
+        [
+          "sync",
+          "add.sync"
+        ],
+        [
+          "status",
+          "add.status"
+        ],
+        [
+          "query",
+          "add.query"
+        ],
+        [
+          "callers",
+          "basic.callers"
+        ],
+        [
+          "node",
+          "add.node"
+        ],
+        [
+          "explore",
+          "add.explore"
+        ],
+        [
+          "extra",
+          "add.extra"
+        ],
+        [
+          "graph",
+          "add.graph"
+        ]
+      ]
+    },
+    {
+      "name": "addFull",
+      "project": "add",
+      "inputs": [
+        "variants/modify/example.ts",
+        "variants/add/extra.ts"
+      ],
+      "steps": [
+        [
+          "init",
+          "addFull.init"
+        ],
+        [
+          "status",
+          "add.status"
+        ],
+        [
+          "query",
+          "add.query"
+        ],
+        [
+          "callers",
+          "basic.callers"
+        ],
+        [
+          "node",
+          "add.node"
+        ],
+        [
+          "explore",
+          "add.explore"
+        ],
+        [
+          "extra",
+          "add.extra"
+        ],
+        [
+          "graph",
+          "add.graph"
+        ],
+        [
+          "uninit",
+          "basic.uninit"
+        ]
+      ]
+    },
+    {
+      "name": "delete",
+      "project": "incremental",
+      "inputs": [
+        "-extra.ts"
+      ],
+      "steps": [
+        [
+          "sync",
+          "delete.sync"
+        ],
+        [
+          "status",
+          "basic.status"
+        ],
+        [
+          "query",
+          "basic.query"
+        ],
+        [
+          "callers",
+          "basic.callers"
+        ],
+        [
+          "node",
+          "modify.node"
+        ],
+        [
+          "explore",
+          "modify.explore"
+        ],
+        [
+          "extra",
+          "basic.extra"
+        ],
+        [
+          "graph",
+          "modify.graph"
+        ],
+        [
+          "uninit",
+          "basic.uninit"
+        ]
+      ]
+    },
+    {
+      "name": "deleteFull",
+      "project": "delete",
+      "inputs": [
+        "variants/delete/example.ts"
+      ],
+      "steps": [
+        [
+          "init",
+          "basic.init"
+        ],
+        [
+          "status",
+          "basic.status"
+        ],
+        [
+          "query",
+          "basic.query"
+        ],
+        [
+          "callers",
+          "basic.callers"
+        ],
+        [
+          "node",
+          "modify.node"
+        ],
+        [
+          "explore",
+          "modify.explore"
+        ],
+        [
+          "extra",
+          "basic.extra"
+        ],
+        [
+          "graph",
+          "modify.graph"
+        ],
+        [
+          "uninit",
+          "basic.uninit"
+        ]
+      ]
+    }
+  ],
+  "normalization": {
+    "<ROOT>": "temporary project path",
+    "<MS>": "elapsed milliseconds in init/sync",
+    "<UTC>": "status.lastIndexed (non-null UTC timestamp)"
+  }
+}

@@ -1,0 +1,650 @@
+{
+  "unindexed.query": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "error: RustCodeGraph not initialized in <ROOT>. Run init() first.\n"
+  },
+  "unindexed.status": {
+    "exit": 0,
+    "stdout": {
+      "indexPath": "<ROOT>/.rustcodegraph",
+      "initialized": false,
+      "lastIndexed": null,
+      "projectPath": "<ROOT>",
+      "version": "2.9.13"
+    },
+    "stderr": ""
+  },
+  "basic.init": {
+    "exit": 0,
+    "stdout": "Initialized RustCodeGraph in <ROOT>\nIndexed 1 files, skipped 0, created 3 nodes and 3 edges in <MS>ms\n",
+    "stderr": ""
+  },
+  "basic.status": {
+    "exit": 0,
+    "stdout": {
+      "backend": "sqlite",
+      "edgeCount": 3,
+      "fileCount": 1,
+      "filesByLanguage": {
+        "typescript": 1
+      },
+      "indexPath": "<ROOT>/.rustcodegraph",
+      "initialized": true,
+      "lastIndexed": "<UTC>",
+      "nodeCount": 3,
+      "nodesByKind": {
+        "file": 1,
+        "function": 2
+      },
+      "projectPath": "<ROOT>",
+      "version": "2.9.13"
+    },
+    "stderr": ""
+  },
+  "basic.query": {
+    "exit": 0,
+    "stdout": [
+      {
+        "id": "function:cd940e39305f31e760c7a48163cdb85c",
+        "kind": "function",
+        "name": "outer",
+        "qualifiedName": "example.ts::outer",
+        "filePath": "example.ts",
+        "startLine": 2,
+        "signature": "()"
+      }
+    ],
+    "stderr": ""
+  },
+  "basic.callers": {
+    "exit": 0,
+    "stdout": "## Callers for `inner` (example.ts:1)\n- function `outer` at example.ts:2 via calls\n",
+    "stderr": ""
+  },
+  "basic.node": {
+    "exit": 0,
+    "stdout": "Found 1 definition(s) for `outer`:\n## outer (function)\n**Location:** example.ts:2\n- function `example.ts::outer` at example.ts:2\n### Source\n2\texport function outer() { return inner(); }\n\n### Trail - rustcodegraph_node any of these to follow it (no Read needed)\n**Calls ->** inner (example.ts:1) via calls\n",
+    "stderr": ""
+  },
+  "basic.explore": {
+    "exit": 0,
+    "stdout": "## Explore Results (2)\n\n## Flow (call path among the symbols you queried)\n- outer (example.ts:2) --calls--> inner (example.ts:1)\n### Source Code\n#### example.ts · full\n1\texport function inner() { return 5; }\n2\texport function outer() { return inner(); }\n3\t\n\n\nUncovered source anchors are gaps; use another rustcodegraph_explore or rustcodegraph_node with exact names for missing evidence. Treat returned source as already Read.\n\n\n### Blast radius\n- `inner`: 1 caller(s): outer (example.ts); no covering tests\n\n",
+    "stderr": ""
+  },
+  "basic.extra": {
+    "exit": 0,
+    "stdout": [],
+    "stderr": ""
+  },
+  "basic.graph": {
+    "nodes": [
+      [
+        "file:example.ts",
+        "file",
+        "example.ts",
+        "example.ts",
+        "example.ts",
+        1,
+        0,
+        2,
+        0,
+        null
+      ],
+      [
+        "function:6151c2b17a25ba450b9e3e89124f3e89",
+        "function",
+        "inner",
+        "example.ts::inner",
+        "example.ts",
+        1,
+        7,
+        1,
+        37,
+        "()"
+      ],
+      [
+        "function:cd940e39305f31e760c7a48163cdb85c",
+        "function",
+        "outer",
+        "example.ts::outer",
+        "example.ts",
+        2,
+        7,
+        2,
+        43,
+        "()"
+      ]
+    ],
+    "edges": [
+      [
+        "file:example.ts",
+        "function:6151c2b17a25ba450b9e3e89124f3e89",
+        "contains",
+        null,
+        null,
+        null,
+        "tree-sitter"
+      ],
+      [
+        "file:example.ts",
+        "function:cd940e39305f31e760c7a48163cdb85c",
+        "contains",
+        null,
+        null,
+        null,
+        "tree-sitter"
+      ],
+      [
+        "function:cd940e39305f31e760c7a48163cdb85c",
+        "function:6151c2b17a25ba450b9e3e89124f3e89",
+        "calls",
+        2,
+        33,
+        "{\"confidence\":0.9,\"resolvedBy\":\"exact-match\"}",
+        null
+      ]
+    ]
+  },
+  "basic.sync": {
+    "exit": 0,
+    "stdout": "Synced 0 changed file(s): 0 added, 0 modified, 0 removed in <MS>ms\n",
+    "stderr": "Opening database  Loading project\nScanning changes  Finding source files\nScanning changes  Loading file metadata\nScanning changes  Checking files  0/1  0%\nScanning changes  Checking files  1/1  100%\nScanning changes  Checking module configuration\nScanning changes  Checking pending references\nFinalizing index  Closing database\n"
+  },
+  "basic.default": {
+    "exit": 0,
+    "stdout": [
+      {
+        "id": 1,
+        "jsonrpc": "2.0",
+        "result": {
+          "capabilities": {
+            "tools": {}
+          },
+          "protocolVersion": "2024-11-05",
+          "serverInfo": {
+            "name": "rustcodegraph",
+            "version": "2.9.13"
+          }
+        }
+      },
+      {
+        "id": 2,
+        "jsonrpc": "2.0",
+        "result": {
+          "tools": [
+            "rustcodegraph_search",
+            "rustcodegraph_callers",
+            "rustcodegraph_callees",
+            "rustcodegraph_impact",
+            "rustcodegraph_node",
+            "rustcodegraph_explore",
+            "rustcodegraph_status",
+            "rustcodegraph_files"
+          ]
+        }
+      }
+    ],
+    "stderr": "[RustCodeGraph MCP] File watcher disabled by --no-watch\n"
+  },
+  "basic.selected": {
+    "exit": 0,
+    "stdout": [
+      {
+        "id": 1,
+        "jsonrpc": "2.0",
+        "result": {
+          "capabilities": {
+            "tools": {}
+          },
+          "protocolVersion": "2024-11-05",
+          "serverInfo": {
+            "name": "rustcodegraph",
+            "version": "2.9.13"
+          }
+        }
+      },
+      {
+        "id": 2,
+        "jsonrpc": "2.0",
+        "result": {
+          "tools": [
+            "rustcodegraph_search",
+            "rustcodegraph_node"
+          ]
+        }
+      }
+    ],
+    "stderr": "[RustCodeGraph MCP] File watcher disabled by --no-watch\n"
+  },
+  "basic.uninit": {
+    "exit": 0,
+    "stdout": "Removed RustCodeGraph data from <ROOT>\n",
+    "stderr": ""
+  },
+  "overload.init": {
+    "exit": 0,
+    "stdout": "Initialized RustCodeGraph in <ROOT>\nIndexed 1 files, skipped 0, created 2 nodes and 1 edges in <MS>ms\n",
+    "stderr": ""
+  },
+  "overload.status": {
+    "exit": 0,
+    "stdout": {
+      "backend": "sqlite",
+      "edgeCount": 1,
+      "fileCount": 1,
+      "filesByLanguage": {
+        "typescript": 1
+      },
+      "indexPath": "<ROOT>/.rustcodegraph",
+      "initialized": true,
+      "lastIndexed": "<UTC>",
+      "nodeCount": 2,
+      "nodesByKind": {
+        "file": 1,
+        "function": 1
+      },
+      "projectPath": "<ROOT>",
+      "version": "2.9.13"
+    },
+    "stderr": ""
+  },
+  "overload.query": {
+    "exit": 0,
+    "stdout": [
+      {
+        "id": "function:ba9d0b87f89231963f680af66915090a",
+        "kind": "function",
+        "name": "outer",
+        "qualifiedName": "example.ts::outer",
+        "filePath": "example.ts",
+        "startLine": 3,
+        "signature": "(value: number | string)"
+      }
+    ],
+    "stderr": ""
+  },
+  "overload.node": {
+    "exit": 0,
+    "stdout": "Found 1 definition(s) for `outer`:\n## outer (function)\n**Location:** example.ts:3\n- function `example.ts::outer` at example.ts:3\n### Source\n3\texport function outer(value: number | string) { return value; }\n",
+    "stderr": ""
+  },
+  "overload.graph": {
+    "nodes": [
+      [
+        "file:example.ts",
+        "file",
+        "example.ts",
+        "example.ts",
+        "example.ts",
+        1,
+        0,
+        3,
+        0,
+        null
+      ],
+      [
+        "function:ba9d0b87f89231963f680af66915090a",
+        "function",
+        "outer",
+        "example.ts::outer",
+        "example.ts",
+        3,
+        7,
+        3,
+        63,
+        "(value: number | string)"
+      ]
+    ],
+    "edges": [
+      [
+        "file:example.ts",
+        "function:ba9d0b87f89231963f680af66915090a",
+        "contains",
+        null,
+        null,
+        null,
+        "tree-sitter"
+      ]
+    ]
+  },
+  "modify.sync": {
+    "exit": 0,
+    "stdout": "Synced 1 changed file(s): 0 added, 1 modified, 0 removed in <MS>ms\n",
+    "stderr": "Opening database  Loading project\nScanning changes  Finding source files\nScanning changes  Loading file metadata\nScanning changes  Checking files  0/1  0%\nScanning changes  Checking files  1/1  100%\nScanning changes  Checking module configuration\nScanning changes  Finding affected files\nScanning changes  Finding module importers\nScanning changes  Resolving module importers  0/1  0%\nScanning changes  Resolving module importers  1/1  100%\nScanning files  Preparing index database\nScanning files  Finding source files\nParsing code  0/1  0%\nParsing code  1/1  100%  example.ts\nResolving references  Deduplicating symbols  0/3  0%\nResolving references  Deduplicating symbols  3/3  100%\nResolving references  Building lookup tables  0/3  0%\nResolving references  Building lookup tables  3/3  100%\nResolving references  Type hierarchy\nResolving references  Matching symbols  0/2  0%\nResolving references  Matching symbols  2/2  100%\nResolving references  Property types\nResolving references  Property types  0/3  0%\nResolving references  Property types  3/3  100%\nResolving references  Value references\nResolving references  Value references  0/1  0%\nResolving references  Value references  1/1  100%\nResolving references  Filtering shadowed names\nResolving references  Filtering shadowed names  0/1  0%\nResolving references  Filtering shadowed names  1/1  100%\nResolving references  Python includes\nResolving references  Python includes  0/1  0%\nResolving references  Python includes  1/1  100%\nResolving references  Test links\nResolving references  Test links  0/1  0%\nResolving references  Test links  1/1  100%\nResolving references  Deduplicating edges  0/2  0%\nResolving references  Deduplicating edges  2/2  100%\nResolving references  Merging named edges  0/2  0%\nResolving references  Merging named edges  2/2  100%\nWriting database  Starting transaction\nWriting database  Preparing changed paths\nWriting database  Recording changed paths  0/1  0%\nWriting database  Recording changed paths  1/1  100%\nWriting database  Saving incoming references\nWriting database  Clearing changed files  0/1  0%\nWriting database  Clearing changed files  1/1  100%\nWriting database  Saving index version\nWriting database  Files  0/1  0%\nWriting database  Files  1/1  100%\nWriting database  Nodes  0/3  0%\nWriting database  Nodes  3/3  100%\nWriting database  Edges  0/2  0%\nWriting database  Edges  2/2  100%\nWriting database  Pending references  0/2  0%\nWriting database  Pending references  2/2  100%\nWriting database  Restoring incoming references\nWriting database  Recording pending graph work\nWriting database  Committing transaction\nWriting database  Checkpointing WAL\nSynthesizing graph  Loading references\nSynthesizing graph  Preparing resolver\nSynthesizing graph  Queued references  0/2  0%\nSynthesizing graph  Queued references  2/2  100%\nSynthesizing graph  Chained calls\nSynthesizing graph  Inherited members\nSynthesizing graph  Finalizing resolved edges\nSynthesizing graph  Flushing resolved edges\nSynthesizing graph  Dynamic dispatch\nSynthesizing graph  Loading graph context\nSynthesizing graph  Normalizing routes\nSynthesizing graph  Go methods\nSynthesizing graph  Go implementations\nSynthesizing graph  ArkTS state  0/36  0%\nSynthesizing graph  Erlang behaviours  1/36  2%\nSynthesizing graph  Terraform state  2/36  5%\nSynthesizing graph  Field callbacks  3/36  8%\nSynthesizing graph  Closures  4/36  11%\nSynthesizing graph  Sockets  5/36  13%\nSynthesizing graph  Event emitters  6/36  16%\nSynthesizing graph  Redux thunks  7/36  19%\nSynthesizing graph  RTK Query  8/36  22%\nSynthesizing graph  Vue stores  9/36  25%\nSynthesizing graph  Celery  10/36  27%\nSynthesizing graph  Sidekiq  11/36  30%\nSynthesizing graph  MediatR  12/36  33%\nSynthesizing graph  Spring events  13/36  36%\nSynthesizing graph  Laravel events  14/36  38%\nSynthesizing graph  HTTP routes  15/36  41%\nSynthesizing graph  Message queues  16/36  44%\nSynthesizing graph  Tauri commands  17/36  47%\nSynthesizing graph  Tauri events  18/36  50%\nSynthesizing graph  React render  19/36  52%\nSynthesizing graph  JSX children  20/36  55%\nSynthesizing graph  Vue templates  21/36  58%\nSynthesizing graph  SvelteKit loads  22/36  61%\nSynthesizing graph  Pascal forms  23/36  63%\nSynthesizing graph  Go interfaces  24/36  66%\nSynthesizing graph  Flutter builds  25/36  69%\nSynthesizing graph  C++ overrides  26/36  72%\nSynthesizing graph  Interface overrides  27/36  75%\nSynthesizing graph  Kotlin actuals  28/36  77%\nSynthesizing graph  React Native events  29/36  80%\nSynthesizing graph  Fabric bindings  30/36  83%\nSynthesizing graph  Expo modules  31/36  86%\nSynthesizing graph  React Native bindings  32/36  88%\nSynthesizing graph  MyBatis  33/36  91%\nSynthesizing graph  Go gRPC  34/36  94%\nSynthesizing graph  Gin middleware  35/36  97%\nSynthesizing graph  Dynamic dispatch  36/36  100%\nSynthesizing graph  Clearing old registrations\nSynthesizing graph  Finalizing dynamic edges\nFinalizing index  Deduplicating stored edges\nFinalizing index  Completing graph update\nFinalizing index  Closing edge database\nFinalizing index  Releasing index buffers\nFinalizing index  Closing database\n"
+  },
+  "modify.node": {
+    "exit": 0,
+    "stdout": "Found 1 definition(s) for `outer`:\n## outer (function)\n**Location:** example.ts:2\n- function `example.ts::outer` at example.ts:2\n### Source\n2\texport function outer() { return inner() + inner(); }\n\n### Trail - rustcodegraph_node any of these to follow it (no Read needed)\n**Calls ->** inner (example.ts:1) via calls\n",
+    "stderr": ""
+  },
+  "modify.explore": {
+    "exit": 0,
+    "stdout": "## Explore Results (2)\n\n## Flow (call path among the symbols you queried)\n- outer (example.ts:2) --calls--> inner (example.ts:1)\n### Source Code\n#### example.ts · full\n1\texport function inner() { return 5; }\n2\texport function outer() { return inner() + inner(); }\n3\t\n\n\nUncovered source anchors are gaps; use another rustcodegraph_explore or rustcodegraph_node with exact names for missing evidence. Treat returned source as already Read.\n\n\n### Blast radius\n- `inner`: 1 caller(s): outer (example.ts); no covering tests\n\n",
+    "stderr": ""
+  },
+  "modify.graph": {
+    "nodes": [
+      [
+        "file:example.ts",
+        "file",
+        "example.ts",
+        "example.ts",
+        "example.ts",
+        1,
+        0,
+        2,
+        0,
+        null
+      ],
+      [
+        "function:6151c2b17a25ba450b9e3e89124f3e89",
+        "function",
+        "inner",
+        "example.ts::inner",
+        "example.ts",
+        1,
+        7,
+        1,
+        37,
+        "()"
+      ],
+      [
+        "function:cd940e39305f31e760c7a48163cdb85c",
+        "function",
+        "outer",
+        "example.ts::outer",
+        "example.ts",
+        2,
+        7,
+        2,
+        53,
+        "()"
+      ]
+    ],
+    "edges": [
+      [
+        "file:example.ts",
+        "function:6151c2b17a25ba450b9e3e89124f3e89",
+        "contains",
+        null,
+        null,
+        null,
+        "tree-sitter"
+      ],
+      [
+        "file:example.ts",
+        "function:cd940e39305f31e760c7a48163cdb85c",
+        "contains",
+        null,
+        null,
+        null,
+        "tree-sitter"
+      ],
+      [
+        "function:cd940e39305f31e760c7a48163cdb85c",
+        "function:6151c2b17a25ba450b9e3e89124f3e89",
+        "calls",
+        2,
+        33,
+        "{\"confidence\":0.9,\"resolvedBy\":\"exact-match\"}",
+        null
+      ]
+    ]
+  },
+  "add.sync": {
+    "exit": 0,
+    "stdout": "Synced 1 changed file(s): 1 added, 0 modified, 0 removed in <MS>ms\n",
+    "stderr": "Opening database  Loading project\nScanning changes  Finding source files\nScanning changes  Loading file metadata\nScanning changes  Checking files  0/2  0%\nScanning changes  Checking files  2/2  100%\nScanning changes  Checking module configuration\nScanning changes  Finding affected files\nScanning changes  Finding module importers\nScanning changes  Checking new module paths\nScanning changes  Resolving module importers  0/1  0%\nScanning changes  Resolving module importers  1/1  100%\nScanning files  Preparing index database\nScanning files  Finding source files\nParsing code  0/1  0%\nParsing code  1/1  100%  extra.ts\nResolving references  Deduplicating symbols  0/3  0%\nResolving references  Deduplicating symbols  3/3  100%\nResolving references  Building lookup tables  0/3  0%\nResolving references  Building lookup tables  3/3  100%\nResolving references  Type hierarchy\nResolving references  Property types\nResolving references  Property types  0/3  0%\nResolving references  Property types  3/3  100%\nResolving references  Value references\nResolving references  Value references  0/1  0%\nResolving references  Value references  1/1  100%\nResolving references  Filtering shadowed names\nResolving references  Filtering shadowed names  0/1  0%\nResolving references  Filtering shadowed names  1/1  100%\nResolving references  Python includes\nResolving references  Python includes  0/1  0%\nResolving references  Python includes  1/1  100%\nResolving references  Test links\nResolving references  Test links  0/1  0%\nResolving references  Test links  1/1  100%\nResolving references  Deduplicating edges  0/2  0%\nResolving references  Deduplicating edges  2/2  100%\nResolving references  Merging named edges  0/2  0%\nResolving references  Merging named edges  2/2  100%\nWriting database  Starting transaction\nWriting database  Preparing changed paths\nWriting database  Recording changed paths  0/1  0%\nWriting database  Recording changed paths  1/1  100%\nWriting database  Saving incoming references\nWriting database  Clearing changed files  0/1  0%\nWriting database  Clearing changed files  1/1  100%\nWriting database  Saving index version\nWriting database  Files  0/1  0%\nWriting database  Files  1/1  100%\nWriting database  Nodes  0/3  0%\nWriting database  Nodes  3/3  100%\nWriting database  Edges  0/2  0%\nWriting database  Edges  2/2  100%\nWriting database  Pending references  0/3  0%\nWriting database  Pending references  3/3  100%\nWriting database  Restoring incoming references\nWriting database  Recording pending graph work\nWriting database  Committing transaction\nWriting database  Checkpointing WAL\nSynthesizing graph  Loading references\nSynthesizing graph  Preparing resolver\nSynthesizing graph  Queued references  0/3  0%\nSynthesizing graph  Queued references  3/3  100%\nSynthesizing graph  Chained calls\nSynthesizing graph  Inherited members\nSynthesizing graph  Finalizing resolved edges\nSynthesizing graph  Flushing resolved edges\nSynthesizing graph  Dynamic dispatch\nSynthesizing graph  Loading graph context\nSynthesizing graph  Normalizing routes\nSynthesizing graph  Go methods\nSynthesizing graph  Go implementations\nSynthesizing graph  ArkTS state  0/36  0%\nSynthesizing graph  Erlang behaviours  1/36  2%\nSynthesizing graph  Terraform state  2/36  5%\nSynthesizing graph  Field callbacks  3/36  8%\nSynthesizing graph  Closures  4/36  11%\nSynthesizing graph  Sockets  5/36  13%\nSynthesizing graph  Event emitters  6/36  16%\nSynthesizing graph  Redux thunks  7/36  19%\nSynthesizing graph  RTK Query  8/36  22%\nSynthesizing graph  Vue stores  9/36  25%\nSynthesizing graph  Celery  10/36  27%\nSynthesizing graph  Sidekiq  11/36  30%\nSynthesizing graph  MediatR  12/36  33%\nSynthesizing graph  Spring events  13/36  36%\nSynthesizing graph  Laravel events  14/36  38%\nSynthesizing graph  HTTP routes  15/36  41%\nSynthesizing graph  Message queues  16/36  44%\nSynthesizing graph  Tauri commands  17/36  47%\nSynthesizing graph  Tauri events  18/36  50%\nSynthesizing graph  React render  19/36  52%\nSynthesizing graph  JSX children  20/36  55%\nSynthesizing graph  Vue templates  21/36  58%\nSynthesizing graph  SvelteKit loads  22/36  61%\nSynthesizing graph  Pascal forms  23/36  63%\nSynthesizing graph  Go interfaces  24/36  66%\nSynthesizing graph  Flutter builds  25/36  69%\nSynthesizing graph  C++ overrides  26/36  72%\nSynthesizing graph  Interface overrides  27/36  75%\nSynthesizing graph  Kotlin actuals  28/36  77%\nSynthesizing graph  React Native events  29/36  80%\nSynthesizing graph  Fabric bindings  30/36  83%\nSynthesizing graph  Expo modules  31/36  86%\nSynthesizing graph  React Native bindings  32/36  88%\nSynthesizing graph  MyBatis  33/36  91%\nSynthesizing graph  Go gRPC  34/36  94%\nSynthesizing graph  Gin middleware  35/36  97%\nSynthesizing graph  Dynamic dispatch  36/36  100%\nSynthesizing graph  Clearing old registrations\nSynthesizing graph  Finalizing dynamic edges\nFinalizing index  Deduplicating stored edges\nFinalizing index  Completing graph update\nFinalizing index  Closing edge database\nFinalizing index  Releasing index buffers\nFinalizing index  Closing database\n"
+  },
+  "add.status": {
+    "exit": 0,
+    "stdout": {
+      "backend": "sqlite",
+      "edgeCount": 8,
+      "fileCount": 2,
+      "filesByLanguage": {
+        "typescript": 2
+      },
+      "indexPath": "<ROOT>/.rustcodegraph",
+      "initialized": true,
+      "lastIndexed": "<UTC>",
+      "nodeCount": 6,
+      "nodesByKind": {
+        "file": 2,
+        "function": 3,
+        "import": 1
+      },
+      "projectPath": "<ROOT>",
+      "version": "2.9.13"
+    },
+    "stderr": ""
+  },
+  "add.query": {
+    "exit": 0,
+    "stdout": [
+      {
+        "id": "function:cd940e39305f31e760c7a48163cdb85c",
+        "kind": "function",
+        "name": "outer",
+        "qualifiedName": "example.ts::outer",
+        "filePath": "example.ts",
+        "startLine": 2,
+        "signature": "()"
+      },
+      {
+        "id": "import:7c9b88391f2e309a9eaf2a14a53ad5df",
+        "kind": "import",
+        "name": "./example",
+        "qualifiedName": "extra.ts::./example",
+        "filePath": "extra.ts",
+        "startLine": 1,
+        "signature": "import { outer } from './example';"
+      }
+    ],
+    "stderr": ""
+  },
+  "add.node": {
+    "exit": 0,
+    "stdout": "Found 1 definition(s) for `outer`:\n## outer (function)\n**Location:** example.ts:2\n- function `example.ts::outer` at example.ts:2\n### Source\n2\texport function outer() { return inner() + inner(); }\n\n### Trail - rustcodegraph_node any of these to follow it (no Read needed)\n**Calls ->** inner (example.ts:1) via calls\n**Called by <-** extra.ts (extra.ts:1) via imports, extra (extra.ts:2) via calls\n",
+    "stderr": ""
+  },
+  "add.explore": {
+    "exit": 0,
+    "stdout": "## Explore Results (3)\n\n## Flow (call path among the symbols you queried)\n- outer (example.ts:2) --calls--> inner (example.ts:1)\n### Source Code\n#### example.ts · full\n1\texport function inner() { return 5; }\n2\texport function outer() { return inner() + inner(); }\n3\t\n\n\nUncovered source anchors are gaps; use another rustcodegraph_explore or rustcodegraph_node with exact names for missing evidence. Treat returned source as already Read.\n\n\n### Blast radius\n- `inner`: 1 caller(s): outer (example.ts); no covering tests\n- `outer`: 1 caller(s): extra (extra.ts); no covering tests\n\n### Additional symbol locations (source not included)\n- extra.ts:1 — ./example\n\n",
+    "stderr": ""
+  },
+  "add.extra": {
+    "exit": 0,
+    "stdout": [
+      {
+        "id": "function:79c190d78b2e6beeaa23ae5599324af2",
+        "kind": "function",
+        "name": "extra",
+        "qualifiedName": "extra.ts::extra",
+        "filePath": "extra.ts",
+        "startLine": 2,
+        "signature": "()"
+      },
+      {
+        "id": "file:extra.ts",
+        "kind": "file",
+        "name": "extra.ts",
+        "qualifiedName": "extra.ts",
+        "filePath": "extra.ts",
+        "startLine": 1,
+        "signature": null
+      },
+      {
+        "id": "import:7c9b88391f2e309a9eaf2a14a53ad5df",
+        "kind": "import",
+        "name": "./example",
+        "qualifiedName": "extra.ts::./example",
+        "filePath": "extra.ts",
+        "startLine": 1,
+        "signature": "import { outer } from './example';"
+      }
+    ],
+    "stderr": ""
+  },
+  "add.graph": {
+    "nodes": [
+      [
+        "file:example.ts",
+        "file",
+        "example.ts",
+        "example.ts",
+        "example.ts",
+        1,
+        0,
+        2,
+        0,
+        null
+      ],
+      [
+        "file:extra.ts",
+        "file",
+        "extra.ts",
+        "extra.ts",
+        "extra.ts",
+        1,
+        0,
+        2,
+        0,
+        null
+      ],
+      [
+        "function:6151c2b17a25ba450b9e3e89124f3e89",
+        "function",
+        "inner",
+        "example.ts::inner",
+        "example.ts",
+        1,
+        7,
+        1,
+        37,
+        "()"
+      ],
+      [
+        "function:79c190d78b2e6beeaa23ae5599324af2",
+        "function",
+        "extra",
+        "extra.ts::extra",
+        "extra.ts",
+        2,
+        7,
+        2,
+        43,
+        "()"
+      ],
+      [
+        "function:cd940e39305f31e760c7a48163cdb85c",
+        "function",
+        "outer",
+        "example.ts::outer",
+        "example.ts",
+        2,
+        7,
+        2,
+        53,
+        "()"
+      ],
+      [
+        "import:7c9b88391f2e309a9eaf2a14a53ad5df",
+        "import",
+        "./example",
+        "extra.ts::./example",
+        "extra.ts",
+        1,
+        0,
+        1,
+        34,
+        "import { outer } from './example';"
+      ]
+    ],
+    "edges": [
+      [
+        "file:example.ts",
+        "function:6151c2b17a25ba450b9e3e89124f3e89",
+        "contains",
+        null,
+        null,
+        null,
+        "tree-sitter"
+      ],
+      [
+        "file:example.ts",
+        "function:cd940e39305f31e760c7a48163cdb85c",
+        "contains",
+        null,
+        null,
+        null,
+        "tree-sitter"
+      ],
+      [
+        "file:extra.ts",
+        "file:example.ts",
+        "imports",
+        1,
+        0,
+        "{\"confidence\":0.9,\"resolvedBy\":\"import\"}",
+        null
+      ],
+      [
+        "file:extra.ts",
+        "function:79c190d78b2e6beeaa23ae5599324af2",
+        "contains",
+        null,
+        null,
+        null,
+        "tree-sitter"
+      ],
+      [
+        "file:extra.ts",
+        "function:cd940e39305f31e760c7a48163cdb85c",
+        "imports",
+        1,
+        9,
+        "{\"confidence\":0.9,\"resolvedBy\":\"import\"}",
+        null
+      ],
+      [
+        "file:extra.ts",
+        "import:7c9b88391f2e309a9eaf2a14a53ad5df",
+        "contains",
+        null,
+        null,
+        null,
+        "tree-sitter"
+      ],
+      [
+        "function:79c190d78b2e6beeaa23ae5599324af2",
+        "function:cd940e39305f31e760c7a48163cdb85c",
+        "calls",
+        2,
+        33,
+        "{\"confidence\":0.9,\"resolvedBy\":\"import\"}",
+        null
+      ],
+      [
+        "function:cd940e39305f31e760c7a48163cdb85c",
+        "function:6151c2b17a25ba450b9e3e89124f3e89",
+        "calls",
+        2,
+        33,
+        "{\"confidence\":0.9,\"resolvedBy\":\"exact-match\"}",
+        null
+      ]
+    ]
+  },
+  "addFull.init": {
+    "exit": 0,
+    "stdout": "Initialized RustCodeGraph in <ROOT>\nIndexed 2 files, skipped 0, created 6 nodes and 8 edges in <MS>ms\n",
+    "stderr": ""
+  },
+  "delete.sync": {
+    "exit": 0,
+    "stdout": "Synced 1 changed file(s): 0 added, 0 modified, 1 removed in <MS>ms\n",
+    "stderr": "Opening database  Loading project\nScanning changes  Finding source files\nScanning changes  Loading file metadata\nScanning changes  Checking files  0/1  0%\nScanning changes  Checking files  1/1  100%\nScanning changes  Checking module configuration\nScanning changes  Finding affected files\nScanning changes  Finding module importers\nScanning changes  Resolving module importers  0/1  0%\nScanning changes  Resolving module importers  1/1  100%\nScanning files  Preparing index database\nScanning files  Finding source files\nResolving references  Deduplicating symbols\nResolving references  Type hierarchy\nResolving references  Property types\nResolving references  Value references\nResolving references  Filtering shadowed names\nResolving references  Python includes\nResolving references  Test links\nResolving references  Deduplicating edges\nWriting database  Starting transaction\nWriting database  Preparing changed paths\nWriting database  Recording changed paths  0/1  0%\nWriting database  Recording changed paths  1/1  100%\nWriting database  Saving incoming references\nWriting database  Clearing changed files  0/1  0%\nWriting database  Clearing changed files  1/1  100%\nWriting database  Restoring incoming references\nWriting database  Recording pending graph work\nWriting database  Committing transaction\nWriting database  Checkpointing WAL\nSynthesizing graph  Loading references\nSynthesizing graph  Preparing resolver\nSynthesizing graph  Queued references\nSynthesizing graph  Chained calls\nSynthesizing graph  Inherited members\nSynthesizing graph  Finalizing resolved edges\nSynthesizing graph  Flushing resolved edges\nSynthesizing graph  Dynamic dispatch\nSynthesizing graph  Loading graph context\nSynthesizing graph  Normalizing routes\nSynthesizing graph  Go methods\nSynthesizing graph  Go implementations\nSynthesizing graph  ArkTS state  0/36  0%\nSynthesizing graph  Erlang behaviours  1/36  2%\nSynthesizing graph  Terraform state  2/36  5%\nSynthesizing graph  Field callbacks  3/36  8%\nSynthesizing graph  Closures  4/36  11%\nSynthesizing graph  Sockets  5/36  13%\nSynthesizing graph  Event emitters  6/36  16%\nSynthesizing graph  Redux thunks  7/36  19%\nSynthesizing graph  RTK Query  8/36  22%\nSynthesizing graph  Vue stores  9/36  25%\nSynthesizing graph  Celery  10/36  27%\nSynthesizing graph  Sidekiq  11/36  30%\nSynthesizing graph  MediatR  12/36  33%\nSynthesizing graph  Spring events  13/36  36%\nSynthesizing graph  Laravel events  14/36  38%\nSynthesizing graph  HTTP routes  15/36  41%\nSynthesizing graph  Message queues  16/36  44%\nSynthesizing graph  Tauri commands  17/36  47%\nSynthesizing graph  Tauri events  18/36  50%\nSynthesizing graph  React render  19/36  52%\nSynthesizing graph  JSX children  20/36  55%\nSynthesizing graph  Vue templates  21/36  58%\nSynthesizing graph  SvelteKit loads  22/36  61%\nSynthesizing graph  Pascal forms  23/36  63%\nSynthesizing graph  Go interfaces  24/36  66%\nSynthesizing graph  Flutter builds  25/36  69%\nSynthesizing graph  C++ overrides  26/36  72%\nSynthesizing graph  Interface overrides  27/36  75%\nSynthesizing graph  Kotlin actuals  28/36  77%\nSynthesizing graph  React Native events  29/36  80%\nSynthesizing graph  Fabric bindings  30/36  83%\nSynthesizing graph  Expo modules  31/36  86%\nSynthesizing graph  React Native bindings  32/36  88%\nSynthesizing graph  MyBatis  33/36  91%\nSynthesizing graph  Go gRPC  34/36  94%\nSynthesizing graph  Gin middleware  35/36  97%\nSynthesizing graph  Dynamic dispatch  36/36  100%\nSynthesizing graph  Clearing old registrations\nSynthesizing graph  Finalizing dynamic edges\nFinalizing index  Deduplicating stored edges\nFinalizing index  Completing graph update\nFinalizing index  Closing edge database\nFinalizing index  Releasing index buffers\nFinalizing index  Closing database\n"
+  }
+}
