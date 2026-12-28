@@ -14,6 +14,7 @@ int bcg_sql_open(const char *path, int ro, uint64_t *out) {
 }
 
 int bcg_sql_close(uint64_t h) { return sqlite3_close_v2(DB(h)); }
+int bcg_sql_extended_error(uint64_t h) { return sqlite3_extended_errcode(DB(h)); }
 int bcg_sql_auto(uint64_t h) { return sqlite3_get_autocommit(DB(h)); }
 int bcg_sql_exec(uint64_t h, const char *sql) {
     return sqlite3_exec(DB(h), sql, NULL, NULL, NULL);

@@ -292,8 +292,11 @@ priv fn ScriptIndex.lookup(mut index: ScriptIndex, mut ctx: ResolutionContext, f
                 }
             }
             if spec.is_empty() {
+                // Extracted top-level names use the basename. The file lookup
+                // already scopes identical index.ts declarations to one package.
+                let base = std.path.file_name(file) ?? file.clone()
                 for node in ctx.get_nodes_in_file(file)? {
-                    if node.qualified_name == "$file::$next" && node.kind != .Import && node.kind != .Export &&
+                    if (node.qualified_name == "$file::$next" || node.qualified_name == "$base::$next") && node.kind != .Import && node.kind != .Export &&
                         node.kind != .Method && node.kind != .Interface && node.kind != .TypeAlias {
                         return ScriptResolution { target: .Some(node.clone()), reason: .Resolved }
                     }

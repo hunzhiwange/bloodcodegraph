@@ -1,0 +1,75 @@
+namespace bloodcodegraph.api
+
+// As in the SDK, automatic maintenance is best effort. Explicit try_sync
+// reports errors separately from a successful empty scan.
+pub fn CodeGraph.init(root: str, raw: str, options: InitOptions) -> CodeGraph
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { ProjectError, std.sys.IoError, bloodcodegraph.db.SqlError } {
+    let g = CodeGraph.init_sync(root, raw)?
+    if options.index { let _: Option<bloodcodegraph.model.IndexResult> = try g.index_all() }
+    move g
+}
+
+pub fn CodeGraph.open(root: str, raw: str, options: OpenOptions) -> CodeGraph
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { ProjectError, std.sys.IoError, bloodcodegraph.db.SqlError } {
+    if options.read_only { return CodeGraph.open_read_only(root, raw)? }
+    let g = CodeGraph.open_sync(root, raw)?
+    if options.sync { let _ = g.sync() }
+    move g
+}
+
+pub fn CodeGraph.get_changed_files(g: CodeGraph) -> bloodcodegraph.model.ChangedFiles
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, bloodcodegraph.db.Sqlite }
+    fails { ProjectError, std.sys.IoError, bloodcodegraph.db.SqlError } {
+    let path = checked_path(g.project_root, g.directory)?
+    let ctx = bloodcodegraph.resolve.ResolutionContext.new(g.project_root, bloodcodegraph.db.open_sqlite(path, true)?)
+    defer ctx.close()
+    bloodcodegraph.index.changed_files(g.connection()?, mut ctx)?
+}
+
+pub fn CodeGraph.sync(g: CodeGraph) -> bloodcodegraph.model.SyncResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+    g.sync_with_progress { _ => }
+}
+
+pub fn CodeGraph.sync_with_progress(g: CodeGraph,
+    progress: |bloodcodegraph.model.IndexProgress| -> () from { progress }) -> bloodcodegraph.model.SyncResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+    let start = std.sys.Clock.now()
+    g.try_sync_with_progress(progress) ?? bloodcodegraph.model.SyncResult {
+        files_checked: 0, files_added: 0, files_modified: 0, files_removed: 0, nodes_updated: 0,
+        duration_ms: (std.sys.Clock.now() - start) / 1000000, memory_skipped: false }
+}
+
+pub fn CodeGraph.try_sync(g: CodeGraph) -> bloodcodegraph.model.SyncResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { ProjectError, std.sys.IoError, bloodcodegraph.db.SqlError, regex.Refused } {
+    g.try_sync_with_progress { _ => }?
+}
+
+pub fn CodeGraph.try_sync_with_progress(g: CodeGraph,
+    progress: |bloodcodegraph.model.IndexProgress| -> () from { progress }) -> bloodcodegraph.model.SyncResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { ProjectError, std.sys.IoError, bloodcodegraph.db.SqlError, regex.Refused } {
+    g.reconcile(.Full, progress)?
+}
+
+pub fn CodeGraph.sync_watch_batch_with_progress(g: CodeGraph, paths: Vec<str>,
+    progress: |bloodcodegraph.model.IndexProgress| -> () from { progress }) -> bloodcodegraph.model.SyncResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { ProjectError, std.sys.IoError, bloodcodegraph.db.SqlError, regex.Refused } {
+    g.reconcile(.Watch(paths.clone()), progress)?
+}
+
+priv fn CodeGraph.reconcile(g: CodeGraph, mode: bloodcodegraph.index.ScanMode,
+    progress: |bloodcodegraph.model.IndexProgress| -> () from { progress }) -> bloodcodegraph.model.SyncResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { ProjectError, std.sys.IoError, bloodcodegraph.db.SqlError, regex.Refused } {
+    let owner = maintenance_lock(g)?
+    defer bloodcodegraph.project.release_project_lock(owner)
+    let path = checked_path(g.project_root, g.directory)?
+    let ctx = bloodcodegraph.resolve.ResolutionContext.new(g.project_root, bloodcodegraph.db.open_sqlite(path, false)?)
+    defer ctx.close()
+    bloodcodegraph.index.reconcile_project(g.connection()?, mut ctx, mode, progress)?
+}

@@ -1,0 +1,177 @@
+namespace bloodcodegraph.index
+
+priv fn manifest_maps(mut ctx: bloodcodegraph.resolve.ResolutionContext, files: Vec<str>)
+    -> bloodcodegraph.resolve.ModuleMaps needs { std.sys.Fs, bloodcodegraph.db.Sqlite }
+    fails { bloodcodegraph.db.SqlError } {
+    ctx.set_manifest(.Some(files.clone()))
+    defer ctx.set_manifest(.None)
+    bloodcodegraph.resolve.load_module_maps(mut ctx)?
+}
+
+priv fn module_config_stamp(maps: bloodcodegraph.resolve.ModuleMaps) -> str {
+    if maps.patterns.is_empty() && maps.packages.is_empty() { return "default" }
+    let rules: Vec<str> = []
+    for p in maps.patterns {
+        rules.push(std.json.encode<Vec<str>>([p.prefix.clone(), p.suffix.clone(), std.json.encode(p.wildcard), std.json.encode(p.replacements)]))
+    }
+    let packages: Vec<str> = []
+    for key in maps.packages.keys() {
+        let member = maps.packages.get_view(key) ?? continue
+        packages.push(std.json.encode<Vec<str>>([key.clone(), member.dir.clone()]))
+    }
+    packages.sort()
+    hash_content(std.json.encode<Vec<str>>([maps.base_url.clone(), std.json.encode(rules), std.json.encode(packages)]))
+}
+
+priv fn save_config(db: bloodcodegraph.db.Connection, stamp: str)
+    needs { std.sys.Clock, bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    db.graph_change(r#"
+        INSERT INTO project_metadata VALUES('script_module_config',?,?)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+    "#, [.Text(stamp.clone()), .Integer(std.sys.Clock.wall().ns / 1000000)])?
+}
+
+priv fn scan_config(db: bloodcodegraph.db.Connection, maps: bloodcodegraph.resolve.ModuleMaps, mut delta: FileChanges)
+    -> Option<str> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let stamp = module_config_stamp(maps)
+    let previous = db.graph_strings("SELECT value FROM project_metadata WHERE key='script_module_config'")?
+    if (previous.is_empty() && stamp == "default") || previous == [stamp.clone()] { return .None }
+    let seen = Set.new<str>()
+    for path in delta.removed { let _ = seen.insert(path.clone()) }
+    for path in delta.modified { let _ = seen.insert(path.clone()) }
+    for path in db.graph_strings(r#"
+        SELECT DISTINCT file_path FROM nodes WHERE kind IN ('import','export')
+        AND language IN ('typescript','tsx','javascript','jsx') AND name NOT LIKE '.%'
+    "#)? {
+        if seen.insert(path.clone()) { delta.modified.push(path.clone()) }
+    }
+    delta.modified.sort()
+    .Some(stamp)
+}
+
+priv fn check_scan(delta: FileChanges) fails { bloodcodegraph.db.SqlError } {
+    if !delta.uncertain.is_empty() { fail build_error(delta.uncertain[0], "Unable to verify source") }
+}
+
+pub fn changed_files(db: bloodcodegraph.db.Connection, mut ctx: bloodcodegraph.resolve.ResolutionContext)
+    -> bloodcodegraph.model.ChangedFiles needs { std.sys.Fs, std.sys.Env, std.sys.Process, bloodcodegraph.db.Sqlite }
+    fails { std.sys.IoError, bloodcodegraph.db.SqlError } {
+    let delta = scan_changes(db, ctx.get_project_root(), .Full)?
+    check_scan(delta)?
+    let maps = manifest_maps(mut ctx, delta.sources)?
+    let _ = scan_config(db, maps, mut delta)?
+    bloodcodegraph.model.ChangedFiles { added: delta.added.clone(), modified: delta.modified.clone(), removed: delta.removed.clone() }
+}
+
+priv fn affected(db: bloodcodegraph.db.Connection, delta: FileChanges, paths: Vec<str>,
+    move maps: bloodcodegraph.resolve.ModuleMaps) -> Vec<str>
+    needs { std.sys.Fs, bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let selected = Set.new<str>()
+    let languages = Set.new<bloodcodegraph.model.Language>()
+    let cxx = false
+    let gpu = false
+    for path in paths {
+        let _ = selected.insert(path.clone())
+        let lang = bloodcodegraph.extract.detect_language(path, .None)
+        match lang {
+            .C | .Cpp => cxx = true,
+            .Terraform | .Solidity | .Erlang | .Vbnet | .Cobol | .Cfml | .Arkts => { let _ = languages.insert(lang) }
+            _ => {}
+        }
+    }
+    if cxx {
+        for group in [paths.clone(), delta.sources.clone()] {
+            for path in group {
+                let lower = std.text.ascii_lower_str(path)
+                if lower.ends_with(".cu") || lower.ends_with(".cuh") || lower.ends_with(".metal") { gpu = true; break }
+            }
+        }
+    }
+    if gpu || !languages.is_empty() {
+        for path in delta.sources {
+            let lang = bloodcodegraph.extract.detect_language(path, .None)
+            if languages.contains(lang) || (gpu && (lang == .C || lang == .Cpp)) { let _ = selected.insert(path.clone()) }
+        }
+    }
+    // A previously missing module has no incoming edge. Resolve stored
+    // specifiers against the new manifest, including emitted JS extensions.
+    let added = Set.new<str>()
+    for path in delta.added {
+        match bloodcodegraph.extract.detect_language(path, .None) {
+            .TypeScript | .Tsx | .JavaScript | .Jsx => { let _ = added.insert(path.clone()) }
+            _ => {}
+        }
+    }
+    if !added.is_empty() {
+        let index = bloodcodegraph.resolve.ScriptIndex.new(move maps)
+        let rows = db.prepare("SELECT DISTINCT file_path,name FROM nodes WHERE kind IN ('import','export') AND language IN ('typescript','tsx','javascript','jsx')")?
+        defer rows.finalize()
+        while rows.step()? {
+            let path = rows.graph_text(0)?
+            if index.path(path, rows.graph_text(1)?) is .Some(target) && added.contains(target) {
+                let _ = selected.insert(path.clone())
+            }
+        }
+    }
+    // UNION also bounds cyclic re-exports. Only forwarding modules need
+    // another hop, ordinary importers are leaves.
+    let rows = db.prepare(r#"
+        WITH RECURSIVE affected(path,forward) AS (
+            SELECT value,1 FROM json_each(?)
+            UNION
+            SELECT s.file_path, s.language='nix' OR e.kind='exports'
+            FROM affected a JOIN nodes t ON t.file_path=a.path AND t.kind='file'
+            JOIN edges e ON e.target=t.id JOIN nodes s ON s.id=e.source
+            WHERE a.forward AND e.kind IN ('imports','exports')
+              AND s.language IN ('typescript','tsx','javascript','jsx','nix')
+        ) SELECT DISTINCT path FROM affected ORDER BY path
+    "#)?
+    defer rows.finalize()
+    rows.bind(1, .Text(std.json.encode(selected.items_view().to_vec())))?
+    let result: Vec<str> = []
+    while rows.step()? { result.push(rows.graph_text(0)?) }
+    move result
+}
+
+pub fn reconcile_project(db: bloodcodegraph.db.Connection, mut ctx: bloodcodegraph.resolve.ResolutionContext,
+    mode: ScanMode, progress: |bloodcodegraph.model.IndexProgress| -> () from { progress })
+    -> bloodcodegraph.model.SyncResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { std.sys.IoError, bloodcodegraph.db.SqlError, regex.Refused } {
+    let start = std.sys.Clock.now()
+    let root = ctx.get_project_root()
+    progress(bloodcodegraph.model.IndexProgress { phase: "Scanning changes", step: .Some("Finding source files"), current: 0, total: 0 })
+    let delta = scan_changes(db, root, mode)?
+    check_scan(delta)?
+    refresh_verified(db, delta.verified)?
+    let manifest = delta.sources.clone()
+    if !delta.full_scan && (!delta.added.is_empty() || !delta.modified.is_empty() || !delta.removed.is_empty()) {
+        manifest = bloodcodegraph.project.try_scan_directory(root)?.files
+    }
+    let maps = manifest_maps(mut ctx, manifest)?
+    let config: Option<str> = if delta.full_scan { scan_config(db, maps, mut delta)? } else { .None }
+    let paths = delta.added.clone()
+    for path in delta.modified { paths.push(path.clone()) }
+    for path in delta.removed { paths.push(path.clone()) }
+    let result = bloodcodegraph.model.SyncResult { files_checked: delta.sources.len(), files_added: delta.added.len(),
+        files_modified: delta.modified.len(), files_removed: delta.removed.len(), nodes_updated: 0, duration_ms: 0, memory_skipped: false }
+    if !paths.is_empty() {
+        progress(bloodcodegraph.model.IndexProgress { phase: "Scanning changes", step: .Some("Finding affected files"), current: 0, total: 0 })
+        let selected = affected(db, delta, paths, move maps)?
+        let batch = build_manifest(db, mut ctx, move manifest, .Some(selected), config, start, progress)?
+        result.nodes_updated = batch.nodes_created
+        result.changed_file_paths = .Some(paths)
+    } else {
+        progress(bloodcodegraph.model.IndexProgress { phase: "Scanning changes", step: .Some("Checking pending references"), current: 0, total: 0 })
+        if config is .Some(value) { save_config(db, value)? }
+        let pending = !db.graph_strings("SELECT key FROM project_metadata WHERE key='pending_graph_finalization'")?.is_empty()
+        let queued = edge_stat(db, "SELECT EXISTS(SELECT 1 FROM unresolved_refs)")? != 0
+        if queued && !pending {
+            db.graph_change("INSERT OR IGNORE INTO project_metadata VALUES('pending_graph_finalization',hex(randomblob(16)),?)",
+                [.Integer(std.sys.Clock.wall().ns / 1000000)])?
+        }
+        if queued || pending { finalize_index(db, mut ctx, progress)? }
+    }
+    result.duration_ms = (std.sys.Clock.now() - start) / 1000000
+    result
+}

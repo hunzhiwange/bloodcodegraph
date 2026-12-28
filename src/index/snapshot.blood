@@ -24,6 +24,7 @@ pub enum SnapshotRead { Ready(FileSnapshot), Missing, Invalid, Uncertain }
 
 /// Invalid UTF-8 also retires a tracked file. Uncertain paths must be retried.
 pub struct FileChanges {
+    pub sources: Vec<str> = []
     pub added: Vec<str> = []
     pub modified: Vec<str> = []
     pub removed: Vec<str> = []
@@ -155,6 +156,7 @@ pub fn scan_changes(db: bloodcodegraph.db.Connection, root: str, mode: ScanMode)
     for path in paths {
         if seen.get_view(path) is .Some(_) { continue }
         seen.insert(path.clone(), true)
+        delta.sources.push(path.clone())
         let old = tracked.get_cloned(path)
         if full && old is .Some(s) {
             if bloodcodegraph.project.within_root(root, path) is .Ready(file) {

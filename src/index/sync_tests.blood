@@ -1,0 +1,199 @@
+namespace bloodcodegraph.index
+
+priv fn compare_full(g: bloodcodegraph.api.CodeGraph, root: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { bloodcodegraph.api.ProjectError, std.sys.IoError, bloodcodegraph.db.SqlError, regex.Refused } {
+    let fresh = bloodcodegraph.api.CodeGraph.init_sync(root, "")?
+    defer fresh.destroy()
+    let _ = fresh.index_all()?
+    for sql in [
+        "SELECT json_array(id,kind,name,qualified_name,file_path,language,start_line,end_line,start_column,end_column,docstring,signature,visibility,is_exported,is_async,is_static,is_abstract,decorators,type_parameters,return_type) FROM nodes ORDER BY 1",
+        "SELECT json_array(source,target,kind,line,col,metadata,provenance) FROM edges ORDER BY 1"
+    ] {
+        let expected = fresh.connection()?.graph_strings(sql)?
+        let actual = g.connection()?.graph_strings(sql)?
+        assert actual == expected
+    }
+    let _ = fresh.uninitialize(true)?
+}
+
+test "alias changes rebind barrel callers and recover missing emitted targets" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let other = std.r#test.TempDir.new()?
+        defer other.close_quiet()
+        let root = tmp.path()
+        let roots = [root.clone(), other.path().clone()]
+        for dir in roots {
+            std.sys.write_text("$dir/tsconfig.json", r#"{"compilerOptions":{"paths":{"@api":["one.js"]}}}"#)?
+            std.sys.write_text("$dir/one.ts", "export function work() { return 1 }")?
+            std.sys.write_text("$dir/two.ts", "export function work() { return 2 }")?
+            std.sys.write_text("$dir/bar.ts", "export { work } from '@api';")?
+            std.sys.write_text("$dir/public.ts", "export { work } from './bar';")?
+            std.sys.write_text("$dir/main.ts", "import { work } from './public';\nexport function run(){ work() }")?
+        }
+        let g = bloodcodegraph.api.CodeGraph.init(root, "", bloodcodegraph.api.InitOptions { index: true })?
+        defer g.destroy()
+        let db = g.connection()?
+        let sql = "SELECT t.file_path FROM edges e JOIN nodes s ON s.id=e.source JOIN nodes t ON t.id=e.target WHERE s.name='run' AND e.kind='calls'"
+        assert db.graph_strings(sql)? == ["one.ts"]
+        assert g.try_sync()?.changed_file_paths.is_none()
+        for dir in roots {
+            std.sys.write_text("$dir/tsconfig.json", r#"{"compilerOptions":{"paths":{"@api":["two.js"]}}}"#)?
+        }
+        assert g.get_changed_files()?.modified == ["bar.ts"]
+        assert g.try_sync()?.files_modified == 1
+        assert db.graph_strings(sql)? == ["two.ts"]
+        compare_full(g, other.path())?
+        for dir in roots { std.sys.write_text("$dir/two.ts", "export function work(x?: number) { return x }")? }
+        assert g.try_sync()?.changed_file_paths == .Some(["two.ts"])
+        assert db.graph_strings(sql)? == ["two.ts"]
+        compare_full(g, other.path())?
+        for dir in roots { std.sys.Fs.remove("$dir/two.ts")? }
+        assert g.try_sync()?.files_removed == 1
+        assert db.graph_strings(sql)?.is_empty()
+        compare_full(g, other.path())?
+        for dir in roots { std.sys.write_text("$dir/two.ts", "export function work(x?: number) { return x }")? }
+        assert g.try_sync()?.files_added == 1
+        assert db.graph_strings(sql)? == ["two.ts"]
+        compare_full(g, other.path())?
+        for dir in roots {
+            std.sys.Fs.remove("$dir/two.ts")?
+            std.sys.write_text("$dir/renamed.ts", "export function work(x?: number, y?: number) { return x }")?
+            std.sys.write_text("$dir/tsconfig.json", r#"{"compilerOptions":{"paths":{"@api":["renamed.js"]}}}"#)?
+        }
+        let renamed = g.try_sync()?
+        assert renamed.changed_file_paths == .Some(["renamed.ts","bar.ts","two.ts"])
+        assert db.graph_strings(sql)? == ["renamed.ts"]
+        compare_full(g, other.path())?
+        std.sys.write_text("$root/tsconfig.json", r#"{"compilerOptions":{"strict":true,"paths":{"@api":["renamed.js"]}}}"#)?
+        assert g.try_sync()?.changed_file_paths.is_none()
+    }
+}
+
+test "queued references and interrupted finalization retry without edits then stop writing" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let g = bloodcodegraph.api.CodeGraph.init_sync(root, "")?
+        defer g.destroy()
+        let db = g.connection()?
+        std.sys.write_text("$root/lib.py", "def compute(): return 3")?
+        let _ = g.index_all()?
+        db.exec(r#"
+            UPDATE project_metadata SET value='28' WHERE key='indexed_with_extraction_version';
+            CREATE TRIGGER block_queue BEFORE DELETE ON unresolved_refs BEGIN SELECT RAISE(ABORT,'queue failed'); END
+        "#)?
+        std.sys.write_text("$root/main.py", "from lib import compute\ndef start(): return compute()")?
+        let failed: Option<bloodcodegraph.model.SyncResult> = try g.try_sync()
+        assert failed.is_none() && db.get_unresolved_references_count()? > 0
+        assert g.get_changed_files()?.added.is_empty()
+        db.exec(r#"
+            DROP TRIGGER block_queue;
+            DELETE FROM project_metadata WHERE key='pending_graph_finalization';
+            CREATE TRIGGER block_finish BEFORE DELETE ON project_metadata WHEN OLD.key='pending_graph_finalization'
+            BEGIN SELECT RAISE(ABORT,'finish failed'); END
+        "#)?
+        let interrupted: Option<bloodcodegraph.model.SyncResult> = try g.try_sync()
+        assert interrupted.is_none() && db.get_unresolved_references_count()? == 0
+        assert db.graph_strings("SELECT key FROM project_metadata WHERE key='pending_graph_finalization'")? == ["pending_graph_finalization"]
+        db.exec("DROP TRIGGER block_finish")?
+        let phases: Vec<str> = []
+        let retried = g.try_sync_with_progress { p => phases.push(p.phase.clone()) }?
+        assert retried.changed_file_paths.is_none() && retried.nodes_updated == 0
+        assert phases.contains("Finalizing index") && g.status()?.stale
+        assert db.graph_strings("SELECT key FROM project_metadata WHERE key LIKE 'pending_%'")?.is_empty()
+        assert db.graph_strings("SELECT s.name FROM edges e JOIN nodes s ON s.id=e.source JOIN nodes t ON t.id=e.target WHERE e.kind='calls' AND t.name='compute'")? == ["start"]
+        let observer = bloodcodegraph.db.open_graph(root, "")?
+        defer observer.close()
+        let before = edge_stat(observer, "PRAGMA data_version")?
+        let changes = edge_stat(db, "SELECT total_changes()")?
+        let idle = g.try_sync()?
+        assert idle.files_checked == 2 && idle.changed_file_paths.is_none()
+        assert before == edge_stat(observer, "PRAGMA data_version")? && changes == edge_stat(db, "SELECT total_changes()")?
+    }
+}
+
+test "workspace rename rolls back failed config replacement and open retries unchanged callers" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.write_text("$root/package.json", r#"{"workspaces":["libs/*"]}"#)?
+        for name in ["one","two"] {
+            std.sys.Fs.make_dir_all("$root/libs/$name")?
+            std.sys.write_text("$root/libs/$name/package.json", "{\"name\":\"$name\"}")?
+            std.sys.write_text("$root/libs/$name/index.ts", "export function work() {}")?
+        }
+        std.sys.write_text("$root/main.ts", "import { work } from 'one';\nfunction run(){ work() }")?
+        let g = bloodcodegraph.api.CodeGraph.init_sync(root, "")?
+        defer g.destroy()
+        let _ = g.index_all()?
+        let sql = "SELECT t.file_path FROM edges e JOIN nodes s ON s.id=e.source JOIN nodes t ON t.id=e.target WHERE s.name='run' AND e.kind='calls'"
+        assert g.connection()?.graph_strings(sql)? == ["libs/one/index.ts"]
+        std.sys.write_text("$root/libs/one/package.json", r#"{"name":"old"}"#)?
+        std.sys.write_text("$root/libs/two/package.json", r#"{"name":"one"}"#)?
+        g.connection()?.exec("CREATE TRIGGER fail_config BEFORE UPDATE ON project_metadata WHEN NEW.key='script_module_config' BEGIN SELECT RAISE(ABORT,'config failed'); END")?
+        let failed: Option<bloodcodegraph.model.SyncResult> = try g.try_sync()
+        assert failed.is_none() && g.connection()?.graph_strings(sql)? == ["libs/one/index.ts"]
+        g.connection()?.exec("DROP TRIGGER fail_config")?
+        g.close()
+        let ro = bloodcodegraph.api.CodeGraph.open(root, "", bloodcodegraph.api.OpenOptions { read_only: true, sync: true })?
+        defer ro.destroy()
+        assert ro.get_changed_files()?.modified == ["main.ts"]
+        assert ro.connection()?.graph_strings(sql)? == ["libs/one/index.ts"]
+        let reopened = bloodcodegraph.api.CodeGraph.open(root, "", bloodcodegraph.api.OpenOptions { sync: true })?
+        defer reopened.destroy()
+        assert reopened.connection()?.graph_strings(sql)? == ["libs/two/index.ts"]
+        assert reopened.sync().changed_file_paths.is_none()
+    }
+}
+
+test "watch batches limit source changes and discovery handles rename and retired registrations" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let _ = bloodcodegraph.project.run_project_git(root, ["init","-q"])?
+        std.sys.write_text("$root/bus.ts", "export function send(bus:any){ bus.emit('ping'); }")?
+        std.sys.write_text("$root/handler.ts", "export function pong(){}")?
+        std.sys.write_text("$root/wire.ts", "import { pong } from './handler';\nbus.on('ping', pong);")?
+        let g = bloodcodegraph.api.CodeGraph.init_sync(root, "")?
+        defer g.destroy()
+        let _ = g.index_all()?
+        let sql = "SELECT t.name FROM edges e JOIN nodes s ON s.id=e.source JOIN nodes t ON t.id=e.target WHERE s.name='send' AND e.provenance='heuristic' AND e.kind='calls'"
+        assert g.connection()?.graph_strings(sql)? == ["pong"]
+        std.sys.write_text("$root/wire.ts", "import { pong } from './handler';")?
+        std.sys.write_text("$root/new.ts", "export function pong(x?: number){}")?
+        let batch = g.sync_watch_batch_with_progress(["wire.ts","wire.ts"]) { _ => }?
+        assert batch.files_checked == 1 && batch.changed_file_paths == .Some(["wire.ts"])
+        assert g.connection()?.graph_strings(sql)?.is_empty()
+        std.sys.Fs.remove("$root/handler.ts")?
+        let renamed = g.sync_watch_batch_with_progress(["handler.ts"]) { _ => }?
+        assert renamed.changed_file_paths == .Some(["new.ts","handler.ts"])
+        assert g.get_nodes_by_name("pong").len() == 1 && g.get_nodes_by_name("pong")[0].file_path == "new.ts"
+    }
+}
+
+test "sync rebuilds missing external search terms without dropping untouched declarations" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.write_text("$root/a.ts", "export function original(){}")?
+        std.sys.write_text("$root/b.ts", "export function retained(){}")?
+        let g = bloodcodegraph.api.CodeGraph.init_sync(root, "")?
+        defer g.destroy()
+        let _ = g.index_all()?
+        let db = g.connection()?
+        db.exec("INSERT INTO nodes_fts(nodes_fts) VALUES('delete-all')")?
+        std.sys.write_text("$root/a.ts", "export function replacement(){return true;}")?
+        let steps: Vec<str> = []
+        let _ = g.try_sync_with_progress { p => if p.step is .Some(step) { steps.push(step.clone()) } }?
+        assert steps.contains("Rebuilding search index")
+        db.exec("INSERT INTO nodes_fts(nodes_fts,rank) VALUES('integrity-check',1)")?
+        assert db.graph_strings("SELECT name FROM nodes_fts WHERE name MATCH 'retained OR replacement' ORDER BY name")? == ["replacement","retained"]
+    }
+}
