@@ -1,0 +1,109 @@
+namespace bloodcodegraph.cli
+
+priv fn release_test_run(root: str, argv: Vec<str>) -> bloodcodegraph.Reply needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let .Run(args) = parse_cli(argv, ["prepare-release", "extract-release-notes", "version"]) else {
+        assert false
+        return bloodcodegraph.Reply { code: 1, message: "" }
+    }
+    release_command(root, args)
+}
+
+test "prepare uses compiled version in unrelated directory and is byte idempotent" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let path = "$root/CHANGELOG.md"
+        std.sys.write_text("$root/package.json", r#"{"version":"9.9.9"}"#)?
+        let version = bloodcodegraph.VERSION
+        for flag in ["version", "--version", "-version", "-V", "-v"] {
+            assert release_test_run(root, [flag.clone()]).message == "$version\n"
+        }
+        let body = "\n### Added\n- new\n```md\n## [fake]\n  code\n```\n- after"
+        let old = "## [0.0.1] - 2020-01-01\n- old\n"
+        std.sys.write_text(path, "# Log\n\n## [Unreleased]\n$body\n\n$old")?
+        let first = release_test_run(root, ["prepare-release"])
+        assert first.code == 0 && first.message.contains("renamed")
+        let date = first.message.trim().split(" - ")[2]
+        assert std.time.format_date(std.time.parse_date(date)?) == date
+        let once = std.sys.Fs.read_text(path)?
+        assert once == "# Log\n\n## [Unreleased]\n\n\n## [$version] - $date\n$body\n\n$old[$version]: https://github.com/hunzhiwange/bloodcodegraph/releases/tag/v$version\n"
+        assert release_test_run(root, ["prepare-release"]).message.contains("nothing to do")
+        assert std.sys.Fs.read_text(path)? == once
+    }
+}
+
+test "stdin and file agree across nested lists fences and reference footer" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let block = "## [1.2.3]\n\n- one\n  continued\n  1. child\n     text\n  * sibling\n  parent\n```\n## [other]\n  raw\n```\n- end\n"
+        std.sys.write_text("$root/CHANGELOG.md", "```\n## [1.2.3]\n```\n$block[1.2.3]: https://example.org\n")?
+        let notes = release_test_run(root, ["extract-release-notes", "1.2.3"])
+        assert notes.code == 0
+        assert notes.message == "## [1.2.3]\n\n- one continued\n  1. child text\n  * sibling\nparent\n```\n## [other]\n  raw\n```\n- end\n"
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(block.replace("\n", "\r\n"))
+            assert release_test_run(root, ["extract-release-notes", "--stdin"]).message == notes.message
+        }
+    }
+}
+
+test "explicit version merges matching and new subsections retaining date and link" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file = "${tmp.path()}/CHANGELOG.md"
+        let link = "[1.2.3]: https://github.com/hunzhiwange/bloodcodegraph/releases/tag/v1.2.3\n"
+        let target = "## [1.2.3] - 2026-02-02\n### Fixed\n- old"
+        std.sys.write_text(file, "# Log\n## [Unreleased]\n### Fixed\n* new\n### Security\n1. patch\n$target\n\n$link")?
+        let reply = release_test_run(tmp.path(), ["prepare-release", "1.2.3"])
+        assert reply.code == 0 && reply.message.contains("merged 2")
+        let after = std.sys.Fs.read_text(file)?
+        assert after == "# Log\n## [Unreleased]\n\n\n$target\n\n* new\n\n### Security\n1. patch\n\n$link"
+        assert release_test_run(tmp.path(), ["prepare-release", "1.2.3"]).code == 0
+        assert std.sys.Fs.read_text(file)? == after
+    }
+}
+
+test "empty blocks and errors leave original bytes untouched" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let file = "$root/CHANGELOG.md"
+        assert release_test_run(root, ["prepare-release"]).code == 1
+        for raw in ["# Log", "## [Unreleased]\r\n### Added\r\n", "## [Unreleased]\n```\n- fake\n```"] {
+            std.sys.write_text(file, raw)?
+            assert release_test_run(root, ["prepare-release"]).message.contains("nothing to do")
+            assert std.sys.Fs.read_text(file)? == raw
+        }
+        let original = "## [Unreleased]\n- keep\n"
+        std.sys.write_text(file, original)?
+        for bad in ["", "1.2", "1.2.3]\n## [fake", "Unreleased", "1.2.3-"] {
+            assert release_test_run(root, ["prepare-release", bad.clone()]).code == 1
+        }
+        assert release_test_run(root, ["extract-release-notes", "1.2.3"]).message.contains("no '## [1.2.3]' entry found")
+        assert release_test_run(root, ["extract-release-notes"]).code == 1
+        assert release_test_run(root, ["extract-release-notes", "--stdin", "1.2.3"]).code == 1
+        assert std.sys.Fs.read_text(file)? == original
+    }
+}
+
+test "ambiguous changelog is rejected before writing and prerelease names are literal" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let file = "$root/CHANGELOG.md"
+        let version = "1.2.3-rc.1+build.2"
+        let block = "## [$version]\n- this\n"
+        let raw = "## [Unreleased]\n- pending\n$block$block"
+        std.sys.write_text(file, raw)?
+        assert release_test_run(root, ["prepare-release", version.clone()]).code == 1
+        assert std.sys.Fs.read_text(file)? == raw
+        std.sys.write_text(file, "${block}## [1.2.2]\n- old\n")?
+        assert release_test_run(root, ["extract-release-notes", version.clone()]).message == block
+    }
+}
