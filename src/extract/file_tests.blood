@@ -1,0 +1,139 @@
+namespace bloodcodegraph.extract
+
+test "disk and content share native locations and pending calls" {
+    provide { std.sys.Host, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let src = "def run():\n    work()\n"
+        std.sys.write_text("$root/a.py", src)?
+        let disk = extract_file(root, "a.py")
+        let memory = extract_content("a.py", src)
+        disk.duration_ms = 0
+        memory.duration_ms = 0
+        assert std.json.encode(disk) == std.json.encode(memory)
+        assert disk.errors.is_empty() && disk.nodes.len() == 2
+        let found = false
+        for call in disk.unresolved_references {
+            if call.reference_name == "work" && call.reference_kind == .Calls {
+                assert call.line == 2 && call.column == 4 && call.from_node_id == disk.nodes[1].id
+                found = true
+            }
+        }
+        assert found
+        assert extract_file(root, "missing.py").errors[0].code == .Some("file_error")
+        std.sys.write_text("$root/b.py", std.text.repeat(" ", MAX_FILE_SIZE + 1))?
+        assert extract_file(root, "b.py").errors[0].code == .Some("file_too_large")
+    }
+}
+
+test "RTK Query keeps imports, generated hooks and siblings even beside a store" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let src = "import {createApi} from '@reduxjs/toolkit/query/react';\nexport const store = create(() => ({save: () => send()}));\nconst api = createApi({endpoints: b => ({user: b.query({query: () => get()})})});\nexport const {useUserQuery} = api;\nfunction sibling() {}"
+        let r = extract_content("app.ts", src)
+        let imports: u64 = 0
+        let names = Set.new<str>()
+        for n in r.nodes {
+            if n.kind == .Import && n.start_line == 1 { imports += 1 }
+            if n.kind == .Function { let _ = names.insert(n.name.clone()) }
+        }
+        assert imports == 1 && names.contains("sibling") && names.contains("useUserQuery")
+    }
+}
+
+test "store fallback requires a function property in a returned object" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let src = "export const box = create(() => { return ({x: [1,2], save: () => send('}', send())}) });\nfunction other() {}"
+        let r = extract_content("store.js", src)
+        assert r.nodes.len() == 3 && r.nodes[1].name == "box" && r.nodes[2].qualified_name == "save"
+        assert r.edges.len() == 2 && r.unresolved_references.len() == 1
+        assert r.unresolved_references[0].reference_name == "send"
+        let plain = extract_content("store.ts", "export const box = create(() => ({x: 1}));\nfunction other() {}")
+        assert plain.nodes[plain.nodes.len() - 1].name == "other"
+    }
+}
+
+test "worker keeps request IDs and progress across errors, reset and shutdown" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let w = ParseWorker.new()
+        assert w.handle_message(.LoadGrammars([.Python])) is .GrammarsLoaded
+        w.counts.insert("python", PARSER_RESET_INTERVAL - 1)
+        let jobs: Vec<ParseRequest> = [
+            ParseRequest { id: 91, file_path: "one.py", content: "def first(): pass" },
+            ParseRequest { id: 5, file_path: "bad.unknown", content: "" },
+            ParseRequest { id: 70, file_path: "two.py", content: "def second(): pass" }
+        ]
+        let events: Vec<str> = []
+        let replies = w.parse_batch(jobs) { p =>
+            assert p.phase == "parsing" && p.total == 3 && p.current == events.len()
+            events.push(p.current_file.clone() ?? "")
+        }
+        assert events.len() == 4 && events[0] == "" && events[2] == "bad.unknown"
+        assert replies[0].id == 91 && replies[0].result.nodes[1].name == "first"
+        assert replies[1].id == 5 && replies[1].result.errors[0].code == .Some("unsupported_language")
+        assert replies[1].result.errors[0].file_path == .Some("bad.unknown")
+        assert replies[2].id == 70 && replies[2].result.nodes[1].name == "second"
+        assert w.counts.get("python")? == 1
+        assert w.handle_message(.Shutdown) is .ShutdownAck
+        let .ParseResult(reply) = w.handle_message(.Parse(jobs[0].clone())) else { assert false; return }
+        assert reply.id == 91 && reply.result.errors[0].code == .Some("parse_error")
+    }
+}
+
+test "facade supplements Java once and gives file-only sources one root" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = extract_facade("A.java", "class A {\n void run() { work(); }\n}", 7)
+        assert r.nodes.len() == 3 && r.nodes[1].name == "A" && r.nodes[2].name == "run"
+        assert r.edges.len() == 2
+        assert extract_content("a.yaml", "a: b").nodes.is_empty()
+        let file = extract_facade("a.yaml", "a: b\nc: d", 7)
+        assert file.nodes.len() == 1 && file.nodes[0].end_line == 2 && file.nodes[0].updated_at == 7
+    }
+}
+
+test "Razor uses real CSharp references and preserves host positions" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = extract_content("Page.razor", "<h1/>\n@code {\n void Refresh() { Load(); }\n}")
+        assert r.nodes.len() == 1 && r.nodes[0].kind == .Component
+        let found = false
+        for item in r.unresolved_references {
+            if item.reference_kind == .Calls && item.reference_name == "Load" {
+                assert item.line == 3 && item.from_node_id == r.nodes[0].id
+                found = true
+            }
+        }
+        assert found
+    }
+}
+
+test "special formats and explicit language override ordinary extension dispatch" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let form = extract_content("Form.DFM", "object Form: TForm\nend")
+        assert form.nodes[1].kind == .Component && form.nodes[1].signature == .Some("TForm")
+        let xml = extract_content("m.xml", "<mapper namespace=\"M\"><select id=\"find\">SELECT 1</select></mapper>")
+        assert xml.nodes[1].qualified_name == "M::find"
+        let liquid = extract_content("shop.liquid", "{% render 'card' %}")
+        assert liquid.unresolved_references[0].reference_name == "snippets/card.liquid"
+        for path in ["Card.vue", "Card.svelte", "Card.astro"] {
+            let r = extract_content(path, "<h1>Hello</h1>")
+            assert r.nodes[0].kind == .Component && r.nodes[0].name == "Card"
+            let explicit = extract_from_source(path, "def run(): pass", .Some(.Python), .Some(["test"]))
+            assert explicit.nodes[1].name == "run" && explicit.nodes[1].language == .Python
+        }
+    }
+}
+
+test "facade limits are exclusive and large TypeScript keeps AST scopes" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let source = "class Box {}\n"
+        let lines = source.clone()
+        lines.push(std.text.repeat("\n", 4999))
+        assert !extract_facade("Box.java", lines, 1).nodes[1].id.starts_with("Box.java:")
+        lines.push("\n")
+        assert extract_facade("Box.java", lines, 1).nodes[1].id == "Box.java:1:class:Box"
+        let large = source.clone()
+        large.push(std.text.repeat(" ", 131072))
+        assert extract_facade("Box.java", large, 1).nodes[1].id == "Box.java:1:class:Box"
+        assert !extract_facade("Box.ts", large, 1).nodes[1].id.starts_with("Box.ts:")
+    }
+}

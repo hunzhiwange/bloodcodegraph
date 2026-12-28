@@ -1,0 +1,91 @@
+namespace bloodcodegraph.extract
+
+pub const PARSER_RESET_INTERVAL: u64 = 5000
+
+pub struct ParseRequest {
+    pub id: u64
+    pub file_path: str
+    pub content: str
+    pub framework_names: Vec<str> = []
+}
+
+pub struct ParseResponse {
+    pub id: u64
+    pub result: bloodcodegraph.model.ExtractionResult
+}
+
+pub enum ParseWorkerMessage {
+    LoadGrammars(Vec<bloodcodegraph.model.Language>),
+    Parse(ParseRequest),
+    Shutdown,
+}
+
+pub enum ParseWorkerReply {
+    GrammarsLoaded,
+    ParseResult(ParseResponse),
+    ShutdownAck,
+}
+
+pub struct ParseWorker {
+    priv counts: Map<str, u64>
+    priv closed: bool
+}
+
+pub fn ParseWorker.new() -> ParseWorker {
+    ParseWorker { counts: Map.new(), closed: false }
+}
+
+// Native grammars are linked statically. Exercise the same binding as a real job.
+priv fn warm_grammar(lang: bloodcodegraph.model.Language) needs { bloodcodegraph.syntax.TreeSitter } {
+    if native_grammar_id(lang) is .None { return }
+    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return }
+    defer parser.close()
+    let tree = parser.parse(lang.key(), "", 0) catch { _ => return }
+    tree.close()
+}
+
+priv fn ParseWorker.parse_one(mut w: ParseWorker, job: ParseRequest) -> ParseResponse
+    needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    if w.closed {
+        return ParseResponse { id: job.id, result: extraction_failure(job.file_path, "parse_error", "Parse worker is closed") }
+    }
+    let lang = detect_language(job.file_path, .Some(job.content.clone()))
+    let result = extract_from_source(job.file_path, job.content, .Some(lang), .Some(job.framework_names.clone()))
+    // The native engine closes its linear parser on every exit, including errors.
+    // Only per-language accounting survives between jobs.
+    let key = lang.key()
+    let count = w.counts.get(key) ?? 0
+    w.counts.insert(key, (count + 1) % PARSER_RESET_INTERVAL)
+    ParseResponse { id: job.id, result }
+}
+
+pub fn ParseWorker.handle_message(mut w: ParseWorker, msg: ParseWorkerMessage) -> ParseWorkerReply
+    needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    match msg {
+        .LoadGrammars(languages) => {
+            if w.closed { return .ShutdownAck }
+            for lang in languages { warm_grammar(lang) }
+            .GrammarsLoaded
+        },
+        .Parse(job) => .ParseResult(w.parse_one(job)),
+        .Shutdown => {
+            w.closed = true
+            w.counts = Map.new()
+            .ShutdownAck
+        },
+    }
+}
+
+pub fn ParseWorker.parse_batch(mut w: ParseWorker, jobs: Vec<ParseRequest>,
+    progress: |bloodcodegraph.model.IndexProgress| -> () from { progress }) -> Vec<ParseResponse>
+    needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    let replies: Vec<ParseResponse> = []
+    progress(bloodcodegraph.model.IndexProgress { phase: "parsing", current: 0, total: jobs.len() })
+    for job in jobs {
+        replies.push(w.parse_one(job))
+        progress(bloodcodegraph.model.IndexProgress {
+            phase: "parsing", current: replies.len(), total: jobs.len(), current_file: .Some(job.file_path.clone())
+        })
+    }
+    replies
+}

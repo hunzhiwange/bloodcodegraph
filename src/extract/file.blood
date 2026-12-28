@@ -1,0 +1,224 @@
+namespace bloodcodegraph.extract
+
+/// Explicit languages also support embedded sources whose host has another extension.
+/// Framework names are reserved for the resolver, as in the direct source API.
+pub fn extract_from_source(path: str, source: str, language: Option<bloodcodegraph.model.Language>,
+    _framework_names: Option<Vec<str>>) -> bloodcodegraph.model.ExtractionResult
+    needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    let lang = language ?? detect_language(path, .Some(source.clone()))
+    match lang {
+        .Svelte | .Vue | .Astro => return extract_component(path, source, lang),
+        .Liquid => return extract_liquid(path, source),
+        .Razor => return extract_razor_with_csharp(path, source) { file, wrapped =>
+            let result = extract_csharp(file, wrapped)
+            result.unresolved_references
+        },
+        .Xml => return extract_mybatis(path, source),
+        .Yaml | .Twig | .Properties => return bloodcodegraph.model.ExtractionResult {
+            nodes: [], edges: [], unresolved_references: [], errors: [], duration_ms: 0
+        },
+        .Pascal => if is_pascal_form(path) { return extract_dfm(path, source) },
+        .TypeScript | .JavaScript | .Tsx | .Jsx => {
+            if store_object(path, source, lang) is .Some(result) { return result }
+        },
+        _ => {},
+    }
+    extract_native(path, source, lang)
+}
+
+pub fn extract_content(path: str, source: str) -> bloodcodegraph.model.ExtractionResult
+    needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    extract_from_source(path, source, .None, .None)
+}
+
+pub fn extract_file(root: str, path: str) -> bloodcodegraph.model.ExtractionResult
+    needs { std.sys.Fs, bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    let .Ready(target) = bloodcodegraph.project.within_root(root, path) else {
+        return extraction_failure(path, "file_error", "Unable to resolve file within project")
+    }
+    let info = std.sys.Fs.stat(target) catch {
+        _ => return extraction_failure(path, "file_error", "Unable to stat file")
+    }
+    if !(info.kind is .File) { return extraction_failure(path, "file_error", "Expected regular file") }
+    if info.len > MAX_FILE_SIZE {
+        return extraction_failure(path, "file_too_large", "File exceeds maximum indexable size")
+    }
+    let source = std.sys.Fs.read_text(target) catch {
+        _ => return extraction_failure(path, "file_error", "Unable to read file")
+    }
+    extract_content(path, source)
+}
+
+priv fn facade_native(lang: bloodcodegraph.model.Language, source: str) -> bool {
+    match lang {
+        .TypeScript | .Tsx | .JavaScript | .Jsx => true,
+        .Pascal | .R | .Unknown | .Yaml | .Twig | .Properties => false,
+        _ => source.len() <= 128 * 1024 && bloodcodegraph.model.LineIndex.new(source).file_line_count() <= 5000,
+    }
+}
+
+pub fn extract_facade(path: str, source: str, indexed_at: i64) -> bloodcodegraph.model.ExtractionResult
+    needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    let lang = detect_language(path, .Some(source.clone()))
+    if !facade_native(lang, source) { return extract_fallback(path, source, lang, indexed_at) }
+    let r = extract_from_source(path, source, .Some(lang), .None)
+    for error in r.errors { if error.severity == .Error { return r } }
+    let file = bloodcodegraph.model.file_node_id(path)
+    let found = false
+    for n in r.nodes { if n.id == file { found = true; break } }
+    if !found {
+        let root = extract_fallback(path, "", lang, indexed_at)
+        let node = root.nodes[0].clone()
+        node.end_line = bloodcodegraph.model.LineIndex.new(source).file_line_count()
+        let _ = try r.nodes.insert(0, node)
+    }
+    supplement_fallback(mut r, path, source, lang, indexed_at)
+    for i in 0..r.unresolved_references.len() {
+        if r.unresolved_references[i].file_path is .None {
+            r.unresolved_references[i].file_path = .Some(path.clone())
+        }
+        if r.unresolved_references[i].language is .None {
+            r.unresolved_references[i].language = .Some(lang)
+        }
+    }
+    r
+}
+
+priv fn store_ident(b: u8) -> bool { std.text.is_ascii_alpha(b) || b == 95 || b == 36 }
+
+priv fn store_skip(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() {
+        let b = s.byte(i)
+        if b != 32 && (b < 9 || b > 13) { break }
+        i += 1
+    }
+    i
+}
+
+// Stop at an outer separator, ignoring quoted delimiters and nested arguments.
+priv fn store_delim(s: str, start: u64, end: u64, target: u8) -> u64 {
+    let depth: u64 = 0
+    let i = start
+    while i < end {
+        let b = s.byte(i)
+        if b == 34 || b == 39 || b == 96 {
+            i = quote_end(s, i, 1, true, false)
+            continue
+        }
+        if depth == 0 && b == target { return i }
+        if b == 123 || b == 40 || b == 91 { depth += 1 }
+        if (b == 125 || b == 41 || b == 93) && depth > 0 { depth -= 1 }
+        i += 1
+    }
+    end
+}
+
+priv fn returned_store(s: str, start: u64, end: u64) -> Option<u64> {
+    let cursor = start
+    while cursor < end {
+        let arrow = s[cursor..end].find("=>") catch { _ => break }
+        cursor += arrow + 2
+        let body = store_skip(s, cursor)
+        if body >= end { break }
+        if s.byte(body) == 40 {
+            let obj = store_skip(s, body + 1)
+            if obj < end && s.byte(obj) == 123 && store_delim(s, obj + 1, end, 125) < end { return .Some(obj) }
+        } else if s.byte(body) == 123 {
+            let stop = store_delim(s, body + 1, end, 125)
+            if stop == end { continue }
+            let i = body + 1
+            while i < stop {
+                let ret = s[i..stop].find("return") catch { _ => break }
+                i += ret + 6
+                let obj = store_skip(s, i)
+                if obj < stop && s.byte(obj) == 40 { obj = store_skip(s, obj + 1) }
+                if obj < stop && s.byte(obj) == 123 { return .Some(obj) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn store_symbol(mut r: bloodcodegraph.model.ExtractionResult, name: str, kind: bloodcodegraph.model.NodeKind,
+    index: bloodcodegraph.model.LineIndex, source: str, offset: u64, value: str) {
+    let pos = index.position(offset)
+    let col: u64 = 0
+    for i in offset - pos.column..offset { if source.is_char_boundary(i) { col += 1 } }
+    let path = r.nodes[0].file_path.clone()
+    let lang = r.nodes[0].language
+    let root = r.nodes[0].id.clone()
+    let id = bloodcodegraph.model.generate_node_id(path, kind, name, pos.line)
+    r.nodes.push(bloodcodegraph.model.Node {
+        id: id.clone(), kind, name: name.clone(), qualified_name: name.clone(), file_path: path, language: lang,
+        start_line: pos.line, end_line: pos.line, start_column: col, end_column: col + name.len(),
+        is_exported: .Some(kind == .Constant), is_async: .Some(false), is_static: .Some(false),
+        is_abstract: .Some(false), updated_at: 0
+    })
+    r.edges.push(bloodcodegraph.model.Edge { source: root, target: id.clone(), kind: .Contains, provenance: .Some(.TreeSitter) })
+    let seen = Set.new<str>()
+    let i: u64 = 0
+    while i < value.len() {
+        if !store_ident(value.byte(i)) { i += 1; continue }
+        let start = i
+        while i < value.len() && ref_word(value.byte(i)) && value.byte(i) < 128 { i += 1 }
+        let next = store_skip(value, i)
+        if next >= value.len() || value.byte(next) != 40 { continue }
+        let call = value[start..i].clone()
+        match call {
+            "if" | "for" | "while" | "switch" | "function" | "return" | "async" => continue,
+            _ => {},
+        }
+        if !seen.insert(call.clone()) { continue }
+        r.unresolved_references.push(bloodcodegraph.model.UnresolvedReference {
+            from_node_id: id.clone(), reference_name: call, reference_kind: .Calls, line: pos.line, column: col
+        })
+    }
+}
+
+priv fn store_object(path: str, source: str, lang: bloodcodegraph.model.Language)
+    -> Option<bloodcodegraph.model.ExtractionResult> {
+    if source.contains("@reduxjs/toolkit/query/react") || !source.contains("export const") ||
+        !source.contains("create") { return .None }
+    let index = bloodcodegraph.model.LineIndex.new(source)
+    let r = extract_fallback(path, "", lang, 0)
+    r.nodes[0].end_line = index.file_line_count()
+    let cursor: u64 = 0
+    let found = false
+    while cursor < source.len() {
+        let at = source[cursor..source.len()].find("export const") catch { _ => break }
+        cursor += at + 12
+        let start = store_skip(source, cursor)
+        if start == source.len() || !store_ident(source.byte(start)) { continue }
+        cursor = start
+        while cursor < source.len() && ref_word(source.byte(cursor)) && source.byte(cursor) < 128 { cursor += 1 }
+        let name = source[start..cursor].clone()
+        let eq = source[cursor..source.len()].find("=") catch { _ => break }
+        let init = cursor + eq + 1
+        let len = source[init..source.len()].find("export const") catch { _ => source.len() - init }
+        cursor = init + len
+        if !source[init..cursor].contains("create") { continue }
+        let .Some(obj) = returned_store(source, init, cursor) else { continue }
+        store_symbol(mut r, name, .Constant, index, source, start, "")
+        let end = store_delim(source, obj + 1, cursor, 125)
+        let member = obj + 1
+        while member < end {
+            let first = member
+            let stop = store_delim(source, first, end, 44)
+            member = stop + 1
+            let colon = store_delim(source, first, stop, 58)
+            if colon == stop { continue }
+            let key = source[first..colon].trim()
+            if key.len() >= 2 && key.byte(key.len() - 1) == key.byte(0) &&
+                (key.byte(0) == 39 || key.byte(0) == 34 || key.byte(0) == 96) {
+                key = key[1..key.len() - 1].trim()
+            }
+            if key.is_empty() || !store_ident(key.byte(0)) { continue }
+            let value = source[colon + 1..stop].trim()
+            if !value.contains("=>") && !value.starts_with("function") && !value.starts_with("async function") { continue }
+            store_symbol(mut r, key, .Function, index, source, first, value)
+            found = true
+        }
+    }
+    if found { .Some(r) } else { .None }
+}
