@@ -1,0 +1,261 @@
+namespace bloodcodegraph.cli
+
+pub enum UpgradeMethod {
+    Bundle { root: str, install_dir: str }
+    Npm { global: bool }
+    Npx
+    Source { root: str }
+    Unknown
+}
+
+pub struct UpgradeRequest {
+    pub program: str
+    pub args: Vec<str>
+    pub env: Map<str, str>
+    pub version: str
+    pub executable: str
+    pub method: UpgradeMethod
+}
+
+// A provider owns release discovery and verification. Shell installers receive
+// verified scripts on stdin. A local artifact must come with trusted metadata.
+pub enum UpgradeResult {
+    Unavailable
+    Exit { code: i32 }
+    Artifact { version: str, path: str, sha256: str }
+}
+
+pub service UpgradeProvider {
+    fn latest() -> Option<str>;
+    fn install(request: UpgradeRequest) -> UpgradeResult;
+}
+
+pub layer UpgradeProvider.Offline: UpgradeProvider {
+    fn latest() -> Option<str> { .None }
+    fn install(_request: UpgradeRequest) -> UpgradeResult { .Unavailable }
+}
+
+priv fn upgrade_parent(path: str) -> str {
+    std.path.parent_in(.Posix, path) ?? ""
+}
+
+priv fn npm_binary(path: str) -> bool {
+    let name = std.path.file_name_in(.Posix, path) ?? ""
+    if name != "bloodcodegraph" && name != "bloodcodegraph.exe" && name != "bloodcodegraph.cmd" { return false }
+    if path.ends_with("/node_modules/bloodcodegraph/node_modules/.bin_real/$name") { return true }
+    let dir = upgrade_parent(path)
+    let pkg = upgrade_parent(dir)
+    if !dir.ends_with("/bin") || !upgrade_parent(pkg).ends_with("/node_modules") { return false }
+    let package_name = std.path.file_name_in(.Posix, pkg) ?? ""
+    if package_name == "bloodcodegraph" { return true }
+    for os in ["linux", "darwin", "win32"] {
+        for arch in ["x64", "arm64"] {
+            if package_name == "bloodcodegraph-$os-$arch" { return true }
+        }
+    }
+    false
+}
+
+priv fn bundle_manifest(root: str) -> bool needs { std.sys.Fs } {
+    let body = std.sys.Fs.read_text("$root/package.json") ?? ""
+    let manifest = std.json.Value.parse(body) catch { std.json.Bad {} => return false }
+    (manifest.get("name") ?? std.json.Value.Null).as_str() == .Some("bloodcodegraph")
+}
+
+priv fn source_root(dir: str) -> bool needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists("$dir/.git") ?? false) || !(std.sys.Fs.exists("$dir/workspace.blood") ?? false) {
+        return false
+    }
+    let package = std.sys.Fs.read_text("$dir/src/package.blood") ?? ""
+    let entry = (std.sys.Fs.read_text("$dir/src/main.blood") ?? "").replace("\r\n", "\n")
+    package.contains("name: \"bloodcodegraph\"") && package.contains("entry: \"bloodcodegraph.main\"") &&
+        entry.trim().starts_with("namespace bloodcodegraph\n")
+}
+
+priv fn upgrade_path(path: str) -> str {
+    std.path.normalize_in(.Posix, path.replace("\\", "/"))
+}
+
+// Detect from the resolved launcher. Never treat an unrelated project in cwd
+// as evidence that a binary outside it came from this checkout.
+pub fn detect_upgrade_method(file: str, cwd: str, windows: bool) -> UpgradeMethod needs { std.sys.Fs } {
+    let path = upgrade_path(file)
+    if npm_binary(path) {
+        if path.contains("/_npx/") { return .Npx }
+        let project = upgrade_path(cwd)
+        return .Npm { global: !path.starts_with("$project/") }
+    }
+    let name = if windows { "bloodcodegraph.exe" } else { "bloodcodegraph" }
+    if !path.ends_with("/$name") || path.contains("/node_modules/") || path.contains("/_npx/") { return .Unknown }
+    let info = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .Unknown }
+    if info.kind != .File { return .Unknown }
+    let bin = upgrade_parent(path)
+    let root = upgrade_parent(bin)
+    if bin.ends_with("/bin") && (std.sys.Fs.exists("$root/package.json") ?? true) {
+        if !bundle_manifest(root) { return .Unknown }
+        let parent = upgrade_parent(root)
+        let install_dir = ""
+        if windows && std.text.ascii_lower_str(root).ends_with("/current") { install_dir = parent.clone() }
+        if !windows && parent.ends_with("/versions") { install_dir = upgrade_parent(parent) }
+        return .Bundle { root: root.clone(), install_dir: move install_dir }
+    }
+    // A checkout may launch an external build in the product's own bin directory.
+    if bin.ends_with("/.bloodcodegraph/bin") && source_root(cwd) {
+        return .Source { root: cwd.clone() }
+    }
+    let dir = bin.clone()
+    for _ in 0..8 {
+        if dir.is_empty() || dir == "/" { break }
+        if std.sys.Fs.exists("$dir/.git") ?? false {
+            if source_root(dir) { return .Source { root: move dir } }
+            return .Unknown
+        }
+        dir = upgrade_parent(dir)
+    }
+    .Unknown
+}
+
+priv struct ReleaseNumber {
+    parts: Vec<u64>
+    pre: str
+}
+
+priv fn release_tag(raw: str) -> str {
+    let v = raw.trim()
+    if v.starts_with("v") { v.clone() } else { "v$v" }
+}
+
+priv fn release_number(raw: str) -> Option<ReleaseNumber> {
+    let tag = release_tag(raw)
+    let dash = tag.find("-") ?? tag.len()
+    let parts: Vec<u64> = []
+    for part in tag[1..dash].clone().split(".") {
+        if part.is_empty() { return .None }
+        for b in std.bytes.of_str(part) {
+            if !std.text.is_ascii_digit(b) { return .None }
+        }
+        parts.push(unsigned_value(part)?)
+    }
+    if parts.len() != 3 { return .None }
+    let pre = ""
+    if dash < tag.len() {
+        pre = tag[dash+1..tag.len()].clone()
+        for item in pre.split(".") {
+            if item.is_empty() { return .None }
+            for b in std.bytes.of_str(item) {
+                if !std.text.is_ascii_alnum(b) && b != 45 { return .None }
+            }
+        }
+    }
+    .Some(ReleaseNumber { parts: move parts, pre: move pre })
+}
+
+priv fn newer_release(current: str, target: str) -> bool {
+    let .Some(a) = release_number(current) else { return release_tag(current) != release_tag(target) }
+    let .Some(b) = release_number(target) else { return false }
+    for i in 0..3 {
+        if a.parts[i] != b.parts[i] { return a.parts[i] < b.parts[i] }
+    }
+    !a.pre.is_empty() && (b.pre.is_empty() || std.text.cmp(a.pre, b.pre) is .Less)
+}
+
+priv fn installer(method: UpgradeMethod, file: str, windows: bool, tag: str, pinned: bool) -> UpgradeRequest {
+    let env: Map<str, str> = Map.new()
+    let program = if windows { "powershell.exe" } else { "sh" }
+    let args: Vec<str> = if windows { ["-NoProfile", "-NonInteractive", "-Command", "-"] } else { ["-s"] }
+    if method is .Npm { global } {
+        program = if windows { "npm.cmd" } else { "npm" }
+        let spec = if pinned { tag[1..tag.len()].clone() } else { "latest" }
+        args = ["install"]
+        if global { args.push("-g") }
+        args.push("bloodcodegraph@$spec")
+    } else {
+        if method is .Bundle { install_dir, .. } && !install_dir.is_empty() {
+            env.insert("BLOODCODEGRAPH_INSTALL_DIR", install_dir.clone())
+        }
+        if method is .Source { .. } && !windows {
+            env.insert("BLOODCODEGRAPH_BIN_DIR", upgrade_parent(file))
+        }
+        if pinned || windows || method is .Source { .. } {
+            env.insert("BLOODCODEGRAPH_VERSION", tag.clone())
+        }
+    }
+    UpgradeRequest { program: move program, args: move args, env: move env,
+        version: tag.clone(), executable: file.clone(), method: method.clone() }
+}
+
+priv fn replace_bundle(file: str, artifact: str, sha256: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.stat(artifact)?.kind != .File { fail std.sys.io(.Invalid, artifact) }
+    let bytes = std.sys.Fs.read(artifact)?
+    if bytes.is_empty() || std.enc.hex_32(std.crypto.sha256(bytes.view_of())) != sha256 {
+        fail std.sys.io(.Invalid, "artifact checksum mismatch")
+    }
+    let staged = std.sys.AtomicFile.create(file, 0o755)?
+    std.sys.AtomicFile.write_all(staged, bytes.view_of()) catch {
+        e => {
+            std.sys.AtomicFile.abort(move staged)
+            fail e
+        }
+    }
+    std.sys.AtomicFile.commit(move staged)?
+}
+
+priv fn upgrade_error(message: str) -> bloodcodegraph.Reply {
+    bloodcodegraph.Reply { code: 1, message: "Error: $message" }
+}
+
+priv fn upgrade_ok(message: str) -> bloodcodegraph.Reply {
+    bloodcodegraph.Reply { code: 0, message: "$message\n" }
+}
+
+pub fn run_upgrade(args: CliArgs, current: str, env_version: Option<str>, file: str, cwd: str, windows: bool)
+    -> bloodcodegraph.Reply needs { std.sys.Fs, UpgradeProvider } {
+    if args.positionals.len() > 1 { return upgrade_error("usage: bloodcodegraph upgrade [version]") }
+    let version = env_version.clone()
+    if !args.positionals.is_empty() { version = args.positionals.get_cloned(0) }
+    let pinned = version.is_some()
+    if !pinned { version = UpgradeProvider.latest() }
+    let .Some(raw) = version else { return upgrade_error("No verified BloodCodeGraph release source available.") }
+    if release_number(raw).is_none() { return upgrade_error("Invalid BloodCodeGraph version: $raw") }
+    let tag = release_tag(raw)
+    let installed = release_tag(current)
+    let label = if pinned { "target" } else { "latest" }
+    let header = "BloodCodeGraph  current $installed  $label $tag\n"
+    let newer = newer_release(current, tag)
+    if args.flags.contains("--check") {
+        if newer { return upgrade_ok("${header}An update is available: $installed -> $tag\nRun `bloodcodegraph upgrade` to install it.") }
+        return upgrade_ok("${header}You're on the latest version ($installed).")
+    }
+    if !newer && !pinned && !args.flags.contains("--force") {
+        return upgrade_ok("${header}Already up to date ($installed).\nUse `--force` to reinstall, or `bloodcodegraph upgrade <version>` to change versions.")
+    }
+    let path = upgrade_path(std.path.resolve(file) ?? file.clone())
+    let method = detect_upgrade_method(path, cwd, windows)
+    if method is .Unknown { return upgrade_error("Couldn't determine how BloodCodeGraph was installed (unrecognized install layout at $file).") }
+    if method is .Npx { return upgrade_ok("${header}npx always runs the latest version on demand - nothing to upgrade.\nForce a fresh fetch with: npx bloodcodegraph@latest") }
+    let request = installer(method, path, windows, tag, pinned)
+    match UpgradeProvider.install(request) {
+        .Unavailable => return upgrade_error("No verified BloodCodeGraph installer or artifact for $tag.")
+        .Exit { code } => {
+            if code != 0 { return upgrade_error("${request.program} installer exited with code $code.") }
+        }
+        .Artifact { version: actual, path: artifact, sha256 } => {
+            if !(method is .Bundle { .. }) || release_tag(actual) != tag {
+                return upgrade_error("Unexpected BloodCodeGraph artifact for $tag.")
+            }
+            replace_bundle(path, artifact, sha256) catch {
+                std.sys.IoError { path: reason, .. } => return upgrade_error("Cannot install $tag: $reason")
+            }
+        }
+    }
+    if method is .Source { root } { header.push("Running from a source checkout at $root.\n") }
+    upgrade_ok("${header}Upgrade complete.\nRefresh each project with `bloodcodegraph sync` or `bloodcodegraph index -f`.\nCheck index age with `bloodcodegraph status`.")
+}
+
+pub fn upgrade_command(args: CliArgs, executable: str, cwd: str) -> bloodcodegraph.Reply
+    needs { std.sys.Fs, std.sys.Env } {
+    provide { UpgradeProvider.Offline } {
+        run_upgrade(args, bloodcodegraph.VERSION, std.sys.Env.var("BLOODCODEGRAPH_VERSION"), executable, cwd,
+            !(std.path.host_flavor() is .Posix))
+    }
+}

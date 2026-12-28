@@ -1,0 +1,214 @@
+namespace bloodcodegraph.cli
+
+test "upgrade versions compare numerically then by prerelease" {
+    assert newer_release("1.9.9", "v1.10.0-beta")
+    assert newer_release("v1.0.0-beta", "1.0.0")
+    assert !newer_release("1.0.0", "1.0.0-beta")
+    assert !newer_release("1.0.0", "v1.0.0")
+    assert newer_release("1.0.0-alpha", "1.0.0-beta")
+}
+
+priv layer UpgradeProvider.Recorder(log: str, latest_tag: str, result: UpgradeResult): UpgradeProvider needs { std.sys.Fs } {
+    fn latest() -> Option<str> { .Some(latest_tag.clone()) }
+    fn install(request: UpgradeRequest) -> UpgradeResult {
+        let line = request.program.clone()
+        for arg in request.args { line.push(" $arg") }
+        for key in ["BLOODCODEGRAPH_INSTALL_DIR", "BLOODCODEGRAPH_BIN_DIR", "BLOODCODEGRAPH_VERSION"] {
+            if request.env.get_cloned(key) is .Some(value) { line.push("\n$key=$value") }
+        }
+        std.sys.write_text(log, line) catch { std.sys.IoError { .. } => return .Unavailable }
+        result.clone()
+    }
+}
+
+priv fn upgrade_args(argv: Vec<str>) -> CliArgs {
+    let .Run(args) = parse_cli(argv, ["upgrade"]) else { assert false; return empty_args("") }
+    args
+}
+
+priv fn make_bundle(root: str, suffix: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/bin")?
+    std.sys.write_text("$root/package.json", "{\"name\":\"bloodcodegraph\"}")?
+    let exe = "$root/bin/bloodcodegraph$suffix"
+    std.sys.write_text(exe, "old")?
+    exe
+}
+
+test "check and automatic current version avoid installation while force reinstalls" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        let file = make_bundle("$root/versions/v1.0.0", "")?
+        let log = "$root/log"
+        provide { UpgradeProvider.Recorder(log, "1.0.0", UpgradeResult.Exit(0)) } {
+            let check = run_upgrade(upgrade_args(["upgrade", "--check", "-f", "v2.0.0"]), "1.0.0", .Some("3.0.0"), file, root, false)
+            assert check.code == 0 && check.message.contains("v1.0.0 -> v2.0.0")
+            let same = run_upgrade(upgrade_args(["upgrade"]), "1.0.0", .None, file, root, false)
+            assert same.code == 0 && same.message.contains("Already up to date")
+            assert !std.sys.Fs.exists(log)?
+            assert std.sys.Fs.read_text(file)? == "old"
+            let forced = run_upgrade(upgrade_args(["upgrade", "-f"]), "1.0.0", .None, file, root, false)
+            assert forced.code == 0 && forced.message.contains("bloodcodegraph index -f")
+            assert std.sys.Fs.read_text(log)? == "sh -s\nBLOODCODEGRAPH_INSTALL_DIR=$root"
+        }
+    }
+}
+
+test "npm scope, shim, npx and foreign packages" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        let log = "$root/log"
+        let args = upgrade_args(["upgrade"])
+        let npm = "node_modules/bloodcodegraph/node_modules/.bin_real/bloodcodegraph"
+        provide { UpgradeProvider.Recorder(log, "2.0.0", UpgradeResult.Exit(23)) } {
+            for bad in ["rustcodegraph", "bloodcodegraph-other", "codegraph"] {
+                let file = "$root/node_modules/$bad/bin/bloodcodegraph"
+                assert run_upgrade(args, "1.0.0", .None, file, root, false).code == 1
+            }
+            let npx = run_upgrade(args, "1.0.0", .None, "$root/_npx/hash/$npm", root, false)
+            assert npx.code == 0 && npx.message.contains("npx bloodcodegraph@latest")
+            assert !std.sys.Fs.exists(log)?
+            let global = run_upgrade(args, "1.0.0", .None, "$root/node_modules/bloodcodegraph-linux-x64/bin/bloodcodegraph", "$root/app", false)
+            assert global.code == 1 && global.message.contains("23")
+            assert std.sys.Fs.read_text(log)? == "npm install -g bloodcodegraph@latest"
+            let local = run_upgrade(args, "1.0.0", .Some("v0.9.0"), "$root/$npm.exe", root, true)
+            assert local.code == 1
+            assert std.sys.Fs.read_text(log)? == "npm.cmd install bloodcodegraph@0.9.0"
+        }
+    }
+}
+
+test "offline command rejects invalid versions, unavailable releases and foreign bundles" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        let file = make_bundle(root, "")?
+        for version in ["1", "v1.0", "1.0.0.0", "1.x.0", "1.0.0-", "1.0.0-a/b", "18446744073709551616.0.0"] {
+            let reply = upgrade_command(upgrade_args(["upgrade", version.clone()]), file, root)
+            assert reply.code == 1 && reply.message.contains("Invalid BloodCodeGraph version")
+        }
+        let pin = upgrade_args(["upgrade", "1.2.3"])
+        let missing = upgrade_command(pin, file, root)
+        assert missing.code == 1 && missing.message.contains("No verified BloodCodeGraph installer")
+        provide { UpgradeProvider.Offline } {
+            let latest = run_upgrade(upgrade_args(["upgrade", "--check"]), "1.0.0", .None, file, root, false)
+            assert latest.code == 1 && latest.message.contains("release source")
+        }
+        std.sys.write_text("$root/package.json", "{\"name\":\"rustcodegraph\"}")?
+        let unknown = upgrade_command(pin, file, root)
+        assert unknown.code == 1 && unknown.message.contains("unrecognized install layout")
+        assert std.sys.Fs.read_text(file)? == "old"
+    }
+}
+
+test "bundle validates trusted version and digest before replacing through a launcher" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        let file = make_bundle("$root/versions/v1.0.0", "")?
+        let launcher = file.clone()
+        if std.path.host_flavor() is .Posix {
+            launcher = "$root/launcher"
+            std.sys.Fs.symlink(file, launcher)?
+        }
+        let args = upgrade_args(["upgrade", "2.0.0"])
+        let artifact = "$root/new"
+        let log = "$root/log"
+        std.sys.write_text(artifact, "new")?
+        let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("new")))
+        for bad in [
+            UpgradeResult.Artifact { version: "1.0.0", path: artifact.clone(), sha256: digest.clone() },
+            UpgradeResult.Artifact { version: "2.0.0", path: "$root/missing", sha256: digest.clone() },
+            UpgradeResult.Artifact { version: "2.0.0", path: artifact.clone(), sha256: "bad" },
+            UpgradeResult.Exit(17)
+        ] {
+            provide { UpgradeProvider.Recorder(log, "", bad) } {
+                assert run_upgrade(args, "1.0.0", .None, launcher, root, false).code == 1
+                assert std.sys.Fs.read_text(file)? == "old"
+                assert std.sys.Fs.list("$root/versions/v1.0.0/bin")?.len() == 1
+            }
+        }
+        provide { UpgradeProvider.Recorder(log, "", UpgradeResult.Artifact { version: "v2.0.0", path: artifact.clone(), sha256: digest.clone() }) } {
+            assert run_upgrade(args, "1.0.0", .None, launcher, root, false).code == 0
+            assert std.sys.Fs.read_text(file)? == "new"
+            assert std.sys.Fs.read_text(launcher)? == "new"
+            if std.path.host_flavor() is .Posix { assert (std.sys.Fs.stat(file)?.mode & 0o111) != 0 }
+            assert std.sys.Fs.read_text(log)? == "sh -s\nBLOODCODEGRAPH_INSTALL_DIR=$root\nBLOODCODEGRAPH_VERSION=v2.0.0"
+        }
+    }
+}
+
+test "source requires product metadata and routes to binary directory without rewriting checkout" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        let dir = "$root/target/debug"
+        let exe = "$dir/bloodcodegraph"
+        let log = "$root/log"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.make_dir_all("$root/.git")?
+        std.sys.Fs.make_dir_all("$root/src")?
+        std.sys.write_text(exe, "source")?
+        std.sys.write_text("$root/workspace.blood", "Workspace {}")?
+        std.sys.write_text("$root/src/main.blood", "namespace bloodcodegraph\n\npub fn main() {}")?
+        std.sys.write_text("$root/src/package.blood", "Package { name: \"other\" }")?
+        assert detect_upgrade_method(exe, root, false) is .Unknown
+        std.sys.write_text("$root/src/package.blood", "Package { name: \"bloodcodegraph\" entry: \"bloodcodegraph.main\" }")?
+        provide { UpgradeProvider.Recorder(log, "1.2.3", UpgradeResult.Exit(0)) } {
+            let reply = run_upgrade(upgrade_args(["upgrade"]), "1.0.0", .None, exe, dir, false)
+            assert reply.code == 0 && reply.message.contains("source checkout")
+            assert std.sys.Fs.read_text(log)? == "sh -s\nBLOODCODEGRAPH_BIN_DIR=$dir\nBLOODCODEGRAPH_VERSION=v1.2.3"
+            assert std.sys.Fs.read_text(exe)? == "source"
+        }
+    }
+}
+
+test "Windows current bundle forwards version and installer failure" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        let file = make_bundle("$root/Current", ".exe")?
+        let log = "$root/log"
+        provide { UpgradeProvider.Recorder(log, "1.2.3", UpgradeResult.Exit(5)) } {
+            let reply = run_upgrade(upgrade_args(["upgrade"]), "1.0.0", .None, file, root, true)
+            assert reply.code == 1 && reply.message.contains("code 5")
+            assert std.sys.Fs.read_text(log)? == "powershell.exe -NoProfile -NonInteractive -Command -\nBLOODCODEGRAPH_INSTALL_DIR=$root\nBLOODCODEGRAPH_VERSION=v1.2.3"
+            assert std.sys.Fs.read_text(file)? == "old"
+        }
+    }
+}
+
+test "external source launcher keeps its own bin directory and rejects ambiguous origins" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        let repo = "$root/repo"
+        let bin = "$root/.bloodcodegraph/bin"
+        let exe = "$bin/bloodcodegraph"
+        std.sys.Fs.make_dir_all(bin)?
+        std.sys.write_text(exe, "old")?
+        std.sys.Fs.make_dir_all("$repo/.git")?
+        std.sys.Fs.make_dir_all("$repo/src")?
+        std.sys.write_text("$repo/workspace.blood", "Workspace {}")?
+        std.sys.write_text("$repo/src/main.blood", "namespace bloodcodegraph\npub fn main() {}")?
+        std.sys.write_text("$repo/src/package.blood", "Package { name: \"bloodcodegraph\" entry: \"bloodcodegraph.main\" }")?
+        let foreign = make_bundle("$repo/other", "")?
+        std.sys.write_text("$repo/other/package.json", "{\"name\":\"other\"}")?
+        assert detect_upgrade_method(foreign, repo, false) is .Unknown
+        std.sys.write_text("$root/bloodcodegraph", "old")?
+        assert detect_upgrade_method("$root/bloodcodegraph", repo, false) is .Unknown
+        provide { UpgradeProvider.Recorder("$root/log", "2.0.0", UpgradeResult.Exit(0)) } {
+            let reply = run_upgrade(upgrade_args(["upgrade"]), "1.0.0", .None, exe, repo, false)
+            assert reply.code == 0
+            assert std.sys.Fs.read_text("$root/log")? == "sh -s\nBLOODCODEGRAPH_BIN_DIR=$bin\nBLOODCODEGRAPH_VERSION=v2.0.0"
+        }
+    }
+}
