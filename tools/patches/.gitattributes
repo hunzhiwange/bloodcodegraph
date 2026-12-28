@@ -1,0 +1,2 @@
+# Preserve upstream diff context (a single space represents a blank context line).
+*.patch -text whitespace=-blank-at-eol

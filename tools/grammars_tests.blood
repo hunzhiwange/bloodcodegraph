@@ -1,0 +1,113 @@
+namespace bcgprep.tests
+
+priv fn grammar_cache() -> str needs { std.sys.Env } {
+    std.sys.Env.var("BLOODCODEGRAPH_GRAMMAR_CACHE") ?? "../rustcodegraph/.grammar-build"
+}
+
+test "stage eight build units and reject a missing scanner even with the original stamp" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("grammar-cache")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let out = std.r#test.TempDir.path(tmp)
+        let cache = grammar_cache()
+        assert bcgprep.prepare_grammars(cache, out) == ""
+        assert bcgprep.check_grammars(out) == ""
+        for unit in ["terraform", "solidity", "erlang", "vbnet", "cobol", "cfml/cfml", "cfml/cfscript", "arkts"] {
+            assert std.sys.Fs.exists("$out/$unit/src/parser.c")?
+            assert std.sys.Fs.exists("$out/$unit/src/tree_sitter/parser.h")?
+            assert std.sys.Fs.exists("$out/$unit/src/scanner.c")? == (unit != "solidity")
+        }
+        let scanner = "cfml/cfscript/src/scanner.c"
+        std.sys.Fs.remove("$out/$scanner")?
+        assert bcgprep.check_grammars(out).contains(scanner)
+        let failed = std.r#test.TempDir.with_prefix("grammar-rejected")?
+        defer std.r#test.TempDir.close_quiet(move failed)
+        let rejected = std.r#test.TempDir.path(failed)
+        assert bcgprep.prepare_grammars(out, rejected).contains(scanner)
+        assert !std.sys.Fs.exists("$rejected/arkts/.prepared")?
+        assert bcgprep.check_grammars(cache) == ""
+        assert bcgprep.prepare_grammars(cache, out) != ""
+        assert !std.sys.Fs.exists("$out/$scanner")?
+    }
+}
+
+test "reject incomplete common directory and tampered patched output" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("grammar-common")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let out = std.r#test.TempDir.path(tmp)
+        let cache = grammar_cache()
+        assert bcgprep.prepare_grammars(cache, out) == ""
+        for file in ["cfml/common/scanner.h", "cfml/common/tag.h", "vbnet/src/scanner.c", "cobol/src/scanner.c"] {
+            std.sys.write_text("$out/$file", "wrong")?
+            assert bcgprep.check_grammars(out).contains(file)
+            std.sys.Fs.write("$out/$file", std.sys.Fs.read("$cache/$file")?)?
+        }
+        std.sys.Fs.remove_tree("$out/arkts/common")?
+        assert bcgprep.check_grammars(out).contains("arkts/common/")
+    }
+}
+
+test "reject a different patch revision" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("grammar-patches")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let out = std.r#test.TempDir.path(tmp)
+        for entry in std.sys.Fs.list("tools/patches")? {
+            let file = entry.name
+            std.sys.Fs.write("$out/$file", std.sys.Fs.read("tools/patches/$file")?)?
+        }
+        assert bcgprep.check_grammar_patches(out) == ""
+        for file in ["tree-sitter-vbnet.patch", "tree-sitter-cobol.patch"] {
+            std.sys.write_text("$out/$file", "wrong revision")?
+            assert bcgprep.check_grammar_patches(out).contains(file)
+            std.sys.Fs.write("$out/$file", std.sys.Fs.read("tools/patches/$file")?)?
+        }
+    }
+}
+
+@timeout(ms: 180_000)
+test "rebuild vendor inputs offline and compare both generated languages to the cache" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("grammar-generate")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let out = std.r#test.TempDir.path(tmp)
+        let vendor = std.sys.Env.var("BLOODCODEGRAPH_GRAMMAR_VENDOR") ?? "../rustcodegraph/vendor"
+        let cli = std.sys.Env.var("BLOODCODEGRAPH_TREE_SITTER") ?? ""
+        let cache = grammar_cache()
+        let error = bcgprep.generate_grammars(vendor, cli, out)
+        assert error == ""
+        assert bcgprep.check_grammars(out) == ""
+        for name in ["vbnet", "cobol"] {
+            for file in ["src/parser.c", "src/scanner.c", "LICENSE", "LICENSE-CodeGraph", ".prepared"] {
+                assert std.bytes.eq(std.sys.Fs.read("$out/$name/$file")?.view_of(), std.sys.Fs.read("$cache/$name/$file")?.view_of())
+            }
+        }
+    }
+}
+
+test "restore the C runtime, registry grammars and git Nix with independent hashes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("grammar-registry")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let out = std.r#test.TempDir.path(tmp)
+        let home = std.sys.Env.var("HOME") ?? ""
+        let cargo = std.sys.Env.var("CARGO_HOME") ?? "$home/.cargo"
+        let registry = std.sys.Env.var("BLOODCODEGRAPH_GRAMMAR_REGISTRY") ?? ""
+        if registry.is_empty() {
+            for entry in std.sys.Fs.list("$cargo/registry/src")? {
+                let dir = "$cargo/registry/src/${entry.name}"
+                if std.sys.Fs.exists("$dir/tree-sitter-0.26.10/src/lib.c")? { registry = dir }
+            }
+        }
+        let nix = std.sys.Env.var("BLOODCODEGRAPH_GRAMMAR_NIX") ?? "$cargo/git/checkouts/tree-sitter-nix-6beb0e3cb7e914e6/3d0173d"
+        assert bcgprep.prepare_grammar_packages(registry, nix, out) == ""
+        assert bcgprep.check_grammar_packages(out) == ""
+        for file in ["tree-sitter-0.26.10/include/tree_sitter/api.h", "tree-sitter-typescript-0.23.2/tsx/src/scanner.c", "tree-sitter-python-0.25.0/src/scanner.c"] {
+            assert std.sys.Fs.exists("$out/$file")?
+        }
+        let scanner = "tree-sitter-nix-0.3.0/src/scanner.c"
+        std.sys.write_text("$out/$scanner", "wrong version")?
+        assert bcgprep.check_grammar_packages(out).contains(scanner)
+    }
+}

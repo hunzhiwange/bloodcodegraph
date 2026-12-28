@@ -1,0 +1,190 @@
+namespace bcgprep
+
+// Authenticate the file inventory before using any of its paths, including on cache hits.
+priv const GRAMMAR_LOCK: str = "f92d76784e2cfd5a46a54cb6230edf35cecfb5e0b8ad4a322d8f66c23aac8d17"
+
+priv fn grammar_manifest() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read("tools/grammars.lock")?
+    if std.enc.hex_str(std.crypto.sha256(data.view_of())) != GRAMMAR_LOCK {
+        fail std.sys.io(.Invalid, "tools/grammars.lock")
+    }
+    let content = std.text.from_utf8(data) ?? ""
+    content.lines()
+}
+
+priv fn grammar_destination(out: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.stat(out)?.kind != .Dir || !std.sys.Fs.list(out)?.is_empty() {
+        fail std.sys.io(.Invalid, "expected empty staging directory: $out")
+    }
+}
+
+// Write only the bytes we actually hashed. Empty target means verification only.
+priv fn grammar_file(source: str, target: str, hash: str, normalize: bool)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.stat(source)?.kind != .File { fail std.sys.io(.Invalid, source) }
+    let bytes = if normalize {
+        let js = std.sys.Fs.read_text(source) catch { std.Malformed { .. } => fail std.sys.io(.Invalid, source), _ => ? }
+        std.bytes.of_str(js.replace("\r\n", "\n"))
+    } else { std.sys.Fs.read(source)? }
+    if std.enc.hex_str(std.crypto.sha256(bytes.view_of())) != hash {
+        fail std.sys.io(.Invalid, "SHA-256 mismatch: $source")
+    }
+    if !target.is_empty() {
+        std.sys.Fs.make_dir_all(std.path.parent(target) ?? ".")?
+        std.sys.Fs.write(target, bytes)?
+    }
+}
+
+priv fn grammar_files(lines: Vec<str>, group: str, root: str, out: str)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    for line in lines {
+        if !line.starts_with("$group ") { continue }
+        let fields = line.split(" ")
+        let path = fields[2]
+        let target = if out.is_empty() { "" } else { "$out/$path" }
+        grammar_file("$root/$path", target, fields[1], false)?
+    }
+}
+
+pub fn check_grammar_patches(root: str) -> str needs { std.sys.Fs } {
+    try {
+        grammar_files(grammar_manifest()?, "patch", root, "")?
+        ""
+    } catch { std.sys.IoError { path, .. } => path }
+}
+
+priv fn grammar_stamps(lines: Vec<str>, root: str, write: bool)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    for line in lines {
+        if !line.starts_with("stamp ") { continue }
+        let fields = line.split(" ")
+        let file = "$root/${fields[2]}/.prepared"
+        if write {
+            std.sys.write_text(file, fields[1])?
+        } else if std.sys.Fs.stat(file)?.kind != .File || (std.sys.Fs.read_text(file) ?? "") != fields[1] {
+            fail std.sys.io(.Invalid, file)
+        }
+    }
+}
+
+pub fn check_grammars(root: str) -> str needs { std.sys.Fs } {
+    try {
+        let lines = grammar_manifest()?
+        grammar_files(lines, "patch", "tools/patches", "")?
+        grammar_stamps(lines, root, false)?
+        grammar_files(lines, "unit", root, "")?
+        ""
+    } catch { std.sys.IoError { path, .. } => path }
+}
+
+/// Copy a prepared cache into a caller-owned empty TempDir. Publish stamps last.
+pub fn prepare_grammars(cache: str, out: str) -> str needs { std.sys.Fs } {
+    try {
+        grammar_destination(out)?
+        let lines = grammar_manifest()?
+        grammar_files(lines, "patch", "tools/patches", "")?
+        grammar_stamps(lines, cache, false)?
+        grammar_files(lines, "unit", cache, out)?
+        grammar_stamps(lines, out, true)?
+        ""
+    } catch { std.sys.IoError { path, .. } => path }
+}
+
+/// registry contains unpacked name-version directories. nix is the checkout root.
+pub fn prepare_grammar_packages(registry: str, nix: str, out: str) -> str needs { std.sys.Fs } {
+    try {
+        grammar_destination(out)?
+        let lines = grammar_manifest()?
+        grammar_files(lines, "registry", registry, out)?
+        for line in lines {
+            if !line.starts_with("nix ") { continue }
+            let fields = line.split(" ")
+            let path = fields[2]
+            let file = path.replace("tree-sitter-nix-0.3.0/", "")
+            grammar_file("$nix/$file", "$out/$path", fields[1], false)?
+        }
+        ""
+    } catch { std.sys.IoError { path, .. } => path }
+}
+
+pub fn check_grammar_packages(root: str) -> str needs { std.sys.Fs } {
+    try {
+        let lines = grammar_manifest()?
+        grammar_files(lines, "registry", root, "")?
+        grammar_files(lines, "nix", root, "")?
+        ""
+    } catch { std.sys.IoError { path, .. } => path }
+}
+
+priv fn grammar_command(dir: str, program: str, args: Vec<str>) -> str
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    std.sys.in_dir(mut cmd, dir)
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    let result = std.sys.Process.run_status(cmd)?
+    if result.status is .Code { code: 0 } { return result.stdout }
+    fail std.sys.io(.Invalid, "$program failed in $dir: ${result.stderr}")
+}
+
+priv fn generate_parser(dir: str, cli: str, action: str)
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let result = if cli.is_empty() {
+        grammar_command(dir, "npx", ["--offline", "--yes", "--package=tree-sitter-cli@0.25.10", "tree-sitter", action.clone()])?
+    } else { grammar_command(dir, cli, [action.clone()])? }
+    if action == "--version" && !result.trim().starts_with("tree-sitter 0.25.10 ") {
+        fail std.sys.io(.Invalid, "unexpected generator: $result")
+    }
+}
+
+// Only run grammar.js after checking both the upstream bytes and the patch result.
+priv fn stage_vendor(lines: Vec<str>, vendor: str, out: str)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    for line in lines {
+        let f = line.split(" ")
+        if f[0] != "unit" && f[0] != "raw" { continue }
+        let path = f[2]
+        let name = path.split("/")[0]
+        let file = path[name.len() + 1..path.len()]
+        let root = "$vendor/tree-sitter-$name"
+        if f[0] == "raw" {
+            grammar_file("$root/$file", "$out/$path", f[1], true)?
+        } else if name == "vbnet" || name == "cobol" {
+            if file == "LICENSE" {
+                grammar_file("$root/$file", "$out/$path", f[1], false)?
+            } else if file == "LICENSE-CodeGraph" {
+                grammar_file("tools/patches/$file", "$out/$path", f[1], false)?
+            } else if file == "tree-sitter.json" {
+                grammar_file("tools/patches/tree-sitter-$name.json", "$out/$path", f[1], false)?
+            }
+        } else {
+            let src = if name == "terraform" && file != "LICENSE" { "$root/dialects/terraform" } else { root.clone() }
+            grammar_file("$src/$file", "$out/$path", f[1], false)?
+        }
+    }
+}
+
+/// Use an empty system TempDir outside a Git checkout. No fetch or submodule update.
+pub fn generate_grammars(vendor: str, cli: str, out: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    try {
+        grammar_destination(out)?
+        let lines = grammar_manifest()?
+        grammar_files(lines, "patch", "tools/patches", "")?
+        stage_vendor(lines, vendor, out)?
+        generate_parser(out, cli, "--version")?
+        for name in ["vbnet", "cobol"] {
+            let patch = std.sys.Fs.resolve("tools/patches/tree-sitter-$name.patch")?
+            let dir = "$out/$name"
+            std.sys.Fs.make_dir_all("$dir/src")?
+            let _ = grammar_command(out, "git", ["apply", "--no-index", "--directory=$name", patch])?
+            for line in lines {
+                if line.starts_with("unit ") && line.ends_with(" $name/grammar.js") {
+                    grammar_file("$dir/grammar.js", "", line.split(" ")[1], false)?
+                }
+            }
+            generate_parser(dir, cli, "generate")?
+        }
+        grammar_files(lines, "unit", out, "")?
+        grammar_stamps(lines, out, true)?
+        ""
+    } catch { std.sys.IoError { path, .. } => path }
+}
