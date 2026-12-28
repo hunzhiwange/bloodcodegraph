@@ -1,0 +1,41 @@
+namespace bcgprep.tests
+
+test "reject missing SQLite headers and mismatched SQLite version" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlite-invalid")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+        assert bcgprep.sqlite_input_error(root).contains("sqlite3.h")
+        std.sys.write_text("$root/sqlite3.h", "#define SQLITE_VERSION_NUMBER 3040000\n")?
+        assert bcgprep.sqlite_input_error(root).contains("version")
+    }
+}
+
+test "probe locked SQLite, repeat preparation and preserve output on bad archive" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlite-ok")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+        let archive = bcgprep.sqlite_archive()
+        bcgprep.prepare_sqlite(root, archive)?
+        let out = "$root/sqlite"
+        assert std.sys.Fs.list(out)?.len() == 4
+        assert bcgprep.sqlite_input_error(out) == ""
+        let original = std.sys.Fs.read("$out/sqlite3.c")?
+        bcgprep.prepare_sqlite(root, archive)?
+        assert std.bytes.eq(original.view_of(), std.sys.Fs.read("$out/sqlite3.c")?.view_of())
+        std.sys.write_text("$root/bad.crate", "wrong")?
+        assert bad_sqlite_archive(root).contains("checksum")
+        assert std.bytes.eq(original.view_of(), std.sys.Fs.read("$out/sqlite3.c")?.view_of())
+        std.sys.Fs.remove("$out/sqlite3.h")?
+        bcgprep.prepare_sqlite(root, archive)?
+        assert bcgprep.sqlite_input_error(out) == ""
+    }
+}
+
+priv fn bad_sqlite_archive(root: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    bcgprep.prepare_sqlite(root, "$root/bad.crate") catch {
+        std.sys.IoError { path, .. } => return path
+    }
+    ""
+}

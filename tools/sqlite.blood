@@ -1,0 +1,109 @@
+namespace bcgprep
+
+priv const SQLITE_CRATE: str = "libsqlite3-sys-0.35.0"
+
+pub fn sqlite_archive() -> str needs { std.sys.Env } {
+    std.sys.Env.var("BLOODCODEGRAPH_SQLITE_ARCHIVE") ?? "target/$SQLITE_CRATE.crate"
+}
+
+pub fn sqlite_input_error(dir: str) -> str needs { std.sys.Fs } {
+    let header = std.sys.Fs.read_text("$dir/sqlite3.h") catch {
+        _ => return "missing or unreadable sqlite3.h"
+    }
+    if !header.contains("\n#define SQLITE_VERSION_NUMBER 3050002\n") {
+        return "expected SQLite version 3.50.2"
+    }
+    for file in ["sqlite3.c", "sqlite3ext.h", "LICENSE"] {
+        if !(std.sys.Fs.exists("$dir/$file") ?? false) { return "missing $file" }
+    }
+    ""
+}
+
+pub fn prepare_sqlite(root: str, archive: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(root)?
+    let tmp = std.r#test.TempDir.new_in(std.sys.Fs.resolve(root)?, "sqlite-stage")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let stage = std.r#test.TempDir.path(tmp)
+    let copy = "$stage/input.crate"
+    let download = archive == "target/$SQLITE_CRATE.crate" && !std.sys.Fs.exists(archive)?
+    if download {
+        run_tool("curl", ["-fsS", "--max-time", "120", "-o", copy.clone(),
+            "https://static.crates.io/crates/libsqlite3-sys/$SQLITE_CRATE.crate"])?
+    } else {
+        std.sys.Fs.write(copy, std.sys.Fs.read(archive)?)?
+    }
+    let digest = std.enc.hex_32(std.crypto.sha256(std.sys.Fs.read(copy)?.view_of()))
+    if (std.sys.Fs.read_text("tools/sqlite.lock") ?? "") != "$digest  $SQLITE_CRATE.crate\n" {
+        fail std.sys.io(.Invalid, "expected $SQLITE_CRATE archive checksum")
+    }
+    if download {
+        std.sys.Fs.make_dir_all("target")?
+        std.sys.Fs.write_atomic(archive, std.sys.Fs.read(copy)?.view_of())?
+    }
+    let base = "$SQLITE_CRATE/sqlite3"
+    run_tool("tar", ["-xzf", copy, "-C", stage.clone(), "$SQLITE_CRATE/LICENSE",
+        "$base/sqlite3.c", "$base/sqlite3.h", "$base/sqlite3ext.h"])?
+    let src = "$stage/$base"
+    std.sys.Fs.rename("$stage/$SQLITE_CRATE/LICENSE", "$src/LICENSE")?
+    let error = sqlite_input_error(src)
+    if !error.is_empty() { fail std.sys.io(.Invalid, error) }
+    let dst = "$root/sqlite"
+    let replace = std.sys.Fs.exists(dst)?
+    if replace {
+        if std.sys.Fs.stat(dst)?.kind != .Dir { fail std.sys.io(.Invalid, dst) }
+        if identical(src, dst) ?? false { return }
+    }
+    let probe = "$stage/probe"
+    std.sys.write_text("$probe.c", SQLITE_PROBE)?
+    run_tool("cc", ["-DSQLITE_THREADSAFE=1", "-DSQLITE_ENABLE_FTS5", "-I", src.clone(),
+        "$probe.c", "$src/sqlite3.c", "-o", probe.clone(), "-lpthread", "-ldl", "-lm"])?
+    if replace { run_tool(probe, [src, dst])? }
+    else {
+        run_tool(probe, [])?
+        std.sys.Fs.rename(src, dst)?
+    }
+}
+
+priv const SQLITE_PROBE: str = """
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <fcntl.h>
+#include "sqlite3.h"
+int main(int argc, char **argv) {
+    sqlite3 *db = NULL;
+    if (sqlite3_libversion_number() != 3050002 || sqlite3_threadsafe() != 1 ||
+        sqlite3_open(":memory:", &db) != SQLITE_OK) {
+        fputs("SQLite version, threading or open failed", stderr);
+        return 1;
+    }
+    int rc = sqlite3_exec(db,
+        "CREATE TABLE nodes(name TEXT);"
+        "CREATE INDEX names ON nodes(lower(name));"
+        "CREATE VIRTUAL TABLE ft USING fts5(name,content='nodes',content_rowid='rowid');"
+        "CREATE TRIGGER ai AFTER INSERT ON nodes BEGIN "
+        "INSERT INTO ft(rowid,name) VALUES(new.rowid,new.name); END;"
+        "CREATE TRIGGER ad AFTER DELETE ON nodes BEGIN "
+        "INSERT INTO ft(ft,rowid,name) VALUES('delete',old.rowid,old.name); END;"
+        "CREATE TABLE checks(ok INTEGER NOT NULL CHECK(ok=1));"
+        "INSERT INTO nodes VALUES('查找符号');"
+        "INSERT INTO checks SELECT count(*) FROM ft WHERE ft MATCH '查找符号' AND name='查找符号';"
+        "INSERT INTO ft(ft) VALUES('rebuild');"
+        "INSERT INTO checks SELECT count(*) FROM ft WHERE ft MATCH '查找符号';"
+        "DELETE FROM nodes;"
+        "INSERT INTO checks SELECT count(*)=0 FROM ft WHERE ft MATCH '查找符号';",
+        NULL, NULL, NULL);
+    if (rc) fputs(sqlite3_errmsg(db), stderr);
+    if (sqlite3_close(db) || rc) return 1;
+    if (argc == 1) return 0;
+#if defined(__APPLE__)
+    if (!renamex_np(argv[1], argv[2], RENAME_SWAP)) return 0;
+#elif defined(__linux__)
+    if (!renameat2(AT_FDCWD, argv[1], AT_FDCWD, argv[2], RENAME_EXCHANGE)) return 0;
+#else
+    fputs("atomic directory exchange unavailable", stderr);
+    return 1;
+#endif
+    perror("SQLite directory exchange");
+    return 1;
+}
+"""
