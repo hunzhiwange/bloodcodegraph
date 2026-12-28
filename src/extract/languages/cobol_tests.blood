@@ -1,0 +1,99 @@
+namespace bloodcodegraph.extract
+
+priv fn cobol_sample(path: str, source: str, owners: Vec<u64>) -> bloodcodegraph.model.ExtractionResult
+    needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    let r = extract_cobol(path, source)
+    let again = extract_cobol(path, source)
+    r.duration_ms = 0
+    again.duration_ms = 0
+    assert std.json.encode(r) == std.json.encode(again)
+    assert r.errors.is_empty() && r.nodes.len() == owners.len() + 1
+    assert r.nodes[0].kind == .File && r.nodes[0].language == .Cobol
+    assert r.edges.len() == owners.len()
+    for i in 0..owners.len() {
+        let parent = r.nodes[owners[i]]
+        let child = r.nodes[i + 1]
+        assert child.qualified_name == "${parent.qualified_name}::${child.name}"
+        assert r.edges[i].kind == .Contains && r.edges[i].source == parent.id && r.edges[i].target == child.id
+    }
+    r
+}
+
+test "COBOL sections enclose sibling paragraphs and PERFORM THRU keeps both labels" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = cobol_sample("main.cbl", "IDENTIFICATION DIVISION.\nPROGRAM-ID. MAIN.\nPROCEDURE DIVISION.\nFIRST-SEC SECTION.\nSTART-PARA.\n    PERFORM DISPATCH THRU FINISH.\n\nDISPATCH.\n    CALL 'WORKER'.\nFINISH.\n    STOP RUN.\nLAST-SEC SECTION.\n    CALL \"LEAF\".\n", [0,1,2,2,2,1])
+        assert r.nodes[1].kind == .Module && r.nodes[1].name == "MAIN"
+        let names = ["FIRST-SEC","START-PARA","DISPATCH","FINISH","LAST-SEC"]
+        let starts: Vec<u64> = [4,5,8,10,12]
+        let ends: Vec<u64> = [11,7,9,11,13]
+        for i in 0..names.len() {
+            let n = r.nodes[i + 2]
+            assert n.name == names[i] && n.kind == .Function
+            assert n.start_line == starts[i] && n.start_column == 7 && n.end_line == ends[i]
+            if i < 4 { assert n.end_column == 0 } else { assert n.end_column == 23 }
+            if i == 0 || i == 4 { assert n.signature == .Some("SECTION") } else { assert n.signature is .None }
+        }
+        assert r.unresolved_references.len() == 4
+        expect_ref(r, 3, .Calls, "DISPATCH", 6, 19)
+        expect_ref(r, 3, .Calls, "FINISH", 6, 33)
+        expect_ref(r, 4, .Calls, "WORKER", 9, 16)
+        expect_ref(r, 6, .Calls, "LEAF", 13, 16)
+    }
+}
+
+test "COBOL skips dynamic CALL and data names" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = cobol_sample("main.cbl", "IDENTIFICATION DIVISION.\nPROGRAM-ID. MAIN.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 WORKER PIC X(8).\nPROCEDURE DIVISION.\nSTART-PARA.\n    CALL WORKER.\n", [0,1])
+        assert r.nodes[1].name == "MAIN" && r.nodes[2].name == "START-PARA"
+        assert r.nodes[2].start_line == 7 && r.nodes[2].end_line == 8 && r.nodes[2].end_column == 23
+        assert r.unresolved_references.is_empty()
+    }
+}
+
+test "COBOL fixed CRLF preserves COPY and nested exception targets" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = cobol_sample("fixed.cob", "000100 IDENTIFICATION DIVISION.\r\n000200 PROGRAM-ID. DEMO.\r\n000300 DATA DIVISION.\r\n000400 WORKING-STORAGE SECTION.\r\n000500 COPY   'COMMON'.\r\n000600 PROCEDURE DIVISION.\r\n000700     CALL 'ONE' ON EXCEPTION CALL 'TWO' END-CALL.\r\n", [0,1])
+        assert r.nodes[1].name == "DEMO" && r.nodes[1].start_column == 7
+        assert r.nodes[2].kind == .Import && r.nodes[2].name == "COMMON"
+        assert r.nodes[2].signature == .Some("COPY 'COMMON'.")
+        assert r.unresolved_references.len() == 3
+        expect_ref(r, 1, .Imports, "COMMON", 5, 7)
+        expect_ref(r, 1, .Calls, "ONE", 7, 16)
+        expect_ref(r, 1, .Calls, "TWO", 7, 40)
+    }
+}
+
+test "COBOL copybook fragments use file ownership" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = cobol_sample("shared.cpy", "       COPY COMMON-BOOK.\n", [0])
+        assert r.nodes[1].name == "COMMON-BOOK" && r.nodes[1].kind == .Import
+        assert r.unresolved_references.len() == 1
+        expect_ref(r, 0, .Imports, "COMMON-BOOK", 1, 7)
+    }
+}
+
+test "COBOL empty and damaged inputs never invent call targets" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        for source in ["", "    ."] {
+            let r = cobol_sample("empty.cbl", source, [])
+            assert r.unresolved_references.is_empty()
+        }
+        let broken = cobol_sample("bad.cbl", "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. DEMO.\n       PROCEDURE DIVISION.\n           CALL 'unterminated\n", [0])
+        assert broken.nodes[1].name == "DEMO" && broken.unresolved_references.is_empty()
+    }
+}
+
+test "COBOL first marker selects wide free format without moving lines" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let source = "identification division.\r\nprogram-id. DEMO.\r\nprocedure division.\r\n\n    display '你好🌍'                                                           call 'WIDE'.\r\n"
+        let normalized = cobol_source(source)
+        assert normalized.starts_with("CGWIDE identification division.\r\n")
+        assert normalized.contains("procedure division.\r\n\n           display")
+        assert cobol_source("       ID DIVISION.\nPROGRAM-ID. X.") == "       ID DIVISION.\nPROGRAM-ID. X."
+        assert cobol_source("01 FIELD PIC X.\n") == "CGWIDE 01 FIELD PIC X.\n"
+        let r = cobol_sample("wide.cob", source, [0])
+        assert r.nodes[1].name == "DEMO" && r.nodes[1].start_line == 1
+        assert r.unresolved_references.len() == 1
+        expect_ref(r, 1, .Calls, "WIDE", 5, 95)
+    }
+}

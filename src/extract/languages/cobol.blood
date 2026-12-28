@@ -1,0 +1,151 @@
+namespace bloodcodegraph.extract
+
+pub fn extract_cobol(path: str, source: str) -> bloodcodegraph.model.ExtractionResult
+    needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    extract_with_hook(path, cobol_source(source), .Cobol, LanguageExtractor {}) { ctx, tree, node, kind =>
+        match kind {
+            "program_definition" => {
+                if cobol_child(tree, node, "identification_division") is .Some(division) &&
+                    cobol_child(tree, division, "program_name") is .Some(part) {
+                    let name = cobol_unquote(tree.text(part).trim())
+                    if !name.is_empty() && ctx.create_node(tree, node, .Module, name, NodeExtra {}) is .Some(index) {
+                        ctx.push_scope(index)
+                    }
+                }
+                .Children
+            },
+            "procedure_division" | "copybook_fragment" => {
+                cobol_procedure(mut ctx, tree, node)
+                .Skip
+            },
+            "copy_statement" | "call_statement" | "perform_statement_call_proc" => {
+                cobol_refs(mut ctx, tree, node)
+                .Skip
+            },
+            _ => .Children
+        }
+    }
+}
+
+// The scanner uses the first seven columns for sequence numbers or its wide-format marker.
+priv fn cobol_source(source: str) -> str {
+    let pattern = r"(?i)^([ \t]*)(IDENTIFICATION\s+DIVISION|ID\s+DIVISION|PROGRAM-ID\b|\d{2}[ \t]+[A-Za-z])"
+    let marker = regex.Matcher.compile(pattern, regex.CompileOptions { ucp: true, budget: .Runtime }) catch { _ => return source.clone() }
+    let lines = source.split("\n")
+    for line in lines {
+        let .Some(hit) = marker.captures(line) else { continue }
+        let .Some((_, margin)) = hit.group(1) else { continue }
+        if margin >= 7 { break }
+        let result = "CGWIDE "
+        for i in 0..lines.len() {
+            if i > 0 {
+                result.push("\n")
+                if !lines[i].is_empty() { result.push("       ") }
+            }
+            result.push(lines[i])
+        }
+        return result
+    }
+    source.clone()
+}
+
+priv fn cobol_unquote(s: str) -> str {
+    let start: u64 = 0
+    let end = s.len()
+    while start < end && (s.byte(start) == '\'' || s.byte(start) == '"') { start += 1 }
+    while end > start && (s.byte(end - 1) == '\'' || s.byte(end - 1) == '"') { end -= 1 }
+    s[start..end].clone()
+}
+
+priv fn cobol_child(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node, kind: str)
+    -> Option<bloodcodegraph.syntax.Node> needs { bloodcodegraph.syntax.TreeSitter } {
+    for i in 0..tree.named_child_count(node) {
+        if tree.named_child(node, i) is .Some(child) && tree.kind(child) == kind { return .Some(child) }
+    }
+    .None
+}
+
+// Headers and statements are siblings. Only sections stay on the declaration
+// stack. A statement belongs to the most recent header until the next one.
+priv fn cobol_procedure(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    let base = ctx.depth()
+    let current = ctx.owner()
+    let count = tree.named_child_count(node)
+    let extent = tree.range(node)
+    for i in 0..count {
+        let .Some(child) = tree.named_child(node, i) else { continue }
+        let kind = tree.kind(child)
+        let section = kind == "section_header"
+        if !section && kind != "paragraph_header" {
+            let depth = ctx.depth()
+            ctx.push_scope(current)
+            cobol_refs(mut ctx, tree, child)
+            ctx.scopes.truncate(depth)
+            continue
+        }
+        if section { ctx.scopes.truncate(base) }
+        let words = std.text.split_whitespace(tree.text(child))
+        if words.is_empty() { continue }
+        let name = words[0].clone()
+        while name.ends_with(".") { name = name[0..name.len() - 1].clone() }
+        if name.is_empty() { continue }
+        let extra = NodeExtra {}
+        if section { extra.signature = .Some("SECTION") }
+        let .Some(index) = ctx.create_node(tree, child, .Function, name, extra) else { continue }
+        current = index
+        if section { ctx.push_scope(index) }
+
+        let end = extent.end_row.to_u64() + 1
+        let column = extent.end_column.to_u64()
+        for j in (i + 1)..count {
+            let .Some(next) = tree.named_child(node, j) else { continue }
+            let next_kind = tree.kind(next)
+            if next_kind == "section_header" || !section && next_kind == "paragraph_header" {
+                end = tree.range(next).start_row.to_u64()
+                if end < ctx.result.nodes[index].start_line { end = ctx.result.nodes[index].start_line }
+                column = 0
+                break
+            }
+        }
+        ctx.result.nodes[index].end_line = end
+        ctx.result.nodes[index].end_column = column
+    }
+    ctx.scopes.truncate(base)
+}
+
+priv fn cobol_refs(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    match tree.kind(node) {
+        "perform_statement_call_proc" => {
+            let .Some(proc) = tree.field(node, "procedure") else { return }
+            for i in 0..tree.named_child_count(proc) {
+                let .Some(label) = tree.named_child(proc, i) else { continue }
+                if tree.kind(label) != "label" { continue }
+                let name = tree.text(label).trim()
+                if !name.is_empty() { ctx.pending(tree, label, name, .Calls) }
+            }
+            return
+        },
+        "copy_statement" => {
+            let .Some(book) = tree.field(node, "book") else { return }
+            let name = cobol_unquote(tree.text(book).trim())
+            if name.is_empty() { return }
+            let signature = std.text.join(std.text.split_whitespace(tree.text(node)), " ")
+            ctx.create_node(tree, node, .Import, name, NodeExtra { signature: .Some(signature) })
+            ctx.pending(tree, node, name, .Imports)
+            return
+        },
+        "call_statement" => {
+            if tree.field(node, "x") is .Some(target) && tree.kind(target) == "string" {
+                let name = cobol_unquote(tree.text(target)).trim()
+                if !name.is_empty() { ctx.pending(tree, target, name, .Calls) }
+            }
+            // Exception clauses can contain further calls, even for a dynamic target.
+        },
+        _ => ()
+    }
+    for i in 0..tree.named_child_count(node) {
+        if tree.named_child(node, i) is .Some(child) { cobol_refs(mut ctx, tree, child) }
+    }
+}
