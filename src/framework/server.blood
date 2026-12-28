@@ -1,0 +1,470 @@
+namespace bloodcodegraph.framework
+
+pub fn register_server(mut rules: FrameworkRegistry) {
+    rules.register("express", "express", .Some([.JavaScript, .TypeScript]))
+    rules.register("nestjs", "nestjs", .Some([.TypeScript, .JavaScript]))
+}
+
+pub layer ServerHooks: FrameworkHooks needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite } {
+    fn detect(key: str, mut ctx: bloodcodegraph.resolve.ResolutionContext) -> bool fails { bloodcodegraph.db.SqlError } {
+        if key != "express" && key != "nestjs" { return false }
+        let pkg = bloodcodegraph.extract.strip_comments_for_regex(ctx.read_file("package.json") ?? "", .JavaScript)
+        if key == "express" {
+            for name in ["express", "fastify", "koa", "hapi"] {
+                if pkg.contains("\"$name\"") { return true }
+            }
+        } else if pkg.contains("\"@nestjs/") || pkg.contains("'@nestjs/") { return true }
+        for path in ctx.get_all_files()? {
+            if key == "express" {
+                if !path.contains("routes") && !path.contains("controllers") && !path.contains("middleware") { continue }
+            } else if !path.ends_with(".controller.ts") && !path.ends_with(".controller.js") &&
+                !path.ends_with(".module.ts") && !path.ends_with(".resolver.ts") && !path.ends_with(".gateway.ts") { continue }
+            let source = ctx.read_file(path) ?? continue
+            let code = bloodcodegraph.extract.strip_comments_for_regex(source, server_language(path))
+            if key == "express" {
+                if code.contains("express") || code.contains("app.get") || code.contains("router.get") { return true }
+            } else if code.contains("@nestjs/") || code.contains("@Controller") || code.contains("@Module(") ||
+                code.contains("@Resolver(") || code.contains("@WebSocketGateway(") { return true }
+        }
+        false
+    }
+
+    fn extract(key: str, path: str, source: str, language: bloodcodegraph.model.Language,
+        nodes: Vec<bloodcodegraph.model.Node>) -> bloodcodegraph.resolve.FrameworkExtractionResult {
+        let result = bloodcodegraph.resolve.FrameworkExtractionResult { nodes: [], references: [] }
+        if language != .JavaScript && language != .TypeScript { return move result }
+        if !path.ends_with(".js") && !path.ends_with(".mjs") && !path.ends_with(".cjs") &&
+            !path.ends_with(".ts") && !path.ends_with(".tsx") { return move result }
+        if key == "express" && (source.contains("app.") || source.contains("router.")) {
+            express_routes(path, server_tokens(path, source), mut result)
+        } else if key == "nestjs" && source.contains("@") {
+            nest_routes(path, server_tokens(path, source), mut result)
+        }
+        move result
+    }
+
+    fn claims_reference(key: str, name: str) -> bool { false }
+
+    fn resolve(key: str, reference: bloodcodegraph.resolve.UnresolvedRef, mut ctx: bloodcodegraph.resolve.ResolutionContext)
+        -> Option<bloodcodegraph.resolve.ResolvedRef> fails { bloodcodegraph.db.SqlError } {
+        if key == "express" { return express_bind(reference, mut ctx)? }
+        if key == "nestjs" { return nest_bind(reference, mut ctx)? }
+        .None
+    }
+
+    fn post_extract(key: str, mut ctx: bloodcodegraph.resolve.ResolutionContext)
+        -> Vec<bloodcodegraph.model.Node> fails { bloodcodegraph.db.SqlError } {
+        if key == "nestjs" { return nest_updates(mut ctx)? }
+        []
+    }
+}
+
+priv fn server_language(path: str) -> bloodcodegraph.model.Language {
+    if path.ends_with(".ts") || path.ends_with(".tsx") { return .TypeScript }
+    .JavaScript
+}
+
+priv fn server_ident(s: str) -> bool {
+    if s.is_empty() || std.text.is_ascii_digit(s.byte(0)) { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != 95 && b != 36 { return false }
+    }
+    true
+}
+
+// Pair delimiters once so nested callbacks and module arrays can be skipped in constant time.
+priv struct ServerToken {
+    priv value: str
+    priv start: u64
+    priv line: u64
+    priv close: u64 = 0
+}
+
+priv fn server_tokens(path: str, source: str) -> Vec<ServerToken> {
+    let s = bloodcodegraph.extract.strip_comments_for_regex(source, server_language(path))
+    let tokens: Vec<ServerToken> = []
+    let stack: Vec<u64> = []
+    let line: u64 = 1
+    let i: u64 = 0
+    while i < s.len() {
+        let start = i
+        let b = s.byte(i)
+        i += 1
+        if std.text.is_ascii_space(b) {
+            if b == 10 { line += 1 }
+            continue
+        }
+        let row = line
+        if b == 34 || b == 39 || b == 96 {
+            while i < s.len() {
+                let c = s.byte(i)
+                i += 1
+                if c == b { break }
+                if c == 92 && i < s.len() { i += 1 }
+                if s.byte(i - 1) == 10 { line += 1 }
+            }
+        } else if std.text.is_ascii_alnum(b) || b == 95 || b == 36 || b >= 128 {
+            while i < s.len() {
+                let c = s.byte(i)
+                if !std.text.is_ascii_alnum(c) && c != 95 && c != 36 && c < 128 { break }
+                i += 1
+            }
+        } else if b == 61 && i < s.len() && s.byte(i) == 62 { i += 1 }
+        else if b == 40 || b == 91 || b == 123 { stack.push(tokens.len()) }
+        else if b == 41 || b == 93 || b == 125 {
+            if !stack.is_empty() {
+                let open = stack.pop() ?? 0
+                let left = tokens[open].value.clone()
+                if (left == "(" && b == 41) || (left == "[" && b == 93) || (left == "{" && b == 125) {
+                    tokens[open].close = tokens.len()
+                }
+            }
+        }
+        tokens.push(ServerToken { value: s[start..i].clone(), start, line: row })
+    }
+    move tokens
+}
+
+priv fn server_literal(value: str) -> Option<str> {
+    if value.len() < 2 { return .None }
+    let b = value.byte(0)
+    if (b == 34 || b == 39 || b == 96) && value.byte(value.len() - 1) == b {
+        return .Some(value[1..value.len() - 1].clone())
+    }
+    .None
+}
+
+priv fn server_ref(mut result: bloodcodegraph.resolve.FrameworkExtractionResult, route: bloodcodegraph.model.Node,
+    name: str, kind: bloodcodegraph.model.ReferenceKind) {
+    if name.is_empty() { return }
+    result.references.push(bloodcodegraph.resolve.UnresolvedRef { from_node_id: route.id.clone(),
+        reference_name: name.clone(), reference_kind: kind, line: route.start_line, column: 0,
+        file_path: route.file_path.clone(), language: route.language })
+}
+
+priv fn express_reserved(name: str) -> bool {
+    match name {
+        "json" | "jsonp" | "send" | "sendStatus" | "sendFile" | "status" | "end" | "redirect" | "render" |
+        "set" | "get" | "header" | "type" | "format" | "attachment" | "download" | "cookie" | "clearCookie" |
+        "append" | "location" | "vary" | "links" | "accepts" | "is" | "next" | "then" | "catch" | "finally" |
+        "resolve" | "reject" | "all" | "race" | "map" | "filter" | "forEach" | "reduce" | "find" | "push" |
+        "pop" | "slice" | "splice" | "includes" | "keys" | "values" | "entries" | "assign" | "parse" |
+        "stringify" | "log" | "error" | "warn" | "info" | "String" | "Number" | "Boolean" | "Array" |
+        "Object" | "Date" | "Math" | "JSON" | "Promise" | "require" | "fail" => true,
+        _ => false
+    }
+}
+
+priv fn express_routes(path: str, t: Vec<ServerToken>, mut result: bloodcodegraph.resolve.FrameworkExtractionResult)
+    needs { std.sys.Clock } {
+    for i in 0..t.len() {
+        if i + 5 >= t.len() || (t[i].value != "app" && t[i].value != "router") || t[i + 1].value != "." ||
+            t[i + 2].start != t[i].start + t[i].value.len() + 1 || t[i + 3].value != "(" || t[i + 5].value != "," { continue }
+        let method = t[i + 2].value.clone()
+        match method {
+            "get" | "post" | "put" | "patch" | "delete" | "all" | "use" => (),
+            _ => continue
+        }
+        let url = server_literal(t[i + 4].value) ?? continue
+        if url.is_empty() || t[i + 4].value.starts_with("`") || (method == "use" && !url.starts_with("/")) { continue }
+        let route = route_node(path, server_language(path), t[i].line, std.text.upper(method), url, std.sys.Clock.wall().ns / 1000000)
+        let end = t[i + 3].close
+        let start = i + 6
+        let arrow = false
+        for j in start..end {
+            if t[j].value == "=>" {
+                start = j + 1
+                arrow = true
+                break
+            }
+        }
+        if arrow && start < end {
+            if t[start].value == "{" && t[start].close > start { end = t[start].close }
+            let seen: Set<str> = Set.new()
+            for j in start..end {
+                if t[j + 1].value != "(" { continue }
+                let name = t[j].value.clone()
+                if server_ident(name) && !express_reserved(name) && seen.insert(name.clone()) {
+                    server_ref(mut result, route, name, .Calls)
+                }
+            }
+        } else {
+            while end > start && t[end - 1].value == "," { end -= 1 }
+            while end >= start + 2 && t[end - 2].value == "(" && t[end - 1].value == ")" { end -= 2 }
+            if end > start && server_ident(t[end - 1].value) && (t[end - 2].value == "," || t[end - 2].value == ".") {
+                server_ref(mut result, route, t[end - 1].value, .References)
+            }
+        }
+        result.nodes.push(move route)
+    }
+}
+
+priv fn nest_join(parent: str, child: str) -> str {
+    let a = std.text.trim_matches(parent.trim(), "/")
+    let b = std.text.trim_matches(child.trim(), "/")
+    if a.is_empty() { return "/$b" }
+    if b.is_empty() { return "/$a" }
+    "/$a/$b"
+}
+
+priv fn nest_string(t: Vec<ServerToken>, start: u64, end: u64, field: str) -> Option<str> {
+    for j in start..end {
+        if !field.is_empty() && (j < start + 2 || t[j - 2].value != field || t[j - 1].value != ":") { continue }
+        if server_literal(t[j].value) is .Some(s) { return .Some(s.clone()) }
+    }
+    .None
+}
+
+priv fn nest_declaration(t: Vec<ServerToken>, close: u64, module: bool) -> str {
+    let i = close + 1
+    let limit = t[close].start + 801
+    while i < t.len() && t[i].start < limit {
+        let word = t[i].value.clone()
+        if word == "@" {
+            i += 1
+            if i >= t.len() { break }
+            i += 1
+            while i + 1 < t.len() && t[i].value == "." { i += 2 }
+            if i < t.len() && t[i].value == "(" {
+                if t[i].close == 0 { break }
+                i = t[i].close + 1
+            }
+        } else if module && (word == "export" || word == "default" || word == "abstract") { i += 1 }
+        else if !module && (word == "public" || word == "private" || word == "protected" ||
+            word == "async" || word == "static") { i += 1 }
+        else {
+            if i + 1 >= t.len() || t[i + 1].start >= limit { break }
+            if module && word == "class" && server_ident(t[i + 1].value) { return t[i + 1].value.clone() }
+            if !module && server_ident(word) && t[i + 1].value == "(" { return word.clone() }
+            break
+        }
+    }
+    ""
+}
+
+priv fn nest_routes(path: str, t: Vec<ServerToken>, mut result: bloodcodegraph.resolve.FrameworkExtractionResult)
+    needs { std.sys.Clock } {
+    // Preserve resolver order even when the declarations are interleaved.
+    for group in 0..4 {
+        let scope = ""
+        let prefix = ""
+        for i in 0..t.len() {
+            if t[i].value != "@" || i + 2 >= t.len() || t[i + 2].value != "(" { continue }
+            let end = t[i + 2].close
+            if end == 0 { continue }
+            let start = i + 3
+            let name = t[i + 1].value.clone()
+            match name {
+                "Controller" | "Resolver" | "WebSocketGateway" | "Injectable" | "Module" | "Catch" => {
+                    scope = name.clone()
+                    if name == "Controller" {
+                        prefix = nest_string(t, start, end, "path") ?? nest_string(t, start, end, "") ?? ""
+                    } else if name == "WebSocketGateway" {
+                        prefix = nest_string(t, start, end, "namespace") ?? ""
+                    } else { prefix = "" }
+                    continue
+                },
+                "Get" | "Post" | "Put" | "Patch" | "Delete" | "Head" | "Options" | "All" => {
+                    if group != 0 { continue }
+                },
+                "Query" | "Mutation" | "Subscription" => {
+                    if group != 1 || scope != "Resolver" { continue }
+                },
+                "MessagePattern" | "EventPattern" => { if group != 2 { continue } },
+                "SubscribeMessage" => { if group != 3 { continue } },
+                _ => continue
+            }
+            let handler = nest_declaration(t, end, false)
+            let verb = std.text.upper(name)
+            let url = nest_string(t, start, end, "") ?? ""
+            if group == 0 {
+                url = nest_join(if scope == "Controller" { prefix.clone() } else { "" }, url)
+            } else if group == 1 {
+                url = nest_string(t, start, end, "name") ?? server_literal(t[start].value) ?? handler.clone()
+            } else {
+                if url.is_empty() { url = handler.clone() }
+                if group == 2 { verb = if name == "MessagePattern" { "MESSAGE" } else { "EVENT" } }
+                else {
+                    verb = "WS"
+                    if scope == "WebSocketGateway" && !prefix.is_empty() { url = "$prefix:$url" }
+                }
+            }
+            // Rust 2.9.13 calls line_at(file_path, decorator_offset).
+            let line = bloodcodegraph.model.line_number_at_byte(path, t[i].start)
+            let route = route_node(path, server_language(path), line, verb, url, std.sys.Clock.wall().ns / 1000000)
+            server_ref(mut result, route, handler, .References)
+            result.nodes.push(move route)
+        }
+    }
+}
+
+priv fn server_bound(r: bloodcodegraph.resolve.UnresolvedRef, node: bloodcodegraph.model.Node,
+    confidence: f64) -> Option<bloodcodegraph.resolve.ResolvedRef> {
+    .Some(bloodcodegraph.resolve.ResolvedRef { original: r.clone(), target_node_id: node.id.clone(),
+        confidence, resolved_by: .Framework })
+}
+
+priv fn nest_bind(r: bloodcodegraph.resolve.UnresolvedRef, mut ctx: bloodcodegraph.resolve.ResolutionContext)
+    -> Option<bloodcodegraph.resolve.ResolvedRef> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    for suffix in ["Service", "Controller", "Resolver", "Gateway", "Repository", "Guard", "Interceptor", "Pipe", "Module"] {
+        if !r.reference_name.ends_with(suffix) { continue }
+        let convention = ".${std.text.lower(suffix)}."
+        let first: Option<bloodcodegraph.resolve.ResolvedRef> = .None
+        for node in ctx.get_nodes_by_name(r.reference_name)? {
+            if node.kind != .Class { continue }
+            if node.file_path.contains(convention) { return server_bound(r, node, 0.85) }
+            if first is .None { first = server_bound(r, node, 0.7) }
+        }
+        return move first
+    }
+    .None
+}
+
+priv fn express_bind(r: bloodcodegraph.resolve.UnresolvedRef, mut ctx: bloodcodegraph.resolve.ResolutionContext)
+    -> Option<bloodcodegraph.resolve.ResolvedRef> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let name = r.reference_name.clone()
+    let lower = std.text.ascii_lower_str(name)
+    let middleware = match lower {
+        "auth" | "authenticate" | "authorization" | "cors" | "helmet" | "logger" | "errorhandler" | "notfound" => true,
+        _ => lower.starts_with("validate") || lower.starts_with("sanitize") || lower.starts_with("ratelimit") ||
+            lower.ends_with("middleware")
+    }
+    if middleware {
+        for node in ctx.get_nodes_by_name(name)? { return server_bound(r, node, 0.8) }
+        if name.ends_with("Middleware") {
+            let options = ctx.get_nodes_by_name(name[0..name.len() - 10].clone())?
+            for node in options {
+                if node.file_path.contains("/middleware/") || node.file_path.contains("/middlewares/") {
+                    return server_bound(r, node, 0.8)
+                }
+            }
+            if !options.is_empty() { return server_bound(r, options[0], 0.8) }
+        }
+    }
+    let dot = name.find(".") ?? return .None
+    let owner = name[0..dot].clone()
+    let method = name[dot + 1..name.len()].clone()
+    let controller = owner.ends_with("Controller")
+    let base = owner.clone()
+    if controller {
+        base = owner[0..owner.len() - 10].clone()
+        if !server_ident(base) || !server_ident(method) { return .None }
+    } else {
+        for suffix in ["Service", "Helper", "Utils", "Util"] {
+            while base.ends_with(suffix) { base = base[0..base.len() - suffix.len()].clone() }
+        }
+        if base == owner { return .None }
+    }
+    let needle = std.text.ascii_lower_str(base)
+    for node in ctx.get_nodes_by_name(method)? {
+        if (node.kind == .Method || node.kind == .Function) && std.text.ascii_lower_str(node.file_path).contains(needle) {
+            return server_bound(r, node, if controller { 0.85 } else { 0.8 })
+        }
+    }
+    if controller {
+        for cls in ctx.get_nodes_by_name(owner)? {
+            for node in ctx.get_nodes_in_file(cls.file_path)? {
+                if (node.kind == .Method || node.kind == .Function) && node.name == method {
+                    return server_bound(r, node, 0.85)
+                }
+            }
+        }
+    }
+    .None
+}
+
+// Look only at the current object's fields, never a child's module or path.
+priv fn nest_field(t: Vec<ServerToken>, open: u64, key: str) -> Option<u64> {
+    let i = open + 1
+    while i + 2 < t[open].close {
+        if t[i].value == key && t[i + 1].value == ":" { return .Some(i + 2) }
+        if t[i].close > i { i = t[i].close }
+        i += 1
+    }
+    .None
+}
+
+priv struct NestArray { priv index: u64, priv end: u64, priv prefix: str }
+
+priv fn nest_prefixes(t: Vec<ServerToken>, array: u64, mut prefixes: Map<str, str>) {
+    let work: Vec<NestArray> = [NestArray { index: array + 1, end: t[array].close, prefix: "" }]
+    while !work.is_empty() {
+        let item = work.pop() catch { std.NotFound {} => break }
+        let i = item.index
+        while i < item.end && t[i].value != "{" {
+            if t[i].close > i { i = t[i].close }
+            i += 1
+        }
+        if i >= item.end || t[i].close == 0 { continue }
+        let part = ""
+        if nest_field(t, i, "path") is .Some(p) { part = server_literal(t[p].value) ?? "" }
+        let prefix = nest_join(item.prefix, part)
+        if nest_field(t, i, "module") is .Some(m) {
+            let name = t[m].value.clone()
+            if server_ident(name) && prefixes.get_view(name) is .None { prefixes.insert(name.clone(), prefix.clone()) }
+        }
+        if t[i].close + 1 < item.end {
+            work.push(NestArray { index: t[i].close + 1, end: item.end, prefix: item.prefix.clone() })
+        }
+        if nest_field(t, i, "children") is .Some(c) && t[c].value == "[" && t[c].close > c {
+            work.push(NestArray { index: c + 1, end: t[c].close, prefix: move prefix })
+        }
+    }
+}
+
+priv fn nest_module(t: Vec<ServerToken>, mut prefixes: Map<str, str>, mut owners: Map<str, str>) {
+    for i in 0..t.len() {
+        if i + 4 >= t.len() { continue }
+        if t[i].value == "RouterModule" && t[i + 1].value == "." && t[i + 3].value == "(" &&
+            t[i + 3].close > 0 && t[i + 4].value == "[" && t[i + 4].close > 0 {
+            let op = t[i + 2].value.clone()
+            if op == "register" || op == "forChild" || op == "forRoot" { nest_prefixes(t, i + 4, mut prefixes) }
+        }
+        if t[i].value != "@" || t[i + 1].value != "Module" || t[i + 2].value != "(" ||
+            t[i + 2].close == 0 || t[i + 3].value != "{" { continue }
+        let module = nest_declaration(t, t[i + 2].close, true)
+        let a = nest_field(t, i + 3, "controllers") ?? continue
+        if module.is_empty() || t[a].value != "[" { continue }
+        for j in a + 1..t[a].close {
+            let name = t[j].value.clone()
+            if server_ident(name) && (j == a + 1 || t[j - 1].value == ",") &&
+                (t[j + 1].value == "," || t[j + 1].value == "]") && owners.get_view(name) is .None {
+                owners.insert(name.clone(), module.clone())
+            }
+        }
+    }
+}
+
+priv fn nest_updates(mut ctx: bloodcodegraph.resolve.ResolutionContext) -> Vec<bloodcodegraph.model.Node>
+    needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let prefixes: Map<str, str> = Map.new()
+    let owners: Map<str, str> = Map.new()
+    for path in ctx.get_all_files()? {
+        if !path.contains(".module.") { continue }
+        let source = ctx.read_file(path) ?? continue
+        nest_module(server_tokens(path, source), mut prefixes, mut owners)
+    }
+    let updates: Vec<bloodcodegraph.model.Node> = []
+    for controller in owners.keys_view() {
+        let module = owners.get_view(controller) ?? continue
+        let prefix = prefixes.get_view(module) ?? continue
+        if prefix == "/" || prefix.is_empty() { continue }
+        for cls in ctx.get_nodes_by_name(controller)? {
+            if cls.kind != .Class { continue }
+            for route in ctx.get_nodes_in_file(cls.file_path)? {
+                if route.kind != .Route || route.start_line < cls.start_line || route.start_line > cls.end_line { continue }
+                let q = route.qualified_name.clone()
+                let start = (q.find("::") ?? continue) + 2
+                let sep = q.find_from(":", start) ?? continue
+                let name = "${q[start..sep]} ${nest_join(prefix, q[sep + 1..q.len()])}"
+                if route.name == name { continue }
+                let updated = route.clone()
+                updated.name = move name
+                updated.updated_at = std.sys.Clock.wall().ns / 1000000
+                updates.push(move updated)
+            }
+        }
+    }
+    move updates
+}

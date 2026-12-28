@@ -1,0 +1,214 @@
+namespace bloodcodegraph.framework
+
+priv fn server_fixture(db: bloodcodegraph.db.Connection, root: str, path: str, source: str)
+    needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { std.sys.IoError, bloodcodegraph.db.SqlError } {
+    std.sys.write_text("$root/$path", source)?
+    let lang = bloodcodegraph.extract.detect_language(path, .None)
+    let result = if lang == .JavaScript { bloodcodegraph.extract.extract_js(path, source, lang) }
+        else { bloodcodegraph.extract.extract_ts(path, source, lang) }
+    assert result.errors.is_empty()
+    db.upsert_file(bloodcodegraph.model.FileRecord { path: path.clone(), content_hash: source.clone(),
+        language: lang, size: source.len(), modified_at: 1, indexed_at: 1, node_count: result.nodes.len() })?
+    for node in result.nodes { db.insert_node(node)? }
+}
+
+priv fn servers() -> FrameworkRegistry {
+    let rules = FrameworkRegistry.new()
+    register_server(mut rules)
+    move rules
+}
+
+test "Express binds middleware and controller methods and records business calls once" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, ServerHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let source = "// app.get('/fake', nope)\nfunction auth() {}\nrouter.post('/items', auth, ItemsController.create);\napp.get('/users', (req,res) => { res.json(load(')')); load(); audit(); });\napp.use('setting', bad); app.use('/v1', auth)"
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        server_fixture(db, root, "routes.js", source)?
+        server_fixture(db, root, "items.js", "class ItemsController { create() {} }")?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let active = servers().detect(mut ctx)
+        assert active.applicable(.JavaScript) == ["express"]
+        assert active.applicable(.Jsx).is_empty()
+        let nodes: Vec<bloodcodegraph.model.Node> = []
+        let refs = active.extract("routes.js", source, .JavaScript, mut nodes)
+        assert nodes.len() == 3 && refs.len() == 4
+        assert nodes[0].id == "route:routes.js:3:POST:/items" && nodes[0].qualified_name == "routes.js::POST:/items"
+        assert refs[0].reference_name == "create" && refs[0].reference_kind == .References
+        assert nodes[1].name == "GET /users" && refs[1].reference_kind == .Calls && refs[1].line == 4
+        assert refs[1].reference_name == "load" && refs[2].reference_name == "audit" && refs[2].from_node_id == nodes[1].id
+        assert nodes[2].name == "USE /v1" && refs[3].reference_name == "auth"
+        let auth = active.resolve(refs[3], mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
+        assert auth.target_node_id == ctx.get_nodes_by_name("auth")?[0].id && auth.confidence == 0.8
+        let ref = refs[0].clone()
+        ref.reference_name = "ItemsController.create"
+        let target = active.resolve(ref, mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
+        assert target.target_node_id == ctx.get_nodes_by_name("create")?[0].id && target.confidence == 0.85
+    }
+}
+
+test "Nest scopes, decorator order, GraphQL, events and gateway names follow the resolver" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, ServerHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.write_text("$root/package.json", "{\"dependencies\":{\"@nestjs/core\":\"10\"}}")?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_graph(root, "")?)
+        defer ctx.close()
+        let active = servers().detect(mut ctx)
+        assert active.applicable(.TypeScript) == ["nestjs"]
+        let source = "/* @Get('/fake') bad() {} */\n@Controller({path:'/users/'}) class Users {\n@Get('/:id') @UseGuards(AuthGuard) public async find(@Query() q) {} }\n@Resolver() class R { @Query(() => Cat, { name: 'cat' }) one() {} @Mutation() change() {} }\n@Controller() class C { @Post() create() {} @MessagePattern({cmd:'sum'}) add() {} @EventPattern('created') report() {} }\n@WebSocketGateway({namespace:'chat'}) class Chat { @SubscribeMessage('消息') receive() {} }"
+        let nodes: Vec<bloodcodegraph.model.Node> = []
+        let refs = active.extract("a.ts", source, .TypeScript, mut nodes)
+        let names = ["GET /users/:id", "POST /", "QUERY cat", "MUTATION change", "MESSAGE sum", "EVENT created", "WS chat:消息"]
+        let handlers = ["find", "create", "one", "change", "add", "report", "receive"]
+        assert nodes.len() == names.len() && refs.len() == names.len()
+        for i in 0..names.len() {
+            assert nodes[i].name == names[i] && refs[i].reference_name == handlers[i]
+            assert refs[i].from_node_id == nodes[i].id && refs[i].reference_kind == .References
+            assert refs[i].line == 1 && refs[i].column == 0 && nodes[i].start_line == 1
+        }
+        assert nodes[0].qualified_name == "a.ts::GET:/users/:id"
+        assert active.extract("a.py", source, .TypeScript, mut nodes).is_empty()
+        assert active.extract("a.ts", source, .Python, mut nodes).is_empty()
+    }
+}
+
+test "Nest discovers modules across files and prefixes routes once without changing IDs" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, ServerHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let source = "@Controller('people') export class UsersController {\n@Get(':id') read() {}\n}"
+        server_fixture(db, root, "users.controller.ts", source)?
+        server_fixture(db, root, "users.service.ts", "export class UsersService {}")?
+        server_fixture(db, root, "other.ts", "class UsersService {} class OtherGuard {}")?
+        server_fixture(db, root, "app.module.ts", "// RouterModule.register([{path:'bad',module:UsersModule}])\nRouterModule.register([{path:'admin',module:AdminModule, children:[{path:'/v1/',module:UsersModule}]}])")?
+        server_fixture(db, root, "users.module.ts", "@Module({controllers:[UsersController]}) export class UsersModule {}")?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root,
+            bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let active = servers().detect(mut ctx)
+        assert active.applicable(.TypeScript) == ["nestjs"]
+        let nodes: Vec<bloodcodegraph.model.Node> = []
+        let refs = active.extract("users.controller.ts", source, .TypeScript, mut nodes)
+        assert refs.len() == 1 && refs[0].reference_name == "read" && nodes[0].name == "GET /people/:id"
+        db.insert_node(nodes[0])?
+        db.insert_node(route_node("users.controller.ts", .TypeScript, 7, "GET", "/outside", 1))?
+        let updates = active.post_extract(mut ctx)?
+        assert updates.len() == 1 && updates[0].name == "GET /admin/v1/people/:id"
+        assert updates[0].id == "route:users.controller.ts:1:GET:/people/:id"
+        assert updates[0].qualified_name == "users.controller.ts::GET:/people/:id"
+        db.update_node(updates[0])?
+        ctx.clear_caches()
+        assert active.post_extract(mut ctx)?.is_empty()
+        let ref = refs[0].clone()
+        ref.reference_name = "UsersService"
+        let bound = active.resolve(ref, mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
+        assert bound.resolved_by == .Framework && bound.confidence == 0.85
+        let node = ctx.get_node_by_id(bound.target_node_id)? ?? fail bloodcodegraph.db.bad_column(0)
+        assert node.file_path == "users.service.ts" && node.kind == .Class
+        ref.reference_name = "OtherGuard"
+        let fallback = active.resolve(ref, mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
+        assert fallback.confidence == 0.7
+        assert active.resolve(refs[0], mut ctx)? is .None
+    }
+}
+
+test "unmarked projects and commented framework markers stay inactive" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, ServerHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        server_fixture(db, root, "routes.js", "// app.get('/users', read)")?
+        server_fixture(db, root, "fake.controller.ts", "/* @Controller() */ class C {}")?
+        server_fixture(db, root, "app.js", "app.get('/users', read)")?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let active = servers().detect(mut ctx)
+        assert active.applicable(.TypeScript).is_empty()
+        let nodes: Vec<bloodcodegraph.model.Node> = []
+        assert active.extract("app.js", "app.get('/users', read)", .JavaScript, mut nodes).is_empty()
+        assert nodes.is_empty()
+    }
+}
+
+test "Express package markers enable service and middleware conventions in TypeScript" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, ServerHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.write_text("$root/package.json", "{\"dependencies\":{\"fastify\":\"4\"}}")?
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        server_fixture(db, root, "mail.ts", "function sendMail() {} function Check() {}")?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root,
+            bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let active = servers().detect(mut ctx)
+        assert active.applicable(.TypeScript) == ["express"]
+        let nodes: Vec<bloodcodegraph.model.Node> = []
+        let refs = active.extract("app.ts", "/* router.delete('/x', bad) */\napp.patch('/mail/:id', Check, mailService.sendMail());", .TypeScript, mut nodes)
+        assert refs.len() == 1 && nodes.len() == 1 && nodes[0].name == "PATCH /mail/:id"
+        assert refs[0].reference_name == "sendMail" && refs[0].line == 2 && refs[0].language == .TypeScript
+        let ref = refs[0].clone()
+        ref.reference_name = "mailService.sendMail"
+        let service = active.resolve(ref, mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
+        assert service.target_node_id == ctx.get_nodes_by_name("sendMail")?[0].id && service.confidence == 0.8
+        ref.reference_name = "CheckMiddleware"
+        let middleware = active.resolve(ref, mut ctx)? ?? fail bloodcodegraph.db.bad_column(0)
+        assert middleware.target_node_id == ctx.get_nodes_by_name("Check")?[0].id
+        assert !active.claims_reference(.TypeScript, "CheckMiddleware")
+    }
+}
+
+test "Nest forRoot and forChild associate separate class ranges and preserve first registration" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, ServerHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        server_fixture(db, root, "pair.controller.ts", "@Controller() class AController {\n@Get() a() {}\n}\n@Controller() class BController {\n@Delete(':id') b() {}\n}")?
+        server_fixture(db, root, "pair.module.ts", "@Module({controllers:[AController]}) class AModule {}\n@Module({controllers:[BController]}) class BModule {}\nRouterModule.forRoot([{path:'a',module:AModule}]);\nRouterModule.forChild([{path:'ignore',module:AModule},{module:BModule,path:'b'}])")?
+        db.insert_node(route_node("pair.controller.ts", .TypeScript, 2, "GET", "/", 1))?
+        db.insert_node(route_node("pair.controller.ts", .TypeScript, 5, "DELETE", "/:id", 1))?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root,
+            bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let active = servers().detect(mut ctx)
+        let updates = active.post_extract(mut ctx)?
+        assert updates.len() == 2
+        assert updates[0].name == "GET /a" && updates[0].start_line == 2
+        assert updates[1].name == "DELETE /b/:id" && updates[1].start_line == 5
+    }
+}
+
+test "Nest HTTP verbs, stacked decorators and a multibyte declaration window" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, ServerHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.write_text("$root/package.json", "{\"dependencies\":{\"@nestjs/common\":\"10\"}}")?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root, bloodcodegraph.db.open_graph(root, "")?)
+        defer ctx.close()
+        let active = servers().detect(mut ctx)
+        for verb in ["Get", "Post", "Put", "Patch", "Delete", "Head", "Options", "All"] {
+            let source = "@Controller('todos') class Todos { @$verb(':id') @UseGuards(AuthGuard) async handle() { return '"
+            for i in 0..300 { source.push("界") }
+            source.push("' } }")
+            let nodes: Vec<bloodcodegraph.model.Node> = []
+            let refs = active.extract("todos.ts", source, .TypeScript, mut nodes)
+            assert nodes.len() == 1 && nodes[0].name == "${std.text.upper(verb)} /todos/:id"
+            assert refs.len() == 1 && refs[0].reference_name == "handle" && refs[0].from_node_id == nodes[0].id
+        }
+    }
+}
