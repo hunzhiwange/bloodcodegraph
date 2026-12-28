@@ -1,0 +1,31 @@
+typescript	typescript	program	interface_declaration	interface Box { name: string }
+tsx	tsx	program	jsx_element	const view = (x: string) => <b>{x}</b>;
+javascript	javascript	program	template_string	const x = `hello ${name}`;
+jsx	javascript	program	jsx_self_closing_element	const view = <Box />;
+python	python	module	function_definition	def f():\n    return 42\n
+go	go	source_file	function_declaration	package p\nfunc f() {}\n
+rust	rust	source_file	function_item	fn f() {}
+java	java	program	class_declaration	class Box {}
+c	c	translation_unit	function_definition	int f(void) { return 1; }
+cpp	cpp	translation_unit	class_specifier	class Box {};
+csharp	csharp	compilation_unit	class_declaration	class Box {}
+php	php	program	function_definition	<?php function f() { return 1; }
+ruby	ruby	program	method	def f\n  42\nend\n
+swift	swift	source_file	function_declaration	func f() -> Int { return 1 }\n
+kotlin	kotlin	source_file	function_declaration	fun f() = 1\n
+dart	dart	source_file	function_signature	int f() => 1;
+pascal	pascal	root	program	program Demo; begin end.
+scala	scala	compilation_unit	object_definition	object Box { def f = 1 }\n
+lua	lua	chunk	function_declaration	function f() return 1 end
+r	r	program	function_definition	f <- function() 1
+luau	luau	chunk	function_declaration	function f(): number return 1 end
+objc	objc	translation_unit	class_interface	@interface Box\n@end\n
+nix	nix	source_code	interpolation	let x = 1; in "value ${x}"
+terraform	terraform	config_file	block	resource "a" "b" {\n  key = "value"\n}\n
+solidity	solidity	source_file	contract_declaration	contract Box {}
+erlang	erlang	source_file	fun_decl	-module(demo).\nf() -> ok.\n
+vbnet	vbnet	source_file	module_declaration	Module Demo\nEnd Module\n
+cobol	cobol	start	program_definition	       IDENTIFICATION DIVISION.\n       PROGRAM-ID. DEMO.\n       PROCEDURE DIVISION.\n           STOP RUN.\n
+cfml	cfml	program	cf_output_tag	<cfoutput>Hello</cfoutput>
+arkts	arkts	program	function_declaration	function f(): number { return 1; }
+cfscript	cfscript	program	function_declaration	function f() { return 1; }

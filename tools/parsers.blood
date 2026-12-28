@@ -1,0 +1,167 @@
+namespace bcgprep
+
+pub fn parser_samples() -> Vec<Vec<str>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rows: Vec<Vec<str>> = []
+    let data = std.sys.Fs.read_text("tools/grammar_samples/native.tsv") catch {
+        std.Malformed { .. } => fail std.sys.io(.Invalid, "native.tsv"), _ => ?
+    }
+    for line in data.lines() {
+        let row = line.split("\t")
+        if row.len() != 5 { fail std.sys.io(.Invalid, line) }
+        rows.push(row)
+    }
+    if rows.len() != 31 { fail std.sys.io(.Invalid, "incomplete parser samples") }
+    rows
+}
+
+priv fn require_sources(error: str) fails { std.sys.IoError } {
+    if !error.is_empty() { fail std.sys.io(.Invalid, error) }
+}
+
+priv fn stage_packages(dir: str) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let cargo = std.sys.Env.var("CARGO_HOME") ?? "$home/.cargo"
+    let registry = std.sys.Env.var("BLOODCODEGRAPH_GRAMMAR_REGISTRY") ?? ""
+    if registry.is_empty() {
+        for entry in std.sys.Fs.list("$cargo/registry/src")? {
+            let candidate = "$cargo/registry/src/${entry.name}"
+            if std.sys.Fs.exists("$candidate/tree-sitter-0.26.10/src/lib.c")? {
+                registry = candidate
+                break
+            }
+        }
+    }
+    let nix = std.sys.Env.var("BLOODCODEGRAPH_GRAMMAR_NIX") ?? "$cargo/git/checkouts/tree-sitter-nix-6beb0e3cb7e914e6/3d0173d"
+    require_sources(prepare_grammar_packages(registry, nix, dir))?
+    require_sources(check_grammar_packages(dir))?
+}
+
+priv const RUNTIME: str = "tree-sitter-0.26.10"
+
+// Only authenticated parser/scanner sources. lib.c includes the runtime's own parser.c.
+priv fn compile_units(stage: str, vendor: str, archive: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let runtime = "$stage/packages/$RUNTIME"
+    run_tool("cc", ["-std=gnu11", "-O2", "-I$runtime/include", "-I$runtime/src", "-c",
+        "$runtime/src/lib.c", "-o", "$stage/runtime.o"])?
+    let args: Vec<str> = ["rcs", archive.clone(), "$stage/runtime.o"]
+    for line in grammar_manifest()? {
+        let fields = line.split(" ")
+        if fields[0] != "unit" && fields[0] != "registry" && fields[0] != "nix" { continue }
+        let file = fields[2]
+        if file.starts_with("$RUNTIME/") || (!file.ends_with("/parser.c") && !file.ends_with("/scanner.c")) { continue }
+        let group = if fields[0] == "unit" { vendor.clone() } else { "$stage/packages" }
+        let source = "$group/$file"
+        let include = std.path.parent(source) ?? ""
+        let name = file.replace("/", "_")
+        let obj = "$stage/$name.o"
+        run_tool("cc", ["-std=c11", "-D_DEFAULT_SOURCE", "-w", "-I$include", "-c", source, "-o", obj.clone()])?
+        args.push(obj)
+    }
+    run_tool("ar", args)?
+}
+
+pub fn build_parsers(out: str, cache: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(out)?
+    if std.sys.Fs.exists("$out/.prepared")? { std.sys.Fs.remove("$out/.prepared")? }
+    let tmp = std.r#test.TempDir.new_in(std.sys.Fs.resolve(out)?, "grammars")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let stage = std.r#test.TempDir.path(tmp)
+    // git apply during regeneration needs an empty directory outside the checkout.
+    let sources = std.r#test.TempDir.with_prefix("grammar-vendor")?
+    defer std.r#test.TempDir.close_quiet(move sources)
+    let vendor = std.r#test.TempDir.path(sources)
+    if cache.is_empty() {
+        let src = std.sys.Env.var("BLOODCODEGRAPH_GRAMMAR_VENDOR") ?? "../rustcodegraph/vendor"
+        require_sources(generate_grammars(src, std.sys.Env.var("BLOODCODEGRAPH_TREE_SITTER") ?? "", vendor))?
+    } else {
+        require_sources(prepare_grammars(cache, vendor))?
+    }
+    require_sources(check_grammars(vendor))?
+    std.sys.Fs.make_dir_all("$stage/packages")?
+    stage_packages("$stage/packages")?
+    compile_units(stage, vendor, "$stage/libbcg_ts.a")?
+    let report = probe_parsers(stage, "$stage/libbcg_ts.a")?
+    std.sys.write_text("$stage/.prepared", report)?
+    std.sys.Fs.make_dir_all("$out/include/tree_sitter")?
+    std.sys.Fs.rename("$stage/packages/$RUNTIME/include/tree_sitter/api.h", "$out/include/tree_sitter/api.h")?
+    std.sys.Fs.rename("$stage/libbcg_ts.a", "$out/libbcg_ts.a")?
+    std.sys.Fs.rename("$stage/.prepared", "$out/.prepared")?
+}
+
+pub fn prepare_parsers() -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let target = grammar_command(".", "cc", ["-dumpmachine"])?.trim()
+    let out = "target/grammars/$target"
+    let cache = std.sys.Env.var("BLOODCODEGRAPH_GRAMMAR_CACHE") ?? "../rustcodegraph/.grammar-build"
+    build_parsers(out, cache)?
+    out
+}
+
+// The auxiliary grammar is linked and exercised but has no registry key.
+priv const PARSER_KEYS: str = "typescript tsx javascript jsx python go rust java c cpp csharp php ruby swift kotlin dart pascal scala lua r luau objc nix terraform solidity erlang vbnet cobol cfml arkts cfscript"
+
+priv fn probe_parsers(stage: str, archive: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let rows = parser_samples()?
+    let keys = PARSER_KEYS.split(" ")
+    let declarations = ""
+    let calls = ""
+    let args: Vec<str> = []
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let grammar = if key == "jsx" { "javascript" } else { key.clone() }
+        let symbol = match grammar {
+            "csharp" => "c_sharp",
+            "cobol" => "COBOL",
+            _ => grammar.clone()
+        }
+        let row = rows[i]
+        if row[0] != key || row[1] != grammar || row[4].is_empty() {
+            fail std.sys.io(.Invalid, "expected sample for $key ($grammar)")
+        }
+        declarations.push("extern const TSLanguage *tree_sitter_$symbol(void);\n")
+        calls.push("    if (probe(tree_sitter_$symbol(), argv + 1 + 4 * $i)) return 1;\n")
+        args.push(key.clone())
+        args.push(row[2].clone())
+        args.push(row[3].clone())
+        args.push(row[4].replace("\\n", "\n"))
+    }
+    let source = "$PARSER_PROBE\n$declarations\nint main(int argc, char **argv) {\n    if (argc != 1 + 4 * ${keys.len()}) return 1;\n$calls    return 0;\n}\n"
+    std.sys.write_text("$stage/probe.c", source)?
+    run_tool("cc", ["-std=c11", "-I$stage/packages/$RUNTIME/include", "$stage/probe.c", archive.clone(), "-o", "$stage/probe"])?
+    grammar_command(".", "$stage/probe", args)?
+}
+
+priv const PARSER_PROBE: str = """
+#include <stdio.h>
+#include <string.h>
+#include <tree_sitter/api.h>
+
+static bool has_named(TSNode node, const char *type) {
+    for (uint32_t i = 0; i < ts_node_named_child_count(node); ++i) {
+        TSNode child = ts_node_named_child(node, i);
+        if (!strcmp(ts_node_type(child), type) || has_named(child, type)) return true;
+    }
+    return false;
+}
+
+static int probe(const TSLanguage *lang, char **sample) {
+    TSParser *parser = ts_parser_new();
+    TSTree *tree = NULL;
+    uint32_t abi = lang ? ts_language_abi_version(lang) : 0;
+    int failed = 1;
+    if (!parser || abi < TREE_SITTER_MIN_COMPATIBLE_LANGUAGE_VERSION ||
+        abi > TREE_SITTER_LANGUAGE_VERSION || !ts_parser_set_language(parser, lang)) goto done;
+    tree = ts_parser_parse_string(parser, NULL, sample[3], (uint32_t)strlen(sample[3]));
+    if (!tree) goto done;
+    TSNode root = ts_tree_root_node(tree);
+    if (ts_node_has_error(root) || strcmp(ts_node_type(root), sample[1]) ||
+        !has_named(root, sample[2])) goto done;
+    printf("%s ABI=%u %s %s", sample[0], abi, sample[1], sample[2]);
+    putchar(10);
+    failed = 0;
+done:
+    if (failed) fprintf(stderr, "%s ABI=%u expected %s containing %s", sample[0], abi, sample[1], sample[2]);
+    if (tree) ts_tree_delete(tree);
+    if (parser) ts_parser_delete(parser);
+    return failed;
+}
+"""

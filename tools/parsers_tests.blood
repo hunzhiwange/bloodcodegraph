@@ -1,0 +1,33 @@
+namespace bcgprep.tests
+
+test "native registry matches RustCodeGraph with one auxiliary CFScript grammar" {
+    provide { std.sys.Host } {
+        let keys = "typescript tsx javascript jsx python go rust java c cpp csharp php ruby swift kotlin dart pascal scala lua r luau objc nix terraform solidity erlang vbnet cobol cfml arkts".split(" ")
+        let rows = bcgprep.parser_samples()?
+        assert rows.len() == keys.len() + 1
+        for i in 0..keys.len() {
+            assert rows[i][0] == keys[i]
+            assert rows[i][1] == (if keys[i] == "jsx" { "javascript" } else { keys[i].clone() })
+        }
+        assert rows[keys.len()][0] == "cfscript"
+    }
+}
+
+test "damaged CFScript scanner invalidates previous success before compilation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("parser-input")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+        let cache = std.sys.Env.var("BLOODCODEGRAPH_GRAMMAR_CACHE") ?? "../rustcodegraph/.grammar-build"
+        assert bcgprep.prepare_grammars(cache, root) == ""
+        std.sys.write_text("$root/cfml/cfscript/src/scanner.c", "broken")?
+        std.sys.Fs.make_dir_all("$root/out")?
+        std.sys.write_text("$root/out/.prepared", "stale")?
+        let error = try {
+            bcgprep.build_parsers("$root/out", root)?
+            ""
+        } catch { std.sys.IoError { path, .. } => path }
+        assert error.contains("cfscript/src/scanner.c")
+        assert !std.sys.Fs.exists("$root/out/.prepared")?
+    }
+}

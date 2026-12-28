@@ -55,11 +55,23 @@ pub fn main() -> u8 {
             }
             return 0
         }
+        if args.len() == 1 && args[0] == "grammars" {
+            let out = prepare_parsers() catch {
+                std.sys.IoError { path, .. } => {
+                    std.sys.Stdio.eprintln("bcgprep grammars: $path")
+                    return 1
+                }
+            }
+            std.sys.Stdio.write_out("Tree-sitter: $out/libbcg_ts.a\n") catch {
+                std.sys.IoError { .. } => return 1
+            }
+            return 0
+        }
         if !args.is_empty() && (args.len() != 1 || args[0] != "check") {
-            std.sys.Stdio.eprintln("bcgprep: expected check, packages or sqlite")
+            std.sys.Stdio.eprintln("bcgprep: expected check, packages, sqlite or grammars")
             return 1
         }
-        std.sys.Stdio.write_out("bloodcodegraph workspace OK\nUsage: bcgprep check    Validate workspace and dependency directory\n       bcgprep packages Restore locked Blood packages\n       bcgprep sqlite   Prepare and probe bundled SQLite\n") catch {
+        std.sys.Stdio.write_out("bloodcodegraph workspace OK\nUsage: bcgprep check    Validate workspace and dependency directory\n       bcgprep packages Restore locked Blood packages\n       bcgprep sqlite   Prepare and probe bundled SQLite\n       bcgprep grammars Build and probe native Tree-sitter grammars\n") catch {
             std.sys.IoError { .. } => return 1
         }
         0
