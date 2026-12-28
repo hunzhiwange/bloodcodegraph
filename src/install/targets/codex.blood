@@ -1,0 +1,5 @@
+namespace bloodcodegraph.install
+
+pub fn codex_target(loc: Location, home: str) -> TomlTarget {
+    TomlTarget { id: .Codex, loc, dir: std.path.join(home, ".codex") }
+}

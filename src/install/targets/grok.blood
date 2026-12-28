@@ -1,0 +1,16 @@
+namespace bloodcodegraph.install
+
+// The caller supplies GROK_HOME so environment and project roots stay independent.
+pub fn grok_target(loc: Location, home: str, cwd: str, grok_home: str) -> TomlTarget {
+    let path = grok_home.trim()
+    let dir = if loc == .Local { std.path.join(cwd, ".grok") }
+        else if path.is_empty() { std.path.join(home, ".grok") }
+        else if path == "~" { home.clone() }
+        else if path.starts_with("~/") || path.starts_with("~\\") {
+            let i: u64 = 2
+            while i < path.len() && (path.byte(i) == '/' || path.byte(i) == '\\') { i += 1 }
+            std.path.join(home, path[i..path.len()].clone())
+        } else if std.path.is_abs_in(std.path.host_flavor(), path) { path.clone() }
+        else { std.path.join(cwd, path) }
+    TomlTarget { id: .Grok, loc, dir }
+}

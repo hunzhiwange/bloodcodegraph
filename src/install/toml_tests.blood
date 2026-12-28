@@ -1,0 +1,149 @@
+namespace bloodcodegraph.install
+
+test "TOML block escapes paths and arguments and sorts args before command" {
+    let cmd = r#"C:\My "tools"\bcg.exe"#
+    let block = toml_server_block(McpServerConfig { command: cmd.clone(), args: ["serve", "a\tb\n"] })
+    assert block.starts_with("[mcp_servers.bloodcodegraph]\nargs = [\"serve\", \"a\\tb\\n\"]\ncommand = ")
+    let .Some(server) = toml.Value.query(toml.parse(block)?, "mcp_servers.bloodcodegraph")? else { assert false; return }
+    assert server.get_str("command") == .Some(cmd)
+}
+
+test "Codex repairs missing args and instructions without touching adjacent arrays or user fields" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let target = codex_target(.Global, tmp.path())
+        let paths = target.describe_paths()
+        assert paths[0] == "${tmp.path()}/.codex/config.toml"
+        assert paths[1] == "${tmp.path()}/.codex/AGENTS.md"
+        assert !target.detect()?.installed
+        let before = "# 用户\n[mcp_servers.rustcodegraph]\ncommand = 'legacy'\n"
+        let after = "# keep\n[[jobs]]\nname='first'\n[[jobs]]\nname='second'\n[mcp_servers.bloodcodegraph2]\nx=1\n"
+        atomic_write_config(paths[0], "${before}[mcp_servers.'bloodcodegraph'] # server\ncommand='old' # exe\nenabled=false\n$after")?
+        assert target.detect()?.already_configured
+        let first = target.install(InstallOptions {})?
+        assert first.files[0].action == .Updated && first.files[1].action == .Created
+        let raw = std.sys.Fs.read_text(paths[0])?
+        assert raw.starts_with(before) && raw.ends_with(after)
+        assert raw.contains("command=\"bloodcodegraph\" # exe") && raw.contains("enabled=false")
+        assert raw.contains("args = [\"serve\", \"--mcp\"]")
+        assert std.sys.Fs.read_text(paths[1])?.contains(SECTION_START)
+        let again = target.install(InstallOptions {})?
+        assert again.files[0].action == .Unchanged && again.files[1].action == .Unchanged
+        assert std.sys.Fs.read_text(paths[0])? == raw
+        std.sys.Fs.remove(paths[0])?
+        assert target.install(InstallOptions {})?.files[0].action == .Created
+        assert target.print_config() == "# Add to ${paths[0]}\n\n${std.sys.Fs.read_text(paths[0])?}"
+        atomic_write_config(paths[0], raw)?
+        assert target.uninstall()?.files[0].action == .Removed
+        let left = std.sys.Fs.read_text(paths[0])?
+        assert left == "$before$after"
+        toml.check(left)?
+        assert !target.detect()?.already_configured
+        assert !std.sys.Fs.exists(paths[1])?
+    }
+}
+
+test "Codex local operations are inert" {
+    provide { std.sys.Host } {
+        let target = codex_target(.Local, "")
+        assert target.describe_paths().is_empty() && target.detect()?.config_path.is_none()
+        assert target.install(InstallOptions {})?.files.is_empty()
+        assert target.uninstall()?.files.is_empty()
+        assert target.print_config().contains("--location=global")
+    }
+}
+
+test "Grok override and project each round trip CRLF with header-like multiline text" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+        let original = "text = '''\r\n[mcp_servers.bloodcodegraph]\r\n'''\r\n[mcp_servers.other]\r\ncommand='other'\r\n"
+        for loc in [Location.Global, Location.Local] {
+            let target = grok_target(loc, home, "$home/project", " ~/custom ")
+            let path = if loc == .Local { "$home/project/.grok/config.toml" } else { "$home/custom/config.toml" }
+            assert target.describe_paths()[0] == path
+            assert target.uninstall()?.files[0].action == .NotFound
+            atomic_write_config(path, original)?
+            assert !target.detect()?.already_configured
+            let result = target.install(InstallOptions {})?
+            assert result.files[0].action == .Updated
+            assert target.detect()?.already_configured
+            let raw = std.sys.Fs.read_text(path)?
+            assert raw.starts_with(original) && !raw.replace("\r\n", "").contains("\n")
+            assert target.install(InstallOptions {})?.files[0].action == .Unchanged
+            assert std.sys.Fs.read_text(path)? == raw
+            assert target.uninstall()?.files[0].action == .Removed
+            assert std.sys.Fs.read_text(path)? == original
+            toml.check(std.sys.Fs.read_text(path)?)?
+            assert target.uninstall()?.files[0].action == .NotFound
+        }
+    }
+}
+
+test "Grok keeps conflicts and custom entries and removes only owned sections" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let target = grok_target(.Global, tmp.path(), tmp.path(), "")
+        let path = "${tmp.path()}/.grok/config.toml"
+        let sibling = "[mcp_servers.other]\ncommand='other'\n"
+        let custom = "[mcp_servers.bloodcodegraph]\ncommand='custom'\n[mcp_servers.bloodcodegraph.env]\nX='1'\n$sibling"
+        for old in ["broken=[", "[[mcp_servers]]\nname = 'other'\n", "mcp_servers=1", "mcp_servers={ other={} }", custom] {
+            atomic_write_config(path, old)?
+            assert target.install(InstallOptions {})?.files[0].action == .Unchanged
+            assert std.sys.Fs.read_text(path)? == old
+        }
+        assert target.uninstall()?.files[0].action == .Removed
+        assert std.sys.Fs.read_text(path)? == sibling
+    }
+}
+
+test "Codex rejects malformed and incompatible TOML before writing either file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let target = codex_target(.Global, tmp.path())
+        let paths = target.describe_paths()
+        for bad in ["broken=[", "mcp_servers=1", "[[mcp_servers]]\nname='other'\n"] {
+            atomic_write_config(paths[0], bad)?
+            assert (try target.install(InstallOptions {})).is_err()
+            assert std.sys.Fs.read_text(paths[0])? == bad
+            assert !std.sys.Fs.exists(paths[1])?
+        }
+    }
+}
+
+test "Grok resolves absolute and relative home overrides and reports local trust" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        assert grok_target(.Global, root, "$root/p", "custom").dir == "$root/p/custom"
+        assert grok_target(.Global, root, "$root/p", "$root/custom").dir == "$root/custom"
+        let local = grok_target(.Local, root, "$root/p", "$root/custom")
+        let result = local.install(InstallOptions {})?
+        assert result.files[0].action == .Created
+        let .Some(notes) = result.notes else { assert false; return }
+        assert notes[1].contains("trusted folder")
+        assert local.print_config().starts_with("# Add to $root/p/.grok/config.toml\n\n[mcp_servers.bloodcodegraph]")
+    }
+}
+
+test "Codex removes repaired inline server without removing sibling keys" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let target = codex_target(.Global, tmp.path())
+        let path = "${tmp.path()}/.codex/config.toml"
+        atomic_write_config(path, "mcp_servers = { other={ command='keep' }, bloodcodegraph={ args=[] } } # keep\n")?
+        assert target.install(InstallOptions {})?.files[0].action == .Updated
+        assert std.sys.Fs.read_text(path)?.contains("command = \"bloodcodegraph\"")
+        assert target.uninstall()?.files[0].action == .Removed
+        let left = std.sys.Fs.read_text(path)?
+        assert left.contains("other={ command='keep' }") && left.contains("# keep")
+        assert !left.contains("bloodcodegraph")
+        toml.check(left)?
+    }
+}
