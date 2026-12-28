@@ -1,0 +1,90 @@
+namespace bloodcodegraph.extract
+
+priv fn cf_sample(path: str, source: str, owners: Vec<u64>)
+    -> bloodcodegraph.model.ExtractionResult needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    let r = extract_cfml(path, source)
+    let again = extract_cfml(path, source)
+    r.duration_ms = 0
+    again.duration_ms = 0
+    assert std.json.encode(r) == std.json.encode(again)
+    assert r.errors.is_empty() && r.nodes.len() == owners.len() + 1
+    assert r.nodes[0].kind == .File && r.nodes[0].language == .Cfml
+    assert r.edges.len() == owners.len()
+    for i in 0..owners.len() {
+        assert r.edges[i].kind == .Contains && r.edges[i].source == r.nodes[owners[i]].id
+        assert r.edges[i].target == r.nodes[i + 1].id
+    }
+    r
+}
+
+test "CFML component spans siblings and embedded script preserves byte columns" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = cf_sample("Box.cfc", "<cfcomponent name='Card' extends='ui.Base'>\n<cffunction NAME='render' access='PRIVATE'>\n你好<cfscript>draw();</cfscript>\n</cffunction>\n</cfcomponent>\n<cffunction name='after'></cffunction>", [0, 1, 0])
+        assert r.nodes[1].kind == .Class && r.nodes[1].qualified_name == "Box.cfc::Card"
+        assert r.nodes[1].start_line == 1 && r.nodes[1].end_line == 5 && r.nodes[1].end_column == 14
+        assert r.nodes[2].kind == .Method && r.nodes[2].qualified_name == "Box.cfc::Card::render"
+        assert r.nodes[2].is_exported == .Some(false) && r.nodes[2].end_line == 4
+        assert r.nodes[3].kind == .Function && r.nodes[3].qualified_name == "Box.cfc::after"
+        assert r.unresolved_references.len() == 2
+        expect_ref(r, 1, .Extends, "ui.Base", 1, 0)
+        expect_ref(r, 2, .Calls, "draw", 3, 16)
+    }
+}
+
+test "CFScript bare component qualifies chained calls and records constructors" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = cf_sample("pages/Main.cfc", "// lead\n/* comment */ component extends='app.Parent' {\n package function run() {\n  new Service().save();\n  createObject(type='component', component='app.Log').write();\n }\n}", [0, 1])
+        assert r.nodes[1].kind == .Class && r.nodes[1].name == "Main" && r.nodes[1].end_line == 7
+        assert r.nodes[2].kind == .Method && r.nodes[2].qualified_name == "Main.cfc::Main::run"
+        assert r.nodes[2].start_line == 3 && r.nodes[2].end_line == 6 && r.nodes[2].is_exported == .Some(false)
+        assert r.unresolved_references.len() == 5
+        expect_ref(r, 1, .Extends, "app.Parent", 2, 24)
+        expect_ref(r, 2, .Calls, "Service::save", 4, 2)
+        expect_ref(r, 2, .Instantiates, "Service", 4, 2)
+        expect_ref(r, 2, .Calls, "app.Log::write", 5, 2)
+        expect_ref(r, 2, .Instantiates, "app.Log", 5, 2)
+    }
+}
+
+test "CFML excludes dynamic names and templates" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = cf_sample("page.cfml", "<cfinclude template='part.cfm'>\n<cfinclude template='#dynamic#'>\n<cffunction name='#name#'><cfscript>hidden();</cfscript></cffunction>", [])
+        assert r.unresolved_references.len() == 1
+        expect_ref(r, 0, .Imports, "part.cfm", 1, 0)
+    }
+}
+
+test "CFScript only accepts literal paths and component factories" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = cf_sample("page.cfm", "<cfscript>function go() {\ninclude 'view.cfm';\ncfinclude(template='more.cfm');\ncreateObject('component', 'lib.Box');\ncreateObject('Single');\ncreateObject('java', 'bad.Class'); createObject('bad..Name');\ncreateObject(component=variable); cfinclude('#path#');\n// fake()\n}</cfscript>", [0])
+        assert r.nodes[1].kind == .Function && r.nodes[1].qualified_name == "page.cfm::go"
+        assert r.nodes[1].start_column == 10 && r.nodes[1].end_line == 9 && r.nodes[1].is_exported == .Some(true)
+        assert r.unresolved_references.len() == 4
+        expect_ref(r, 1, .Imports, "view.cfm", 2, 0)
+        expect_ref(r, 1, .Imports, "more.cfm", 3, 0)
+        expect_ref(r, 1, .Instantiates, "lib.Box", 4, 0)
+        expect_ref(r, 1, .Instantiates, "Single", 5, 0)
+    }
+}
+
+test "CFML empty unicode and damaged templates retain the file without references" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let damaged = cf_sample("sample.cfm", "<cfcomponent><cffunction name=", [0])
+        assert damaged.nodes[1].kind == .Class && damaged.nodes[1].qualified_name == "sample.cfm::sample"
+        assert damaged.unresolved_references.is_empty()
+        for source in ["", "<cfoutput>你好🌍</cfoutput>", "/* unfinished"] {
+            let r = cf_sample("sample.cfm", source, [])
+            assert r.unresolved_references.is_empty()
+        }
+    }
+}
+
+test "CFML component fallback and dynamic inheritance keep the correct owner" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = cf_sample("lib/Box.cfc", "<cfcomponent extends='#base#'>\n<cfscript>function load() { api.fetch(); }</cfscript>\n</cfcomponent>", [0, 1])
+        assert r.nodes[1].qualified_name == "Box.cfc::Box" && r.nodes[1].is_exported == .Some(true)
+        assert r.nodes[2].kind == .Method && r.nodes[2].qualified_name == "Box.cfc::Box::load"
+        assert r.unresolved_references.len() == 1
+        expect_ref(r, 2, .Calls, "api.fetch", 2, 28)
+    }
+}

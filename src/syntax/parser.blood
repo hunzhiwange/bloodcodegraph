@@ -20,7 +20,18 @@ pub fn Parser.reset(parser: Parser) needs { TreeSitter } {
 
 /// Accept model.Language.key(). Zero disables the cooperative deadline.
 pub fn Parser.parse(parser: Parser, key: str, source: str, timeout_us: u64) -> Tree needs { TreeSitter } fails { ParseError } {
+    parse_grammar(parser, key, source, timeout_us, false)?
+}
+
+/// CFScript is a secondary grammar, outside the public language registry.
+pub fn Parser.parse_cfscript(parser: Parser, source: str) -> Tree needs { TreeSitter } fails { ParseError } {
+    parse_grammar(parser, "cfscript", source, 0, true)?
+}
+
+priv fn parse_grammar(parser: Parser, key: str, source: str, timeout_us: u64, script: bool)
+    -> Tree needs { TreeSitter } fails { ParseError } {
     errdefer parser.reset()
+    if key == "cfscript" && !script { fail .UnknownGrammar(key.clone()) }
     if source.len() > 4294967295 { fail .TooLarge }
     let symbol = match key {
         "jsx" => "javascript",

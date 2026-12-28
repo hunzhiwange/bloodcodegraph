@@ -1,0 +1,311 @@
+namespace bloodcodegraph.extract
+
+pub fn extract_cfml(path: str, source: str) -> bloodcodegraph.model.ExtractionResult
+    needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    extract_with_hook(path, source, .Cfml, LanguageExtractor {}) { ctx, tree, node, kind =>
+        if kind != "program" { return .Delegate }
+        if cf_bare(ctx.source) {
+            let script = ctx.source.clone()
+            cf_script(mut ctx, script)
+        } else {
+            cf_walk(mut ctx, tree)
+        }
+        .Skip
+    }
+}
+
+priv fn cf_bare(source: str) -> bool {
+    let start: u64 = 0
+    // Skip UTF-8 BOMs only when classifying the source.
+    while source[start..source.len()].starts_with("﻿") { start += 3 }
+    while start < source.len() {
+        let rest = source[start..source.len()].trim_start_view()
+        let close = if rest.starts_with("//") { "\n" } else if rest.starts_with("/*") { "*/" } else {
+            return !rest.is_empty() && !rest.starts_with("<")
+        }
+        let offset = rest[2..rest.len()].find(close) ?? return false
+        start = source.len() - rest.len() + 2 + offset + close.len()
+    }
+    false
+}
+
+priv fn cf_script(mut ctx: ExtractorContext, source: str) needs { bloodcodegraph.syntax.TreeSitter } {
+    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return }
+    defer parser.close()
+    let tree = parser.parse_cfscript(source) catch { _ => return }
+    defer tree.close()
+    cf_walk(mut ctx, tree)
+}
+
+priv fn cf_unquote(raw: str) -> str {
+    let a: u64 = 0
+    let b = raw.len()
+    while a < b && (raw.byte(a) == 39 || raw.byte(a) == 34) { a += 1 }
+    while b > a && (raw.byte(b - 1) == 39 || raw.byte(b - 1) == 34) { b -= 1 }
+    raw[a..b].clone()
+}
+
+priv fn cf_child(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node, kind: str)
+    -> Option<bloodcodegraph.syntax.Node> needs { bloodcodegraph.syntax.TreeSitter } {
+    for i in 0..tree.named_child_count(node) {
+        if tree.named_child(node, i) is .Some(child) && tree.kind(child) == kind { return .Some(child) }
+    }
+    .None
+}
+
+priv fn cf_attr(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node, key: str)
+    -> Option<str> needs { bloodcodegraph.syntax.TreeSitter } {
+    for i in 0..tree.named_child_count(node) {
+        let .Some(child) = tree.named_child(node, i) else { continue }
+        if tree.kind(child) == "cf_tag_attributes" {
+            if cf_attr(tree, child, key) is .Some(value) { return .Some(value) }
+        } else if tree.kind(child) == "cf_attribute" {
+            let .Some(name) = cf_child(tree, child, "cf_attribute_name") else { continue }
+            if std.text.ascii_lower_str(tree.text(name)) != key { continue }
+            for j in 0..tree.named_child_count(child) {
+                let .Some(v) = tree.named_child(child, j) else { continue }
+                let kind = tree.kind(v)
+                if kind == "quoted_cf_attribute_value" || kind == "cf_attribute_value" {
+                    let raw = tree.text(v)
+                    if raw.contains("#") { return .None }
+                    return .Some(cf_unquote(raw))
+                }
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn cf_path(name: str) -> bool {
+    for part in name.split(".") {
+        if part.is_empty() || !(std.text.is_ascii_alpha(part.byte(0)) || part.byte(0) == '_') { return false }
+        for i in 1..part.len() {
+            let b = part.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != '_' && b != 36 && b != '-' { return false }
+        }
+    }
+    !name.is_empty()
+}
+
+priv fn cf_inner(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node, arg: bool, primary: bool)
+    -> bloodcodegraph.syntax.Node needs { bloodcodegraph.syntax.TreeSitter } {
+    let n = node
+    while tree.named_child_count(n) == 1 {
+        let kind = tree.kind(n)
+        if kind != "expression" && !(arg && kind == "argument") && !(primary && kind == "primary_expression") { break }
+        let .Some(child) = tree.named_child(n, 0) else { break }
+        n = child
+    }
+    n
+}
+
+priv fn cf_literal(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    -> str needs { bloodcodegraph.syntax.TreeSitter } {
+    let n = cf_inner(tree, node, true, true)
+    if tree.kind(n) != "string" { return "" }
+    let raw = tree.text(n)
+    if raw.contains("#") { return "" }
+    cf_unquote(raw).trim()
+}
+
+priv fn cf_factory(tree: bloodcodegraph.syntax.Tree, call: bloodcodegraph.syntax.Node, include: bool)
+    -> str needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(args) = tree.field(call, "arguments") else { return "" }
+    let count = tree.named_child_count(args)
+    let component = false
+    let typ: Option<str> = .None
+    let name = ""
+    for i in 0..count {
+        let .Some(arg) = tree.named_child(args, i) else { continue }
+        let n = cf_inner(tree, arg, true, false)
+        if tree.kind(n) != "assignment_expression" { continue }
+        let .Some(left) = tree.field(n, "left") else { continue }
+        let .Some(right) = tree.field(n, "right") else { continue }
+        let key = std.text.ascii_lower_str(tree.text(left))
+        if include && key == "template" {
+            let value = cf_literal(tree, right)
+            if !value.is_empty() { return value }
+        } else if key == "component" {
+            component = true
+            if name.is_empty() { name = cf_literal(tree, right) }
+        } else if key == "type" && typ is .None {
+            typ = .Some(std.text.ascii_lower_str(cf_literal(tree, right)))
+        }
+    }
+    if component && !include {
+        if typ is .Some(t) && t != "component" { return "" }
+        return name
+    }
+    let .Some(first) = tree.named_child(args, 0) else { return "" }
+    let value = cf_literal(tree, first)
+    if include || count == 1 { return value }
+    if std.text.ascii_lower_str(value) == "component" && tree.named_child(args, 1) is .Some(second) {
+        return cf_literal(tree, second)
+    }
+    ""
+}
+
+priv fn cf_constructor(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    -> str needs { bloodcodegraph.syntax.TreeSitter } {
+    let n = cf_inner(tree, node, false, true)
+    let name = ""
+    if tree.kind(n) == "new_expression" && tree.field(n, "constructor") is .Some(ctor) {
+        name = std.text.join(std.text.split_whitespace(tree.text(ctor)), "")
+    } else if tree.kind(n) == "call_expression" && tree.field(n, "function") is .Some(f) &&
+        std.text.ascii_lower_str(tree.text(f)) == "createobject" {
+        name = cf_factory(tree, n, false)
+    }
+    if cf_path(name) { name } else { "" }
+}
+
+priv fn cf_reference(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node, kind: str) needs { bloodcodegraph.syntax.TreeSitter } {
+    let name = ""
+    let ref_kind: bloodcodegraph.model.ReferenceKind = .Imports
+    match kind {
+        "new_expression" => {
+            ref_kind = .Instantiates
+            name = cf_constructor(tree, node)
+        },
+        "call_expression" => {
+            let .Some(f) = tree.field(node, "function") else { return }
+            match std.text.ascii_lower_str(tree.text(f)) {
+                "createobject" => {
+                    ref_kind = .Instantiates
+                    name = cf_constructor(tree, node)
+                },
+                "cfinclude" => name = cf_factory(tree, node, true),
+                _ => {
+                    if tree.kind(f) != "identifier" && tree.kind(f) != "member_expression" { return }
+                    ref_kind = .Calls
+                    name = tree.text(f)
+                    if tree.field(f, "object") is .Some(obj) && tree.field(f, "property") is .Some(prop) {
+                        let path = cf_constructor(tree, obj)
+                        if !path.is_empty() { name = "${path}::${tree.text(prop)}" }
+                    }
+                }
+            }
+        },
+        "include_statement" => {
+            if tree.named_child(node, 0) is .Some(arg) { name = cf_literal(tree, arg) }
+        },
+        "cf_selfclose_tag" => {
+            let words = std.text.split_whitespace(tree.text(node))
+            if !words.is_empty() && std.text.ascii_lower_str(words[0]) == "<cfinclude" {
+                name = cf_attr(tree, node, "template") ?? ""
+            }
+        },
+        _ => return
+    }
+    if !name.is_empty() { ctx.pending(tree, node, name, ref_kind) }
+}
+
+priv fn cf_component_name(ctx: ExtractorContext) -> str {
+    let path = ctx.result.nodes[0].file_path
+    let parts = path.replace("\\", "/").split("/")
+    let file = parts[parts.len() - 1]
+    let end = std.text.rfind(file, ".") ?? return path.clone()
+    file[0..end].clone()
+}
+
+priv fn cf_visit(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node, kind: str) -> bool needs { bloodcodegraph.syntax.TreeSitter } {
+    match kind {
+        "comment" | "cf_comment" | "ERROR" | "string" | "quoted_cf_attribute_value" => return false,
+        "cf_script_content" => {
+            // Preserve each prefix byte, including multibyte characters, as a space or LF.
+            let span = tree.range(node)
+            let prefix = Vec.zeroed_u8(span.start_byte.to_u64())
+            for i in 0..prefix.len() { prefix[i] = if ctx.source.byte(i) == 10 { 10 } else { 32 } }
+            let script = prefix.into_str() ?? return false
+            script.push(tree.text(node))
+            cf_script(mut ctx, script)
+            return false
+        },
+        "component" => {
+            let name = cf_component_name(ctx)
+            if name.is_empty() { return false }
+            let .Some(index) = ctx.create_node(tree, node, .Class, name, NodeExtra { exported: true }) else { return false }
+            ctx.push_scope(index)
+            for i in 0..tree.named_child_count(node) {
+                let .Some(attr) = tree.named_child(node, i) else { continue }
+                if tree.kind(attr) != "component_attribute" { continue }
+                let .Some(key) = tree.named_child(attr, 0) else { continue }
+                if std.text.ascii_lower_str(tree.text(key)) != "extends" { continue }
+                let .Some(last) = tree.named_child(attr, tree.named_child_count(attr) - 1) else { continue }
+                let base = cf_literal(tree, last)
+                if cf_path(base) { ctx.pending(tree, attr, base, .Extends) }
+            }
+        },
+        "function_declaration" | "cf_function_tag" => {
+            let name = ""
+            let access = ""
+            if kind == "cf_function_tag" {
+                name = cf_attr(tree, node, "name") ?? ""
+                access = cf_attr(tree, node, "access") ?? ""
+            } else {
+                if tree.field(node, "name") is .Some(n) { name = tree.text(n) }
+                if cf_child(tree, node, "access_type") is .Some(a) { access = tree.text(a) }
+            }
+            if name.is_empty() { return false }
+            access = std.text.ascii_lower_str(access)
+            let extra = NodeExtra { exported: access != "private" && access != "package" }
+            let symbol: bloodcodegraph.model.NodeKind = if ctx.result.nodes[ctx.owner()].kind == .Class { .Method } else { .Function }
+            let .Some(index) = ctx.create_node(tree, node, symbol, name, extra) else { return false }
+            ctx.push_scope(index)
+        },
+        _ => cf_reference(mut ctx, tree, node, kind)
+    }
+    true
+}
+
+// A tag component owns a slice of its parent's children, including the closing tag.
+priv struct CfFrame {
+    priv parent: bloodcodegraph.syntax.Node
+    priv next: u64
+    priv end: u64
+    priv depth: u64
+}
+
+priv fn cf_walk(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree)
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    let root = tree.root()
+    let stack: Vec<CfFrame> = [CfFrame { parent: root, next: 0, end: tree.named_child_count(root), depth: ctx.depth() }]
+    while !stack.is_empty() {
+        let frame = stack.pop() catch { std.NotFound {} => break }
+        if frame.next >= frame.end {
+            ctx.scopes.truncate(frame.depth)
+            continue
+        }
+        let .Some(node) = tree.named_child(frame.parent, frame.next) else { continue }
+        frame.next += 1
+        let depth = ctx.depth()
+        let kind = tree.kind(node)
+        if kind != "cf_component_open_tag" {
+            stack.push(frame)
+            if cf_visit(mut ctx, tree, node, kind) {
+                stack.push(CfFrame { parent: node, next: 0, end: tree.named_child_count(node), depth })
+            }
+            continue
+        }
+        let begin = frame.next
+        let last = node
+        while frame.next < frame.end {
+            let .Some(child) = tree.named_child(frame.parent, frame.next) else { break }
+            last = child
+            frame.next += 1
+            if tree.kind(child) == "cf_component_close_tag" { break }
+        }
+        let members = CfFrame { parent: frame.parent, next: begin, end: frame.next, depth }
+        stack.push(frame)
+        let name = cf_attr(tree, node, "name") ?? cf_component_name(ctx)
+        let .Some(index) = ctx.create_node(tree, node, .Class, name, NodeExtra { exported: true }) else { continue }
+        let span = tree.range(last)
+        ctx.result.nodes[index].end_line = span.end_row.to_u64() + 1
+        ctx.result.nodes[index].end_column = span.end_column.to_u64()
+        ctx.push_scope(index)
+        if cf_attr(tree, node, "extends") is .Some(base) && cf_path(base) { ctx.pending(tree, node, base, .Extends) }
+        stack.push(members)
+    }
+}
