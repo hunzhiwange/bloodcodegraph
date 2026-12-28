@@ -1,0 +1,218 @@
+namespace bloodcodegraph.daemon
+
+test "picker shows current project first and clamps clock skew" {
+    provide { std.sys.Host } {
+        assert format_uptime(-1) == "0s"
+        assert format_uptime(45000) == "45s"
+        assert format_uptime(720000) == "12m"
+        assert format_uptime(11100000) == "3h 5m"
+        let a = DaemonRecord { root: "/a", pid: 2, version: "1", socket_path: "a", started_at: 1 }
+        let b = DaemonRecord { root: "/b", pid: 3, version: "1", socket_path: "b", started_at: 100 }
+        let items = build_pick_items([b.clone(), a.clone()], "/a/.", 45001)
+        assert items[0].label == "/a  (current project)"
+        assert items[0].hint == "pid 2 - up 45s - Running"
+        assert items[1].value == "/b" && items[2].value == STOP_ALL && items[3].value == CANCEL
+        assert build_pick_items([a.clone()], "", 0)[1].value == CANCEL
+        assert build_pick_items([a, b], "", 0)[0].value == "/b"
+    }
+}
+
+test "unknown peers survive while either a lost proxy or lost host ends a known session" {
+    assert !peer_is_dead(ClientPeerPids { marker: 1, host_pid: .Some(9) }, |_: u32| false)
+    let .Some(peer) = parse_client_hello_line(r#"{"bloodcodegraph_client":1,"pid":42,"hostPid":9}"#) else { assert false; return }
+    assert peer_is_dead(peer, |p: u32| p != 42)
+    assert peer_is_dead(peer, |p: u32| p != 9)
+    assert !peer_is_dead(peer, |_: u32| true)
+    assert parse_client_hello_line(r#"{"bloodcodegraph_client":1,"pid":42,"hostPid":null}"#).is_some()
+    assert parse_client_hello_line(r#"{"bloodcodegraph_client":1,"pid":42}"#).is_some()
+    for bad in ["null", "broken", r#"{"pid":42}"#, r#"{"bloodcodegraph_client":true,"pid":42}"#,
+        r#"{"bloodcodegraph_client":1,"pid":0}"#, r#"{"bloodcodegraph_client":1.5,"pid":42}"#] {
+        assert parse_client_hello_line(bad).is_none()
+    }
+}
+
+test "registry replaces aliases, prunes dead and corrupt records and protects successors" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = registry_dir(tmp.path())
+        assert list_daemons(dir, true).is_empty()
+        let a = DaemonRecord { root: "${tmp.path()}/a", pid: std.sys.Process.pid(), version: "1", socket_path: "a", started_at: 1 }
+        let b = a.clone()
+        b.root = "${tmp.path()}/b"
+        b.started_at = 3
+        let dead = b.clone()
+        dead.root = "${tmp.path()}/dead"
+        dead.pid = 2147483647
+        register_daemon(dir, a)?
+        let newer = a.clone()
+        newer.root = "${a.root}/."
+        newer.started_at = 2
+        register_daemon(dir, newer)?
+        deregister_daemon(dir, a)?
+        register_daemon(dir, b)?
+        register_daemon(dir, dead)?
+        std.sys.write_text("$dir/broken.json", "{")?
+        std.sys.write_text("$dir/keep.txt", "keep")?
+        let rows = list_daemons(dir, false)
+        assert rows.len() == 2 && rows[0] == b && rows[1] == newer
+        assert std.sys.Fs.exists("$dir/broken.json")? && std.sys.Fs.exists(record_path(dir, dead.root))?
+        assert list_daemons(dir, true) == rows
+        assert !std.sys.Fs.exists("$dir/broken.json")? && !std.sys.Fs.exists(record_path(dir, dead.root))?
+        assert std.sys.Fs.read_text("$dir/keep.txt")? == "keep"
+        let pick = run_daemon_picker(dir, "", b.root, || 100, |items: Vec<PickItem>, initial: str| {
+            if items.len() == 4 && initial == b.root { return .Some(CANCEL) }
+            .Some(STOP_ALL)
+        }, |_: str| {})
+        assert pick == "Cancelled."
+        assert run_daemon_picker(dir, "", "", || 0, |_: Vec<PickItem>, _: str| .None, |_: str| {}) == "Cancelled."
+        assert list_daemons(dir, true) == rows
+        deregister_daemon(dir, newer)?
+        deregister_daemon(dir, b)?
+        assert list_daemons(dir, true).is_empty()
+    }
+}
+
+test "simultaneous registrations publish one complete generation per project" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = registry_dir(tmp.path())
+        let a = DaemonRecord { root: tmp.path(), pid: std.sys.Process.pid(), version: "1", socket_path: "a", started_at: 1 }
+        let b = a.clone()
+        b.version = "2"
+        b.started_at = 2
+        scope {
+            let worker = fork { try register_daemon(dir, a) }
+            let result = try register_daemon(dir, b)
+            assert std.tasks.Task.join_ok(move worker).is_ok()
+            assert result.is_ok()
+        }
+        let rows = list_daemons(dir, true)
+        assert rows.len() == 1 && (rows[0] == a || rows[0] == b)
+    }
+}
+
+test "wrong PID, root, generation and unreachable socket cannot stop unrelated processes" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = registry_dir(tmp.path())
+        let paths = daemon_paths(tmp.path(), "")?
+        assert stop_daemon_at(dir, tmp.path(), "").outcome == .NoDaemon
+        let listener = listen_daemon(paths)?
+        defer listener.close()
+        let owner = daemon_record(tmp.path(), listener.info)
+        assert accepts_stop(stop_request(owner).trim(), owner)
+        let wrong = owner.clone()
+        wrong.root = "${owner.root}/other"
+        assert !accepts_stop(stop_request(wrong).trim(), owner)
+        assert stop_registered(dir, wrong, "").outcome == .Refused
+        wrong = owner.clone()
+        wrong.started_at += 1
+        assert !accepts_stop(stop_request(wrong).trim(), owner)
+        assert stop_registered(dir, wrong, "").outcome == .Refused
+        wrong = owner.clone()
+        wrong.pid = 4294967295
+        assert stop_registered(dir, wrong, "").outcome == .Refused
+        if !(std.os.target() is .Windows) {
+            let child = std.sys.spawn_io(std.sys.command("/bin/cat"), std.sys.SpawnOptions.piped())?
+            defer child.abort()
+            wrong.pid = child.pid()
+            register_daemon(dir, wrong)?
+            assert stop_all_daemons(dir, "")[0].outcome == .Refused
+            assert bloodcodegraph.mcp.process_alive(wrong.pid.to_u64())
+            assert std.sys.Fs.read_text(paths.pid)? == encode_lock_info(listener.info)
+            std.sys.Fs.remove(paths.pid)?
+            std.sys.Fs.remove(paths.socket)?
+            assert stop_daemon_at(dir, owner.root, "").outcome == .Refused
+            assert bloodcodegraph.mcp.process_alive(wrong.pid.to_u64())
+            assert list_daemons(dir, false)[0] == wrong
+        }
+    }
+}
+
+/// Independent local protocol peer. Only this child may exit on a stop frame.
+priv const EXIT_PEER: str = r#"
+import json,os,socket,sys
+root,path,pidfile,product = sys.argv[1:]
+pid = os.getpid()
+info = dict(pid=pid,version='test',socketPath=path,startedAt=123)
+with socket.socket(socket.AF_UNIX) as sock:
+    sock.settimeout(5)
+    sock.bind(path)
+    sock.listen()
+    with open(pidfile,'w') as f:
+        json.dump(info,f)
+    print('ready',flush=True)
+    with sock.accept()[0] as conn:
+        conn.settimeout(3)
+        if product == 'foreign':
+            conn.sendall(b'{"other":1}\n')
+            sys.exit(0 if conn.recv(1) == b'' else 3)
+        hello = dict(bloodcodegraph='test',pid=pid,socketPath=path,protocol=1)
+        conn.sendall((json.dumps(hello,separators=(',',':'))+'\n').encode())
+        req = json.loads(conn.makefile('rb').readline())
+        if req != dict(bloodcodegraph_stop=1,daemon=dict(info,root=root)):
+            sys.exit(2)
+        os.unlink(pidfile)
+        os.unlink(path)
+        conn.sendall(b'{"bloodcodegraph_stopping":1}\n')
+"#
+
+priv fn exercise_child(product: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Net, std.os.Libc, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    if std.os.target() is .Windows { return }
+    let tmp = std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root = std.path.resolve(tmp.path())?
+    let dir = registry_dir(root)
+    let paths = daemon_paths(root, "")?
+    std.sys.Fs.make_dir_all(paths.dir)?
+    let cmd = std.sys.command("/usr/bin/python3")
+    for arg in ["-I", "-S", "-c", EXIT_PEER, root.clone(), paths.socket.clone(), paths.pid.clone(), product.clone()] { std.sys.arg(mut cmd, arg) }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    let ready = std.bytes.Bytes.new()
+    let n = child.read_stdout_within(mut ready, 5000000000) catch { e => { child.abort(); fail e } }
+    if n == 0 { child.abort(); assert false; return }
+    let .Some(info) = read_lock_info(paths.pid) else { child.abort(); assert false; return }
+    assert info.pid == child.pid()
+    let rec = daemon_record(root, info)
+    register_daemon(dir, rec) catch { e => { child.abort(); fail e } }
+    let done = run_daemon_picker(dir, "", root, || 5000, |_: Vec<PickItem>, initial: str| .Some(initial.clone()), |_: str| {})
+    let status = child.wait_within(2000000000) catch { e => { child.abort(); fail e } }
+    if status.is_none() { child.abort(); assert false; return }
+    let out = child.close()?
+    assert out.status == std.sys.Exit.Code { code: 0u8 }
+    if product == "foreign" {
+        assert done == "Stop refused."
+        assert std.sys.Fs.exists(record_path(dir, root))?
+        return
+    }
+    assert done == "All daemons stopped."
+    assert !bloodcodegraph.mcp.process_alive(info.pid.to_u64())
+    assert !std.sys.Fs.exists(record_path(dir, root))?
+    assert stop_daemon_at(dir, root, "").outcome == .NoDaemon
+}
+
+test "a dead instance leaves no stale publication" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = registry_dir(tmp.path())
+        let p = daemon_paths(tmp.path(), "")?
+        std.sys.Fs.make_dir_all(p.dir)?
+        let info = DaemonLockInfo { pid: 2147483647, version: "1", socket_path: p.socket.clone(), started_at: 1 }
+        std.sys.write_text(p.pid, encode_lock_info(info))?
+        register_daemon(dir, daemon_record(tmp.path(), info))?
+        assert stop_daemon_at(dir, tmp.path(), "").outcome == .NotRunning
+        assert !std.sys.Fs.exists(p.pid)? && !std.sys.Fs.exists(record_path(dir, tmp.path()))?
+    }
+}
+
+test "selected child verifies the instance, exits and disappears on picker refresh" {
+    provide { std.sys.Host, std.os.Libc } { exercise_child("bloodcodegraph")? }
+}
+
+test "a foreign product greeting receives no stop frame" {
+    provide { std.sys.Host, std.os.Libc } { exercise_child("foreign")? }
+}

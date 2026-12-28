@@ -1,0 +1,197 @@
+namespace bloodcodegraph.daemon
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct DaemonRecord {
+    pub root: str
+    pub pid: u32
+    pub version: str
+    pub socket_path: str
+    pub started_at: i64
+    @std.Json(omit_empty: true) pub loopback_port: Option<u16> = .None
+}
+
+pub fn daemon_record(root: str, info: DaemonLockInfo) -> DaemonRecord needs { std.sys.Fs } {
+    DaemonRecord { root: std.path.resolve(root) ?? root.clone(), pid: info.pid, version: info.version.clone(),
+        socket_path: info.socket_path.clone(), started_at: info.started_at, loopback_port: info.loopback_port }
+}
+
+pub fn registry_dir(home: str) -> str {
+    std.path.join(std.path.join(home, ".bloodcodegraph"), "daemons")
+}
+
+pub fn get_registry_dir() -> str needs { std.sys.Env } {
+    let home = bloodcodegraph.project.home_dir()
+    registry_dir(if home.is_empty() { std.sys.temp_dir() } else { home })
+}
+
+priv fn record_path(dir: str, root: str) -> str needs { std.sys.Fs } {
+    std.path.join(dir, "${project_hash(root)}.json")
+}
+
+priv fn read_record(path: str) -> Option<DaemonRecord> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 16384) catch { std.sys.IoError { kind: .Invalid, .. } => return .None, e => fail e }
+    (try std.json.decode<DaemonRecord>(bytes.to_str() ?? "")).ok()
+}
+
+pub fn register_daemon(dir: str, rec: DaemonRecord) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if rec.root.is_empty() || rec.pid == 0 || rec.version.is_empty() || rec.socket_path.is_empty() {
+        fail std.sys.io(.Invalid, dir)
+    }
+    std.sys.Fs.make_dir_all(dir)?
+    let path = record_path(dir, rec.root)
+    let guard = std.sys.Fs.lock_path(path)?
+    defer guard.release()
+    let raw = "${std.json.encode(rec)}\n"
+    if raw.len() > 16384 { fail std.sys.io(.Invalid, path) }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(raw).view_of())?
+}
+
+/// An exiting listener must never remove a successor's registration.
+pub fn deregister_daemon(dir: str, rec: DaemonRecord) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = record_path(dir, rec.root)
+    if !std.sys.Fs.exists(path)? { return }
+    let guard = std.sys.Fs.lock_path(path)?
+    defer guard.release()
+    if read_record(path)? is .Some(saved) && saved == rec { std.sys.Fs.remove(path)? }
+}
+
+priv fn order_records(mut rows: Vec<DaemonRecord>) {
+    rows.sort_by({ a, b => if a.started_at == b.started_at { a.root.cmp(b.root) } else { b.started_at.cmp(a.started_at) } })
+}
+
+pub fn list_daemons(dir: str, prune: bool) -> Vec<DaemonRecord> needs { std.sys.Fs, std.sys.Process } {
+    let rows: Vec<DaemonRecord> = []
+    let entries = std.sys.Fs.list(dir) catch { _ => return [] }
+    for entry in entries {
+        if entry.kind != .File || !entry.name.ends_with(".json") { continue }
+        let path = std.path.join(dir, entry.name)
+        let snapshot = read_record(path) catch { _ => continue }
+        if snapshot is .Some(rec) && !rec.root.is_empty() && !rec.version.is_empty() &&
+            !rec.socket_path.is_empty() && path == record_path(dir, rec.root) &&
+            bloodcodegraph.mcp.process_alive(rec.pid.to_u64()) {
+            rows.push(rec.clone())
+        } else if prune {
+            let guard = std.sys.Fs.lock_path(path) catch { _ => continue }
+            defer guard.release()
+            let current = read_record(path) catch { _ => continue }
+            if current == snapshot { let _ = try std.sys.Fs.remove(path) }
+        }
+    }
+    order_records(mut rows)
+    rows
+}
+
+@derive(Eq, Show)
+pub enum StopOutcome { Term, Kill, NotRunning, NoDaemon, Refused }
+
+pub struct StopResult {
+    pub root: str
+    pub pid: Option<u32>
+    pub outcome: StopOutcome
+}
+
+/// The server compares against its own immutable registration before draining.
+/// Never signal a numeric PID from disk, even if the probe succeeded.
+pub fn stop_request(rec: DaemonRecord) -> str {
+    "{\"bloodcodegraph_stop\":1,\"daemon\":${std.json.encode(rec)}}\n"
+}
+
+pub fn accepts_stop(line: str, owner: DaemonRecord) -> bool {
+    line == stop_request(owner).trim()
+}
+
+pub const STOP_ACK: str = "{\"bloodcodegraph_stopping\":1}"
+
+priv fn request_exit(paths: DaemonPaths, rec: DaemonRecord, info: DaemonLockInfo)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let peer = if std.sys.Fs.exists(paths.pid)? {
+        connect_daemon(paths, 500)?
+    } else if std.os.target() is .Windows {
+        let .Some(port) = info.loopback_port else { fail std.sys.io(.Invalid, paths.pid) }
+        let timeout = std.os.Timespec { sec: 0, nsec: 500000000 }
+        stream(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(timeout))?)?
+    } else { stream(dial_unix(paths.socket)?)? }
+    defer peer.close()
+    if peer.read_line(4096, 500)? != daemon_hello(info).trim() { fail std.sys.io(.Denied, paths.socket) }
+    peer.send(stop_request(rec), 500)?
+    if peer.read_line(256, 3000)? != STOP_ACK { fail std.sys.io(.Denied, paths.socket) }
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < 3000000000 {
+        if !bloodcodegraph.mcp.process_alive(rec.pid.to_u64()) { return }
+        if !std.sys.Fs.exists(paths.pid)? && ((std.os.target() is .Windows) || !std.sys.Fs.exists(paths.socket)?) { return }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    fail std.sys.io(.TimedOut, paths.socket)
+}
+
+/// Serialize stale cleanup with listener publication. Leave ordinary files and live sockets alone.
+priv fn retire_dead(paths: DaemonPaths, info: DaemonLockInfo)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Net } fails { std.sys.IoError } {
+    let .Some(guard) = std.sys.Fs.try_lock_path(paths.pid)? else { return }
+    defer guard.release()
+    let st = std.sys.Fs.stat(paths.pid)?
+    let .Some(now) = read_lock_info(paths.pid) else { return }
+    if encode_lock_info(now) != encode_lock_info(info) { return }
+    if !(std.os.target() is .Windows) { retire_socket(paths.socket)? }
+    remove_owned(paths.pid, st.file_id())
+}
+
+pub fn stop_registered(dir: str, rec: DaemonRecord, raw: str)
+    -> StopResult needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock } {
+    let result = StopResult { root: rec.root.clone(), pid: .Some(rec.pid), outcome: .Refused }
+    let paths = daemon_paths(rec.root, raw) catch { _ => return result }
+    if rec.socket_path != paths.socket || rec.pid <= 1 || rec.pid.to_u64() > std.sys.PID_MAX { return result }
+    let info = DaemonLockInfo { pid: rec.pid, version: rec.version.clone(), started_at: rec.started_at,
+        socket_path: rec.socket_path.clone(), loopback_port: rec.loopback_port }
+    if (try std.sys.Fs.exists(paths.pid)) != .Ok(false) {
+        let .Some(now) = read_lock_info(paths.pid) else { return result }
+        if encode_lock_info(now) != encode_lock_info(info) { return result }
+    }
+    if !bloodcodegraph.mcp.process_alive(rec.pid.to_u64()) {
+        let _ = try retire_dead(paths, info)
+        result.outcome = .NotRunning
+    } else {
+        request_exit(paths, rec, info) catch { _ => return result }
+        result.outcome = .Term
+    }
+    let _ = try deregister_daemon(dir, rec)
+    result
+}
+
+pub fn stop_daemon_at(dir: str, root: str, raw: str) -> StopResult
+    needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock } {
+    let paths = daemon_paths(root, raw) catch { _ => return StopResult { root: root.clone(), pid: .None, outcome: .Refused } }
+    if read_lock_info(paths.pid) is .Some(info) {
+        return stop_registered(dir, daemon_record(root, info), raw)
+    }
+    if (read_record(record_path(dir, root)) ?? .None) is .Some(rec) && (std.path.resolve(root) ?? root.clone()) == rec.root {
+        return stop_registered(dir, rec, raw)
+    }
+    StopResult { root: root.clone(), pid: .None, outcome: .NoDaemon }
+}
+
+pub fn stop_all_daemons(dir: str, raw: str) -> Vec<StopResult>
+    needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock } {
+    let results: Vec<StopResult> = []
+    for rec in list_daemons(dir, true) { results.push(stop_registered(dir, rec, raw)) }
+    results
+}
+
+@derive(std.Json)
+pub struct ClientPeerPids {
+    @std.Json(rename: "bloodcodegraph_client") pub marker: u32
+    pub pid: Option<u32> = .None
+    @std.Json(rename: "hostPid") pub host_pid: Option<u32> = .None
+}
+
+pub fn peer_is_dead(peer: ClientPeerPids, alive: |u32| -> bool) -> bool {
+    let .Some(pid) = peer.pid else { return false }
+    !alive(pid) || (peer.host_pid is .Some(host) && !alive(host))
+}
+
+pub fn parse_client_hello_line(line: str) -> Option<ClientPeerPids> {
+    let .Ok(peer) = try std.json.decode<ClientPeerPids>(line) else { return .None }
+    if peer.marker != 1 || (peer.pid ?? 0) == 0 { return .None }
+    .Some(peer)
+}

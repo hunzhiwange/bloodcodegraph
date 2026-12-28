@@ -1,0 +1,67 @@
+namespace bloodcodegraph.daemon
+
+pub const STOP_ALL: str = "__stop_all__"
+pub const CANCEL: str = "__cancel__"
+
+pub struct PickItem {
+    pub value: str
+    pub label: str
+    pub hint: str = ""
+}
+
+pub fn format_uptime(ms: i64) -> str {
+    let seconds = if ms < 0 { 0 } else { ms / 1000 }
+    if seconds < 60 { return "${seconds}s" }
+    let minutes = seconds / 60
+    if minutes < 60 { return "${minutes}m" }
+    "${minutes / 60}h ${minutes % 60}m"
+}
+
+pub fn build_pick_items(daemons: Vec<DaemonRecord>, cwd: str, now: i64) -> Vec<PickItem> needs { std.sys.Fs } {
+    let ordered = daemons.clone()
+    order_records(mut ordered)
+    let base = if cwd.is_empty() { "" } else { std.path.resolve(cwd) ?? cwd.clone() }
+    let items: Vec<PickItem> = []
+    for rec in ordered {
+        let current = !base.is_empty() && (std.path.resolve(rec.root) ?? rec.root.clone()) == base
+        let label = if current { "${rec.root}  (current project)" } else { rec.root.clone() }
+        let hint = "pid ${rec.pid} - up ${format_uptime(now.saturating_sub(rec.started_at))} - Running"
+        let item = PickItem { value: rec.root.clone(), label, hint }
+        if current { let _ = try items.insert(0, item) } else { items.push(item) }
+    }
+    if items.len() > 1 { items.push(PickItem { value: STOP_ALL, label: "Stop all" }) }
+    items.push(PickItem { value: CANCEL, label: "Cancel" })
+    items
+}
+
+/// The first item is the default. Stop only instances visible at selection time.
+pub fn run_daemon_picker(dir: str, raw: str, cwd: str, now: || -> i64,
+    select: |Vec<PickItem>, str| -> Option<str>, note: |str| -> ()) -> str
+    needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock } {
+    loop {
+        let rows = list_daemons(dir, true)
+        if rows.is_empty() { return "All daemons stopped." }
+        let items = build_pick_items(rows, cwd, now())
+        let .Some(choice) = select(items, items[0].value) else { return "Cancelled." }
+        if choice == CANCEL { return "Cancelled." }
+        let all = choice == STOP_ALL && rows.len() > 1
+        let count: u64 = 0
+        for rec in rows {
+            if !all && rec.root != choice { continue }
+            let result = stop_registered(dir, rec, raw)
+            if result.outcome == .Term || result.outcome == .Kill {
+                count += 1
+                if !all { note("Stopped daemon (pid ${rec.pid}) - ${rec.root}") }
+            } else if result.outcome == .Refused {
+                note("Could not stop daemon (pid ${rec.pid}) - ${rec.root}")
+                if !all { return "Stop refused." }
+            }
+        }
+        if all {
+            let suffix = if count == 1 { "" } else { "s" }
+            note("Stopped $count daemon$suffix.")
+            return "Done."
+        }
+        if count == 0 { return "Cancelled." }
+    }
+}
