@@ -1,0 +1,303 @@
+namespace bloodcodegraph.db
+
+pub fn bad_column(i: i32) -> SqlError {
+    SqlError { code: 20, message: "invalid graph value in column $i" }
+}
+
+pub fn Statement.graph_text(s: Statement, i: i32) -> str needs { Sqlite } fails { SqlError } {
+    let .Text(t) = s.column(i)? else { fail bad_column(i) }
+    t
+}
+
+pub fn Statement.graph_int(s: Statement, i: i32) -> i64 needs { Sqlite } fails { SqlError } {
+    let .Integer(n) = s.column(i)? else { fail bad_column(i) }
+    n
+}
+
+pub fn Statement.graph_uint(s: Statement, i: i32) -> u64 needs { Sqlite } fails { SqlError } {
+    let n = s.graph_int(i)?
+    if n < 0 { fail bad_column(i) }
+    n.to_u64()
+}
+
+pub fn Statement.graph_optional(s: Statement, i: i32) -> Option<str> needs { Sqlite } fails { SqlError } {
+    match s.column(i)? {
+        .Text(t) => .Some(t),
+        _ => .None,
+    }
+}
+
+priv fn Statement.node_strings(s: Statement, i: i32) -> Option<Vec<str>> needs { Sqlite } fails { SqlError } {
+    let .Some(t) = s.graph_optional(i)? else { return .None }
+    (try std.json.decode<Vec<str>>(t)).ok()
+}
+
+/// Reads nodes.* in schema order, also usable for joined search results.
+pub fn Statement.read_node(s: Statement) -> bloodcodegraph.model.Node needs { Sqlite } fails { SqlError } {
+    let visibility: Option<bloodcodegraph.model.Visibility> = .None
+    if s.graph_optional(12)? is .Some(key) {
+        visibility = .Some(bloodcodegraph.model.Visibility.from_key(key) catch { _ => fail bad_column(12) })
+    }
+    bloodcodegraph.model.Node {
+        id: s.graph_text(0)?, kind: bloodcodegraph.model.NodeKind.from_key(s.graph_text(1)?) catch { _ => fail bad_column(1) },
+        name: s.graph_text(2)?, qualified_name: s.graph_text(3)?, file_path: s.graph_text(4)?,
+        language: bloodcodegraph.model.Language.from_key(s.graph_text(5)?) catch { _ => fail bad_column(5) },
+        start_line: s.graph_uint(6)?, end_line: s.graph_uint(7)?,
+        start_column: s.graph_uint(8)?, end_column: s.graph_uint(9)?,
+        docstring: s.graph_optional(10)?, signature: s.graph_optional(11)?, visibility: visibility,
+        is_exported: .Some(s.graph_int(13)? != 0), is_async: .Some(s.graph_int(14)? != 0),
+        is_static: .Some(s.graph_int(15)? != 0), is_abstract: .Some(s.graph_int(16)? != 0),
+        decorators: s.node_strings(17)?, type_parameters: s.node_strings(18)?,
+        return_type: s.graph_optional(19)?, updated_at: s.graph_int(20)?
+    }
+}
+
+priv fn graph_string(v: Option<str>) -> SqlValue {
+    if v is .Some(t) { return .Text(t.clone()) }
+    .Null
+}
+
+priv fn node_array(v: Option<Vec<str>>) -> SqlValue {
+    if v is .Some(a) { return .Text(std.json.encode(a)) }
+    .Null
+}
+
+pub fn graph_number(n: u64) -> SqlValue fails { SqlError } {
+    if n > 9223372036854775807 { fail SqlError { code: 18, message: "graph integer out of range" } }
+    .Integer(n.to_i64())
+}
+
+priv fn node_flag(v: Option<bool>) -> SqlValue {
+    if v is .Some(true) { return .Integer(1) }
+    .Integer(0)
+}
+
+priv fn Statement.write_graph(s: Statement, values: Vec<SqlValue>) needs { Sqlite } fails { SqlError } {
+    for i in 0..values.len() { s.bind(i.to_i32() + 1, values[i])? }
+    let _ = s.step()?
+    s.reset()?
+}
+
+pub fn Connection.graph_change(db: Connection, sql: str, values: Vec<SqlValue>) needs { Sqlite } fails { SqlError } {
+    let s = db.prepare(sql)?
+    defer s.finalize()
+    s.write_graph(values)?
+}
+
+// UPDATE keeps rowid, incoming foreign keys and FTS update triggers intact.
+priv const NODE_WRITE: str = r#"
+INSERT INTO nodes(id,kind,name,qualified_name,file_path,language,start_line,end_line,start_column,end_column,
+    docstring,signature,visibility,is_exported,is_async,is_static,is_abstract,decorators,type_parameters,return_type,updated_at)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,coalesce(nullif(?,0),cast(unixepoch('subsec')*1000 as integer)))
+ON CONFLICT(id) DO UPDATE SET
+    kind=excluded.kind,name=excluded.name,qualified_name=excluded.qualified_name,file_path=excluded.file_path,
+    language=excluded.language,start_line=excluded.start_line,end_line=excluded.end_line,
+    start_column=excluded.start_column,end_column=excluded.end_column,docstring=excluded.docstring,
+    signature=excluded.signature,visibility=excluded.visibility,is_exported=excluded.is_exported,
+    is_async=excluded.is_async,is_static=excluded.is_static,is_abstract=excluded.is_abstract,
+    decorators=excluded.decorators,type_parameters=excluded.type_parameters,return_type=excluded.return_type,
+    updated_at=excluded.updated_at
+"#
+
+priv const NODE_UPDATE: str = r#"
+UPDATE nodes SET kind=?2,name=?3,qualified_name=?4,file_path=?5,language=?6,
+    start_line=?7,end_line=?8,start_column=?9,end_column=?10,docstring=?11,signature=?12,
+    visibility=?13,is_exported=?14,is_async=?15,is_static=?16,is_abstract=?17,
+    decorators=?18,type_parameters=?19,return_type=?20,
+    updated_at=coalesce(nullif(?21,0),cast(unixepoch('subsec')*1000 as integer))
+WHERE id=?1
+"#
+
+priv fn Statement.write_node(s: Statement, n: bloodcodegraph.model.Node) needs { Sqlite } fails { SqlError } {
+    let visibility: SqlValue = .Null
+    if n.visibility is .Some(v) { visibility = .Text(v.key()) }
+    s.write_graph([
+        .Text(n.id.clone()), .Text(n.kind.key()), .Text(n.name.clone()), .Text(n.qualified_name.clone()), .Text(n.file_path.clone()),
+        .Text(n.language.key()), graph_number(n.start_line)?, graph_number(n.end_line)?,
+        graph_number(n.start_column)?, graph_number(n.end_column)?, graph_string(n.docstring),
+        graph_string(n.signature), visibility, node_flag(n.is_exported), node_flag(n.is_async),
+        node_flag(n.is_static), node_flag(n.is_abstract), node_array(n.decorators), node_array(n.type_parameters),
+        graph_string(n.return_type), .Integer(n.updated_at)
+    ])?
+}
+
+priv fn Connection.recount(db: Connection, path: str) needs { Sqlite } fails { SqlError } {
+    db.graph_change("UPDATE files SET node_count=(SELECT count(*) FROM nodes WHERE file_path=?1) WHERE path=?1", [.Text(path.clone())])?
+}
+
+priv fn Connection.write_nodes(db: Connection, nodes: Vec<bloodcodegraph.model.Node>, create: bool) needs { Sqlite } fails { SqlError } {
+    let s = db.prepare(if create { NODE_WRITE } else { NODE_UPDATE })?
+    defer s.finalize()
+    let old = db.prepare("SELECT file_path FROM nodes WHERE id=?")?
+    defer old.finalize()
+    let paths: Vec<str> = []
+    let seen = Set.new<str>()
+    for n in nodes {
+        old.bind(1, .Text(n.id.clone()))?
+        if old.step()? {
+            let path = old.graph_text(0)?
+            if !seen.contains(path) { let _ = seen.insert(path.clone()); paths.push(path) }
+        }
+        old.reset()?
+        if !seen.contains(n.file_path) { let _ = seen.insert(n.file_path.clone()); paths.push(n.file_path.clone()) }
+        s.write_node(n)?
+    }
+    for path in paths { db.recount(path)? }
+}
+
+pub fn Connection.insert_nodes(db: Connection, nodes: Vec<bloodcodegraph.model.Node>) needs { Sqlite } fails { SqlError } {
+    db.transaction { tx => tx.write_nodes(nodes, true)? }?
+}
+
+pub fn Connection.insert_node(db: Connection, node: bloodcodegraph.model.Node) needs { Sqlite } fails { SqlError } {
+    db.insert_nodes([node.clone()])?
+}
+
+pub fn Connection.update_node(db: Connection, node: bloodcodegraph.model.Node) needs { Sqlite } fails { SqlError } {
+    db.transaction { tx => tx.write_nodes([node.clone()], false)? }?
+}
+
+pub fn Connection.delete_node(db: Connection, id: str) needs { Sqlite } fails { SqlError } {
+    db.transaction { tx =>
+        let s = tx.prepare("DELETE FROM nodes WHERE id=? RETURNING file_path")?
+        defer s.finalize()
+        s.bind(1, .Text(id.clone()))?
+        if s.step()? {
+            let path = s.graph_text(0)?
+            let _ = s.step()?
+            tx.recount(path)?
+        }
+    }?
+}
+
+pub fn Connection.delete_nodes_by_file(db: Connection, path: str) needs { Sqlite } fails { SqlError } {
+    db.transaction { tx =>
+        tx.graph_change("DELETE FROM nodes WHERE file_path=?", [.Text(path.clone())])?
+        tx.recount(path)?
+    }?
+}
+
+pub fn Statement.next_node(s: Statement) -> Option<bloodcodegraph.model.Node> needs { Sqlite } fails { SqlError } {
+    if s.step()? { return .Some(s.read_node()?) }
+    .None
+}
+
+/// The caller owns this cursor and must finalize it, including on early exit.
+pub fn Connection.iterate_nodes_by_kind(db: Connection, kind: bloodcodegraph.model.NodeKind) -> Statement needs { Sqlite } fails { SqlError } {
+    let s = db.prepare("SELECT * FROM nodes WHERE kind=? ORDER BY rowid")?
+    errdefer s.finalize()
+    s.bind(1, .Text(kind.key()))?
+    move s
+}
+
+pub fn Connection.get_node_by_id(db: Connection, id: str) -> Option<bloodcodegraph.model.Node> needs { Sqlite } fails { SqlError } {
+    let s = db.prepare("SELECT * FROM nodes WHERE id=?")?
+    defer s.finalize()
+    s.bind(1, .Text(id.clone()))?
+    s.next_node()?
+}
+
+priv fn Connection.query_nodes(db: Connection, sql: str, args: Vec<str>) -> Vec<bloodcodegraph.model.Node> needs { Sqlite } fails { SqlError } {
+    let s = db.prepare(sql)?
+    defer s.finalize()
+    for i in 0..args.len() { s.bind(i.to_i32()+1, .Text(args[i].clone()))? }
+    let rows: Vec<bloodcodegraph.model.Node> = []
+    while s.step()? { rows.push(s.read_node()?) }
+    move rows
+}
+
+pub fn Connection.get_all_nodes(db: Connection) -> Vec<bloodcodegraph.model.Node> needs { Sqlite } fails { SqlError } {
+    db.query_nodes("SELECT * FROM nodes ORDER BY rowid", [])?
+}
+
+pub fn Connection.get_nodes_by_file(db: Connection, path: str) -> Vec<bloodcodegraph.model.Node> needs { Sqlite } fails { SqlError } {
+    db.query_nodes("SELECT * FROM nodes WHERE file_path=? ORDER BY start_line,rowid", [path.clone()])?
+}
+
+pub fn Connection.get_nodes_by_kind(db: Connection, kind: bloodcodegraph.model.NodeKind) -> Vec<bloodcodegraph.model.Node> needs { Sqlite } fails { SqlError } {
+    db.query_nodes("SELECT * FROM nodes WHERE kind=? ORDER BY rowid", [kind.key()])?
+}
+
+pub fn Connection.get_nodes_by_language(db: Connection, lang: bloodcodegraph.model.Language) -> Vec<bloodcodegraph.model.Node> needs { Sqlite } fails { SqlError } {
+    db.query_nodes("SELECT * FROM nodes WHERE language=? ORDER BY rowid", [lang.key()])?
+}
+
+pub fn Connection.get_nodes_by_kind_and_language(db: Connection, kind: bloodcodegraph.model.NodeKind, lang: bloodcodegraph.model.Language) -> Vec<bloodcodegraph.model.Node> needs { Sqlite } fails { SqlError } {
+    db.query_nodes("SELECT * FROM nodes WHERE kind=? AND language=? ORDER BY rowid", [kind.key(), lang.key()])?
+}
+
+pub fn Connection.get_nodes_by_name(db: Connection, name: str) -> Vec<bloodcodegraph.model.Node> needs { Sqlite } fails { SqlError } {
+    db.query_nodes("SELECT * FROM nodes WHERE name=?", [name.clone()])?
+}
+
+pub fn Connection.get_nodes_by_qualified_name_exact(db: Connection, name: str) -> Vec<bloodcodegraph.model.Node> needs { Sqlite } fails { SqlError } {
+    db.query_nodes("SELECT * FROM nodes WHERE qualified_name=?", [name.clone()])?
+}
+
+pub fn Connection.get_nodes_by_lower_name(db: Connection, name: str) -> Vec<bloodcodegraph.model.Node> needs { Sqlite } fails { SqlError } {
+    db.query_nodes("SELECT * FROM nodes WHERE lower(name)=?", [name.clone()])?
+}
+
+pub fn Connection.classes_with_named_method(db: Connection, name: str) -> Vec<bloodcodegraph.model.Node> needs { Sqlite } fails { SqlError } {
+    db.query_nodes("SELECT * FROM nodes WHERE kind='class' AND id IN (SELECT e.source FROM nodes m CROSS JOIN edges e ON e.target=m.id WHERE m.name=? AND m.kind='method' AND e.kind='contains') ORDER BY rowid", [name.clone()])?
+}
+
+pub fn Connection.types_with_supertypes(db: Connection, kind: bloodcodegraph.model.NodeKind) -> Vec<bloodcodegraph.model.Node> needs { Sqlite } fails { SqlError } {
+    db.query_nodes("SELECT * FROM nodes WHERE kind=? AND id IN (SELECT source FROM edges WHERE kind IN ('implements','extends')) ORDER BY rowid", [kind.key()])?
+}
+
+pub fn Connection.graph_strings(db: Connection, sql: str) -> Vec<str> needs { Sqlite } fails { SqlError } {
+    let s = db.prepare(sql)?
+    defer s.finalize()
+    let out: Vec<str> = []
+    while s.step()? { out.push(s.graph_text(0)?) }
+    move out
+}
+
+pub fn Connection.get_all_node_names(db: Connection) -> Vec<str> needs { Sqlite } fails { SqlError } {
+    db.graph_strings("SELECT DISTINCT name FROM nodes ORDER BY name")?
+}
+
+pub fn Connection.get_callable_file_paths(db: Connection) -> Vec<str> needs { Sqlite } fails { SqlError } {
+    db.graph_strings("SELECT DISTINCT file_path FROM nodes WHERE kind IN ('function','method') ORDER BY file_path")?
+}
+
+priv const NODE_PARAM_LIMIT: u64 = 500
+
+priv fn Connection.node_chunk(db: Connection, ids: Vec<str>, start: u64, columns: str) -> Statement needs { Sqlite } fails { SqlError } {
+    let end = std.num.min(start + NODE_PARAM_LIMIT, ids.len())
+    let marks: Vec<str> = []
+    for i in start..end { marks.push("?") }
+    let slots = std.text.join(marks, ",")
+    let s = db.prepare("SELECT $columns FROM nodes WHERE id IN ($slots)")?
+    errdefer s.finalize()
+    for i in start..end { s.bind((i-start+1).to_i32(), .Text(ids[i].clone()))? }
+    move s
+}
+
+pub fn Connection.get_nodes_by_ids(db: Connection, ids: Vec<str>) -> Map<str, bloodcodegraph.model.Node> needs { Sqlite } fails { SqlError } {
+    let out = Map.new<str, bloodcodegraph.model.Node>()
+    let start: u64 = 0
+    while start < ids.len() {
+        let s = db.node_chunk(ids, start, "*")?
+        defer s.finalize()
+        while s.step()? {
+            let node = s.read_node()?
+            out.insert(node.id.clone(), move node)
+        }
+        start += NODE_PARAM_LIMIT
+    }
+    move out
+}
+
+pub fn Connection.get_existing_node_ids(db: Connection, ids: Vec<str>) -> Set<str> needs { Sqlite } fails { SqlError } {
+    let out = Set.new<str>()
+    let start: u64 = 0
+    while start < ids.len() {
+        let s = db.node_chunk(ids, start, "id")?
+        defer s.finalize()
+        while s.step()? { let _ = out.insert(s.graph_text(0)?) }
+        start += NODE_PARAM_LIMIT
+    }
+    move out
+}

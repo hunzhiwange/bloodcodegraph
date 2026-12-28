@@ -1,0 +1,134 @@
+namespace bloodcodegraph.db
+
+/// Nanosecond remainder is stored separately from the public millisecond record.
+pub fn Connection.upsert_file_precise(db: Connection, file: bloodcodegraph.model.FileRecord, sub_ms: Option<u64>) needs { Sqlite } fails { SqlError } {
+    let remainder: SqlValue = .Null
+    if sub_ms is .Some(n) {
+        if n >= 1000000 { fail SqlError { code: 20, message: "invalid nanosecond remainder" } }
+        remainder = graph_number(n)?
+    }
+    let errors: SqlValue = .Null
+    if file.errors is .Some(items) { errors = .Text(std.json.encode(items)) }
+    db.graph_change(r#"
+        INSERT INTO files(path,content_hash,language,size,modified_at,modified_sub_ms,indexed_at,node_count,errors)
+        VALUES(?,?,?,?,?,?,?,(SELECT count(*) FROM nodes WHERE file_path=?1),?)
+        ON CONFLICT(path) DO UPDATE SET content_hash=excluded.content_hash,language=excluded.language,
+            size=excluded.size,modified_at=excluded.modified_at,modified_sub_ms=excluded.modified_sub_ms,
+            indexed_at=excluded.indexed_at,node_count=excluded.node_count,errors=excluded.errors
+    "#, [.Text(file.path.clone()), .Text(file.content_hash.clone()), .Text(file.language.key()), graph_number(file.size)?,
+        .Integer(file.modified_at), remainder, .Integer(file.indexed_at), errors])?
+}
+
+pub fn Connection.upsert_file(db: Connection, file: bloodcodegraph.model.FileRecord) needs { Sqlite } fails { SqlError } {
+    db.upsert_file_precise(file, .None)?
+}
+
+pub fn Connection.replace_file_nodes(db: Connection, file: bloodcodegraph.model.FileRecord, sub_ms: Option<u64>, nodes: Vec<bloodcodegraph.model.Node>) needs { Sqlite } fails { SqlError } {
+    let ids: Vec<str> = []
+    for n in nodes {
+        if n.file_path != file.path { fail SqlError { code: 20, message: "node belongs to another file" } }
+        ids.push(n.id.clone())
+    }
+    db.transaction { tx =>
+        for sql in [
+            "DELETE FROM edges WHERE source IN (SELECT id FROM nodes WHERE file_path=?)",
+            "DELETE FROM pending_incoming WHERE source IN (SELECT id FROM nodes WHERE file_path=?)",
+            "DELETE FROM unresolved_refs WHERE from_node_id IN (SELECT id FROM nodes WHERE file_path=?)"
+        ] { tx.graph_change(sql, [.Text(file.path.clone())])? }
+        tx.graph_change("DELETE FROM nodes WHERE file_path=? AND id NOT IN (SELECT value FROM json_each(?))",
+            [.Text(file.path.clone()), .Text(std.json.encode(ids))])?
+        tx.insert_nodes(nodes)?
+        tx.upsert_file_precise(file, sub_ms)?
+    }?
+}
+
+pub fn Connection.delete_file(db: Connection, path: str) needs { Sqlite } fails { SqlError } {
+    db.transaction { tx =>
+        tx.graph_change("DELETE FROM nodes WHERE file_path=?", [.Text(path.clone())])?
+        tx.graph_change("DELETE FROM files WHERE path=?", [.Text(path.clone())])?
+    }?
+}
+
+priv fn Statement.read_file(s: Statement) -> bloodcodegraph.model.FileRecord needs { Sqlite } fails { SqlError } {
+    let errors: Option<Vec<bloodcodegraph.model.ExtractionError>> = .None
+    if s.graph_optional(8)? is .Some(t) {
+        errors = (try std.json.decode<Vec<bloodcodegraph.model.ExtractionError>>(t)).ok()
+    }
+    bloodcodegraph.model.FileRecord {
+        path: s.graph_text(0)?, content_hash: s.graph_text(1)?,
+        language: bloodcodegraph.model.Language.from_key(s.graph_text(2)?) catch { _ => fail bad_column(2) },
+        size: s.graph_uint(3)?, modified_at: s.graph_int(4)?, indexed_at: s.graph_int(6)?,
+        node_count: s.graph_uint(7)?, errors: move errors
+    }
+}
+
+pub fn Connection.get_file_by_path(db: Connection, path: str) -> Option<bloodcodegraph.model.FileRecord> needs { Sqlite } fails { SqlError } {
+    let s = db.prepare("SELECT * FROM files WHERE path=?")?
+    defer s.finalize()
+    s.bind(1, .Text(path.clone()))?
+    if s.step()? { return .Some(s.read_file()?) }
+    .None
+}
+
+pub fn Connection.get_modified_sub_ms(db: Connection, path: str) -> Option<u64> needs { Sqlite } fails { SqlError } {
+    let s = db.prepare("SELECT modified_sub_ms FROM files WHERE path=? AND modified_sub_ms IS NOT NULL")?
+    defer s.finalize()
+    s.bind(1, .Text(path.clone()))?
+    if s.step()? { return .Some(s.graph_uint(0)?) }
+    .None
+}
+
+pub fn Connection.get_all_files(db: Connection) -> Vec<bloodcodegraph.model.FileRecord> needs { Sqlite } fails { SqlError } {
+    let s = db.prepare("SELECT * FROM files ORDER BY path")?
+    defer s.finalize()
+    let out: Vec<bloodcodegraph.model.FileRecord> = []
+    while s.step()? { out.push(s.read_file()?) }
+    move out
+}
+
+pub fn Connection.get_last_indexed_at(db: Connection) -> Option<i64> needs { Sqlite } fails { SqlError } {
+    let s = db.prepare("SELECT indexed_at FROM files ORDER BY indexed_at DESC LIMIT 1")?
+    defer s.finalize()
+    if s.step()? { return .Some(s.graph_int(0)?) }
+    .None
+}
+
+pub fn Connection.get_stale_files(db: Connection, hashes: Map<str,str>) -> Vec<bloodcodegraph.model.FileRecord> needs { Sqlite } fails { SqlError } {
+    let out: Vec<bloodcodegraph.model.FileRecord> = []
+    for file in db.get_all_files()? {
+        if hashes.lookup(file.path) is .Some(hash) {
+            if hash != file.content_hash { out.push(file.clone()) }
+        }
+    }
+    move out
+}
+
+pub fn Connection.get_all_file_paths(db: Connection) -> Vec<str> needs { Sqlite } fails { SqlError } {
+    db.graph_strings("SELECT path FROM files ORDER BY path")?
+}
+
+pub fn Connection.get_javascript_candidate_files(db: Connection) -> Vec<str> needs { Sqlite } fails { SqlError } {
+    db.graph_strings("SELECT path FROM files WHERE path IN (SELECT file_path FROM nodes WHERE language IN ('javascript','typescript','jsx','tsx')) ORDER BY path")?
+}
+
+/// Publish a complete extraction only after the graph and reference queue agree.
+pub fn Connection.replace_extraction_precise(db: Connection, file: bloodcodegraph.model.FileRecord,
+    sub_ms: Option<u64>, result: bloodcodegraph.model.ExtractionResult) needs { Sqlite } fails { SqlError } {
+    let refs: Vec<bloodcodegraph.model.UnresolvedReference> = []
+    for original in result.unresolved_references {
+        let site = original.clone()
+        if site.file_path is .None { site.file_path = .Some(file.path.clone()) }
+        if site.language is .None { site.language = .Some(file.language) }
+        refs.push(move site)
+    }
+    db.transaction { tx =>
+        tx.replace_file_nodes(file, sub_ms, result.nodes)?
+        tx.insert_edges(result.edges)?
+        tx.insert_unresolved_refs_batch(refs)?
+    }?
+}
+
+pub fn Connection.replace_extraction(db: Connection, file: bloodcodegraph.model.FileRecord,
+    result: bloodcodegraph.model.ExtractionResult) needs { Sqlite } fails { SqlError } {
+    db.replace_extraction_precise(file, .None, result)?
+}

@@ -1,0 +1,202 @@
+namespace bloodcodegraph.db
+
+priv fn symbol(id: str, name: str, path: str) -> bloodcodegraph.model.Node {
+    bloodcodegraph.model.Node {
+        id: id.clone(), name: name.clone(), qualified_name: "mod.$name", file_path: path.clone(),
+        kind: .Function, language: .Rust, start_line: 2, end_line: 4, start_column: 1, end_column: 5,
+        signature: .Some("fn $name()"), docstring: .Some("文档"), visibility: .Some(.Public),
+        decorators: .Some(["a", "b"]), type_parameters: .Some([]), return_type: .Some("T"),
+        is_async: .Some(true), is_exported: .Some(false), is_abstract: .Some(false), is_static: .Some(false), updated_at: 42
+    }
+}
+
+priv fn record(hash: str) -> bloodcodegraph.model.FileRecord {
+    bloodcodegraph.model.FileRecord { path: "a.rs", content_hash: hash.clone(), language: .Rust,
+        size: 30, modified_at: 12, indexed_at: 15, node_count: 1 }
+}
+
+test "stable ID survives replacement and reopens with incoming edge and new terms" {
+    provide { std.sys.Host, Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let fresh = symbol("n", "beta", "a.rs")
+        {
+            let db = open_graph(tmp.path(), "")?
+            defer db.close()
+            db.insert_nodes([symbol("c","caller","c.rs"), symbol("n","alpha","a.rs"), symbol("gone","old","a.rs")])?
+            db.exec("INSERT INTO edges(source,target,kind) VALUES('c','n','calls'),('n','c','calls')")?
+            db.replace_file_nodes(record("hash"), .Some(987654), [fresh.clone()])?
+        }
+        let db = open_graph(tmp.path(), "")?
+        defer db.close()
+        assert std.json.encode(db.get_node_by_id("n")?) == std.json.encode(fresh)
+        assert db.get_node_by_id("gone")? is .None
+        assert db.get_nodes_by_name("beta")?.len() == 1
+        assert db.get_nodes_by_lower_name("beta")?.len() == 1
+        assert db.get_nodes_by_qualified_name_exact("mod.beta")?.len() == 1
+        assert has_row(db, "SELECT 1 FROM edges WHERE source='c' AND target='n'")?
+        assert !has_row(db, "SELECT 1 FROM edges WHERE source='n'")?
+        assert !has_row(db, "SELECT 1 FROM nodes_fts WHERE nodes_fts MATCH 'alpha OR old'")?
+        assert has_row(db, "SELECT 1 FROM nodes_fts WHERE nodes_fts MATCH 'beta' AND id='n'")?
+        assert std.json.encode(db.get_file_by_path("a.rs")?) == std.json.encode(record("hash"))
+        assert db.get_modified_sub_ms("a.rs")? is .Some(987654)
+    }
+}
+
+test "failed batch and failed file deletion roll back graph and fingerprint" {
+    provide { std.sys.Host, Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let db = open_graph(tmp.path(), "")?
+        defer db.close()
+        let old = symbol("n","alpha","a.rs")
+        db.replace_file_nodes(record("old"), .None, [old.clone()])?
+        db.exec("CREATE TRIGGER reject_insert BEFORE INSERT ON nodes WHEN new.id='bad' BEGIN SELECT raise(ABORT,'bad'); END")?
+        let batch: Vec<bloodcodegraph.model.Node> = [symbol("n","beta","a.rs"), symbol("bad","fail","a.rs")]
+        assert (try db.insert_nodes(batch)).is_err()
+        assert (try db.replace_file_nodes(record("new"), .Some(8), batch)).is_err()
+        db.exec("CREATE TRIGGER reject_delete BEFORE DELETE ON files BEGIN SELECT raise(ABORT,'bad'); END")?
+        assert (try db.delete_file("a.rs")).is_err()
+        assert std.json.encode(db.get_file_by_path("a.rs")?) == std.json.encode(record("old"))
+        let rows = db.get_nodes_by_file("a.rs")?
+        assert rows.len() == 1 && std.json.encode(rows[0]) == std.json.encode(old)
+        assert has_row(db, "SELECT 1 FROM nodes_fts WHERE nodes_fts MATCH 'alpha'")?
+    }
+}
+
+test "chunked lookup deduplicates across 500 parameters and streaming permits nested reads" {
+    provide { Sqlite } {
+        let db = open_sqlite(":memory:", false)?
+        defer db.close()
+        db.initialize_schema()?
+        let ids: Vec<str> = []
+        let nodes: Vec<bloodcodegraph.model.Node> = []
+        for i in 0..501 {
+            ids.push("id$i")
+            nodes.push(symbol("id$i","f$i","a.rs"))
+        }
+        db.insert_nodes(nodes)?
+        ids.push("id0")
+        ids.push("absent")
+        let found = db.get_nodes_by_ids(ids)?
+        let existing = db.get_existing_node_ids(ids)?
+        assert existing.len() == 501 && found.len() == 501
+        assert !existing.contains("absent") && !found.contains("absent")
+        let eager = db.get_nodes_by_kind(.Function)?
+        assert eager.len() == 501
+        let cursor = db.iterate_nodes_by_kind(.Function)?
+        defer cursor.finalize()
+        for i in 0..501 {
+            let .Some(n) = cursor.next_node()? else { fail bad_column(0) }
+            assert n.id == "id$i" && n.id == eager[i].id
+            assert existing.contains(n.id) && found.contains(n.id)
+            if i == 250 { assert db.get_node_by_id("id500")? is .Some(_) }
+        }
+        assert cursor.next_node()? is .None
+        assert db.get_nodes_by_ids([])?.len() == 0
+    }
+}
+
+test "file counts follow moves, duplicate IDs, updates and deletions" {
+    provide { Sqlite } {
+        let db = open_sqlite(":memory:", false)?
+        defer db.close()
+        db.initialize_schema()?
+        assert db.get_last_indexed_at()? is .None
+        db.upsert_file(record("one"))?
+        let b = record("two")
+        b.path = "b.rs"
+        db.upsert_file_precise(b, .Some(123))?
+        db.update_node(symbol("n","missing","a.rs"))?
+        assert db.get_all_nodes()?.len() == 0
+        db.insert_node(symbol("n","old","a.rs"))?
+        db.insert_node(symbol("n","new","a.rs"))?
+        assert db.get_all_files()?[0].node_count == 1
+        let moved = symbol("n","moved","b.rs")
+        moved.language = .TypeScript
+        moved.updated_at = 0
+        db.update_node(moved)?
+        let files = db.get_all_files()?
+        assert files[0].node_count == 0 && files[1].node_count == 1
+        assert db.get_last_indexed_at()? is .Some(15)
+        assert db.get_all_file_paths()?.len() == 2
+        assert db.get_all_node_names()?[0] == "moved"
+        assert db.get_callable_file_paths()?[0] == "b.rs"
+        assert db.get_javascript_candidate_files()?[0] == "b.rs"
+        assert db.get_nodes_by_language(.TypeScript)?[0].updated_at > 0
+        assert db.get_nodes_by_kind_and_language(.Function, .Rust)?.len() == 0
+        let hashes = Map.new<str,str>()
+        hashes.insert("a.rs","changed")
+        let stale = db.get_stale_files(hashes)?
+        assert stale.len() == 1 && stale[0].path == "a.rs"
+        db.upsert_file(b)?
+        assert db.get_modified_sub_ms("b.rs")? is .None
+        db.delete_node("n")?
+        assert db.get_all_files()?[1].node_count == 0
+        db.insert_node(symbol("f","fun","a.rs"))?
+        db.delete_nodes_by_file("a.rs")?
+        assert db.get_all_files()?[0].node_count == 0
+        db.delete_file("a.rs")?
+        assert db.get_file_by_path("a.rs")? is .None
+    }
+}
+
+test "class queries filter relation kind and method name" {
+    provide { Sqlite } {
+        let db = open_sqlite(":memory:", false)?
+        defer db.close()
+        db.initialize_schema()?
+        let owner = symbol("a","A","a.rs")
+        owner.kind = .Class
+        let method = symbol("m","run","a.rs")
+        method.kind = .Method
+        db.insert_nodes([owner,method,symbol("b","Base","b.rs")])?
+        db.exec("INSERT INTO edges(source,target,kind) VALUES('a','m','contains'),('a','b','extends')")?
+        assert db.classes_with_named_method("run")?[0].id == "a"
+        assert db.classes_with_named_method("Base")?.len() == 0
+        assert db.types_with_supertypes(.Class)?[0].id == "a"
+    }
+}
+
+test "optional JSON corruption is isolated while invalid stored enum keys fail" {
+    provide { Sqlite } {
+        let db = open_sqlite(":memory:", false)?
+        defer db.close()
+        db.initialize_schema()?
+        db.replace_file_nodes(record("hash"), .Some(0), [symbol("n","alpha","a.rs")])?
+        db.exec("UPDATE nodes SET decorators='?'; UPDATE files SET errors='?'")?
+        assert db.get_all_nodes()?[0].decorators is .None
+        assert db.get_all_files()?[0].errors is .None
+        db.exec("UPDATE nodes SET kind='typo'; UPDATE files SET language='typo'")?
+        assert (try db.get_all_nodes()).is_err()
+        assert (try db.get_all_files()).is_err()
+    }
+}
+
+test "late queue failure restores previous extraction including edge, fingerprint and FTS" {
+    provide { Sqlite } {
+        let db = open_sqlite(":memory:", false)?
+        defer db.close()
+        db.initialize_schema()?
+        db.insert_node(symbol("c","other","c.rs"))?
+        let result = bloodcodegraph.model.ExtractionResult {
+            nodes: [symbol("n","alpha","a.rs")],
+            edges: [bloodcodegraph.model.Edge { source:"n", target:"c", kind:.Calls }],
+            unresolved_references: [bloodcodegraph.model.UnresolvedReference {
+                from_node_id:"n", reference_name:"missing", reference_kind:.Calls, line:3, column:0
+            }], errors: [], duration_ms: 1
+        }
+        db.replace_extraction(record("one"), result)?
+        assert has_row(db, "SELECT 1 FROM unresolved_refs WHERE file_path='a.rs' AND language='rust'")?
+        db.exec("CREATE TRIGGER stop_queue BEFORE INSERT ON unresolved_refs BEGIN SELECT raise(ABORT,'stop'); END")?
+        result.nodes = [symbol("n","beta","a.rs")]
+        result.edges = []
+        assert (try db.replace_extraction(record("two"), result)).is_err()
+        assert db.get_all_files()?[0].content_hash == "one"
+        assert db.get_all_nodes()?.len() == 2
+        assert db.get_nodes_by_file("a.rs")?[0].name == "alpha"
+        assert has_row(db, "SELECT 1 FROM edges WHERE source='n' AND target='c'")?
+        assert has_row(db, "SELECT 1 FROM nodes_fts WHERE nodes_fts MATCH 'alpha'")?
+        assert db.get_unresolved_references_count()? == 1
+    }
+}
