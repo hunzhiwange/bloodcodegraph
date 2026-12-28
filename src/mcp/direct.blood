@@ -1,0 +1,179 @@
+namespace bloodcodegraph.mcp
+
+/// One connection owns its negotiation state, tool permissions and query history.
+/// The caller owns the registry and may share it across connections.
+pub struct DirectSession {
+    priv roots: RootSession
+    priv engine: MCPEngine
+    priv attach: bool = false
+}
+
+pub fn DirectSession.new(cwd: str, path: Option<str>, home: str, directory: str, catalog: ToolCatalog, watch: bool)
+    -> DirectSession needs { std.sys.Fs } {
+    DirectSession {
+        roots: RootSession.new(cwd, path, home, directory),
+        engine: MCPEngine.new(home, directory, catalog, watch)
+    }
+}
+
+pub fn DirectSession.close(mut s: DirectSession, mut pool: WatchRegistry) {
+    s.engine.close(mut pool)
+}
+
+priv fn direct_name(params: std.json.Value) -> str {
+    (params.get("name") ?? std.json.Value.Null).as_str() ?? ""
+}
+
+priv fn direct_args(name: str, params: std.json.Value, root: str) -> std.json.Value {
+    let args = params.get("arguments") ?? std.json.Value.Null
+    let out = std.json.object()
+    out.push("projectPath", .Str { value: root.clone() })
+    let tool = short_tool_name(name)
+    let (alias, canonical) = match tool {
+        "search" | "explore" => ("search", "query"),
+        "callers" | "callees" | "impact" | "node" => ("name", "symbol"),
+        "files" => ("filter", "path"),
+        _ => ("", "")
+    }
+    if args is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key = keys[i].clone()
+            if key == "projectPath" { continue }
+            if !alias.is_empty() && key == alias && !(try args.get(canonical)).is_ok() { key = canonical.clone() }
+            let value = values[i].clone()
+            if key == "limit" || key == "depth" || key == "offset" || key == "line" || key == "maxFiles" || key == "maxDepth" {
+                if value.as_str() is .Some(raw) {
+                    let number: Option<u64> = try std.num.parse_u64(raw)
+                    if number is .Some(n) { value = .Number { value: std.json.Number { text: "$n" } } }
+                }
+            }
+            out.push(key, value)
+        }
+    }
+    out.finish()
+}
+
+priv fn DirectSession.dispatch(mut s: DirectSession, mut pool: WatchRegistry, actions: Vec<RootAction>)
+    -> str needs { std.sys.Threads, std.sys.Fs, std.sys.Env, std.os.Libc, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, std.sys.Process, std.sys.Clock }
+    fails { jsonrpc.Error } {
+    let output = ""
+    for action in actions {
+        if action is .Ask { wire, request } {
+            output.push(encode_wire(wire, .Request { request: request.clone() })?)
+            continue
+        }
+        let .Dispatch { wire, message, root } = action else { continue }
+        let .Request { request } = message else { continue }
+        let raw = match request.method {
+            "initialize" => {
+                s.attach = true
+                std.json.encode(initialize_result(s.roots.active(root)))
+            },
+            "tools/list" => {
+                let list = std.json.encode(s.engine.list_tools())
+                "{\"tools\":$list}"
+            },
+            "tools/call" => {
+                let params = std.json.Value.parse(request.params ?? "{}") ?? std.json.Value.Null
+                let name = direct_name(params)
+                let result = if !s.roots.active(root) {
+                    transport_result("No BloodCodeGraph project is loaded for this session.\nSearched for a .bloodcodegraph/ directory starting from: $root\nTo use an indexed project, pass projectPath or set --path in the MCP server config. To index this project, run bloodcodegraph init -i in the project root; indexing is the user's decision.", false)
+                } else {
+                    let reply = s.engine.execute(mut pool, s.roots.root(), root, name, direct_args(name, params, root))
+                    if short_tool_name(name) == "status" && reply.is_error.is_none() { reply.is_error = .Some(false) }
+                    reply
+                }
+                std.json.encode(result)
+            },
+            "resources/list" => r#"{"resources":[]}"#,
+            "prompts/list" => r#"{"prompts":[]}"#,
+            "ping" | "shutdown" => "{}",
+            _ => {
+                output.push(wire_error(wire, message, unknown_request(request.method))?)
+                continue
+            }
+        }
+        output.push(wire_result(wire, message, raw)?)
+    }
+    output
+}
+
+pub fn DirectSession.receive(mut s: DirectSession, mut pool: WatchRegistry, wire: WireFormat, message: jsonrpc.Message)
+    -> str needs { std.sys.Threads, std.sys.Fs, std.sys.Env, std.os.Libc, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, std.sys.Process, std.sys.Clock }
+    fails { jsonrpc.Error } {
+    if message is .Request { request } && request.method == "tools/call" {
+        let params = std.json.Value.parse(request.params ?? "{}") ?? std.json.Value.Null
+        if s.engine.session.catalog.disabled_result(direct_name(params)) is .Some(err) {
+            return wire_result(wire, message, std.json.encode(err))?
+        }
+    }
+    let actions = s.roots.route(wire, message)
+    s.dispatch(mut pool, actions)?
+}
+
+pub fn DirectSession.finish(mut s: DirectSession, mut pool: WatchRegistry)
+    -> str needs { std.sys.Threads, std.sys.Fs, std.sys.Env, std.os.Libc, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, std.sys.Process, std.sys.Clock }
+    fails { jsonrpc.Error } {
+    let actions = s.roots.finish()
+    s.dispatch(mut pool, actions)?
+}
+
+/// Call after flushing the initialize response, so watcher startup cannot delay the handshake.
+pub fn DirectSession.after_write(mut s: DirectSession, mut pool: WatchRegistry)
+    needs { std.sys.Threads, std.sys.Fs, std.sys.Env, std.os.Libc, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, std.sys.Process, std.sys.Clock } {
+    if !s.attach { return }
+    s.attach = false
+    s.engine.start_watcher(mut pool, s.roots.root())
+}
+
+priv fn DirectSession.write_event(mut s: DirectSession, mut pool: WatchRegistry, event: WireEvent)
+    needs { std.sys.Stdio, std.sys.Threads, std.sys.Fs, std.sys.Env, std.os.Libc, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError } {
+    if event is .Error { reason } { fail std.sys.io(.Invalid, "MCP input: $reason") }
+    let .Frame { wire, message } = event else { return }
+    let output = s.receive(mut pool, wire, message) ?? fail std.sys.io(.Invalid, "MCP response")
+    if output.is_empty() { return }
+    std.sys.Stdio.write_out_no_sigpipe(output)?
+    s.after_write(mut pool)
+    if !s.engine.enabled && message is .Request { request } && request.method == "initialize" {
+        std.sys.Stdio.eprintln("[BloodCodeGraph MCP] File watcher disabled by --no-watch")
+    }
+}
+
+/// An inherited stdin may outlive the host. Poll only for explicitly supervised
+/// sessions. Ordinary sessions block in the Stdio provider until input or EOF.
+priv fn host_input_ready(pid: u64, timeout: i32) -> bool
+    needs { std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    while process_alive(pid) {
+        if std.os.windows() { return true }
+        let ready = std.os.term_poll(0, 1, timeout)
+        if ready > 0 { return true }
+        if ready < 0 && ready != -std.os.EINTR { fail std.sys.io_of(-ready, "<stdin>") }
+    }
+    false
+}
+
+pub fn run_mcp_stdio(cwd: str, path: Option<str>, home: str, directory: str, watch: bool)
+    needs { std.sys.Stdio, std.sys.Threads, std.sys.Fs, std.sys.Env, std.os.Libc, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError } {
+    let pool = WatchRegistry.new()
+    defer pool.destroy()
+    let s = DirectSession.new(cwd, path, home, directory, ToolCatalog.from_env(true), watch)
+    defer s.close(mut pool)
+    let reader = WireReader.new()
+    let chunk = std.bytes.Bytes.new()
+    let host = std.num.parse_u64(std.sys.Env.var("BLOODCODEGRAPH_HOST_PPID") ?? "") ?? 0
+    let interval = std.num.parse_u64(std.sys.Env.var("BLOODCODEGRAPH_PPID_POLL_MS") ?? "") ?? 5000
+    let timeout = std.num.max(1u64, std.num.min(interval, 2147483647u64)).to_i32()
+    loop {
+        if host > 1 && host <= std.sys.PID_MAX && !host_input_ready(host, timeout)? { return }
+        chunk.clear()
+        if std.sys.Stdio.read_in(mut chunk)? == 0 { break }
+        for byte in chunk.view_of() {
+            if reader.push(byte) is .Some(event) { s.write_event(mut pool, event)? }
+        }
+    }
+    if reader.finish() is .Some(event) { s.write_event(mut pool, event)? }
+    let pending = s.finish(mut pool) ?? fail std.sys.io(.Invalid, "MCP pending response")
+    if !pending.is_empty() { std.sys.Stdio.write_out_no_sigpipe(pending)? }
+}

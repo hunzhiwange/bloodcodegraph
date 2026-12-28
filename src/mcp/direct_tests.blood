@@ -1,0 +1,216 @@
+namespace bloodcodegraph.mcp
+
+priv const DIRECT_INIT: str = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"capabilities":{"roots":{}}}}"#
+priv const DIRECT_SEARCH: str = r#"{"jsonrpc":"2.0","id":"查","method":"tools/call","params":{"name":"bloodcodegraph_query","arguments":{"search":"survivor","limit":"1"}}}"#
+
+test "allowlists are captured per connection and denied calls never ask for roots" {
+    provide { std.sys.Host, std.os.Libc, std.sys.Threads.Live, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let pool = WatchRegistry.new()
+        defer pool.destroy()
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("BLOODCODEGRAPH_MCP_TOOLS", "status")
+            let a = DirectSession.new(tmp.path(), .None, "", "", ToolCatalog.from_env(true), false)
+            defer a.close(mut pool)
+            std.sys.Env.Test.set("BLOODCODEGRAPH_MCP_TOOLS", "search")
+            let b = DirectSession.new(tmp.path(), .None, "", "", ToolCatalog.from_env(true), false)
+            defer b.close(mut pool)
+            let init = jsonrpc.parse_message(DIRECT_INIT)?
+            let query = jsonrpc.parse_message(DIRECT_SEARCH)?
+            assert a.receive(mut pool, .Newline, init)?.contains("workspace not indexed")
+            assert b.receive(mut pool, .Newline, init)?.contains("workspace not indexed")
+            let list = jsonrpc.parse_message(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)?
+            assert a.receive(mut pool, .Newline, list)?.contains(r#""name":"bloodcodegraph_status""#)
+            assert b.receive(mut pool, .Newline, list)?.contains(r#""name":"bloodcodegraph_search""#)
+            let denied = a.receive(mut pool, .Newline, query)?
+            assert denied.contains("disabled via BLOODCODEGRAPH_MCP_TOOLS") && denied.contains(r#""isError":true"#)
+            assert !denied.contains("roots/list")
+            assert b.receive(mut pool, .ContentLength, query)?.contains("roots/list")
+            let drained = b.finish(mut pool)?
+            assert drained.starts_with("Content-Length:") && drained.contains("bloodcodegraph init -i")
+            assert drained.contains(r#""isError":false"#) && std.sys.Fs.list(tmp.path())?.is_empty()
+        }
+    }
+}
+
+test "stdio keeps diagnostics off stdout and rejects a short body" {
+    provide { std.sys.Host, std.os.Libc, std.sys.Threads.Live, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text("$DIRECT_INIT\nContent-Length: 5\r\n\r\n{}")
+            assert (try run_mcp_stdio(tmp.path(), .None, "", "", false)) is .Err(std.sys.IoError { kind: .Invalid, .. })
+            assert std.sys.Stdio.Capture.stdout_text()? == wire_result(.Newline, jsonrpc.parse_message(DIRECT_INIT)?, std.json.encode(initialize_result(false)))?
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("--no-watch")
+        }
+    }
+}
+
+priv layer PipeStdio(input: i32, output: i32): std.sys.Stdio needs { std.os.Libc } {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let fd = std.os.from_raw(input)
+        defer { let _ = std.os.into_raw(move fd) }
+        into.read_from_fd_upto(fd, 73) catch { std.os.Errno { code } => fail std.sys.io_of(code, "read") }
+    }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        std.os.write_raw_all(output, bytes) catch { std.os.Errno { code } => fail std.sys.io_of(code, "write") }
+    }
+    fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } {}
+    fn eprintln(_s: str) {}
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+priv struct PipeServer { input: i32, output: i32, root: str }
+
+priv fn serve_pipe(move job: PipeServer) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Threads, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, std.sys.Process, std.sys.Clock } {
+    defer std.os.close_quiet(std.os.from_raw(job.input))
+    defer std.os.close_quiet(std.os.from_raw(job.output))
+    let env = std.sys.EnvMap.from_in(.Exact, []) ?? return false
+    provide { PipeStdio(job.input, job.output), std.sys.Env.Fixed(move env) } {
+        (try run_mcp_stdio(job.root, .None, "", "", false)).is_ok()
+    }
+}
+
+priv fn read_reply(fd: std.os.Fd, format: WireFormat) -> jsonrpc.Message needs { std.os.Libc } fails { std.os.Errno } {
+    let reader = WireReader.new()
+    let buf = std.bytes.Bytes.new()
+    loop {
+        buf.clear()
+        if std.os.term_poll(fd.borrow().raw_fd(), 1, 5000) <= 0 { fail std.os.Errno { code: std.os.EINVAL } }
+        if buf.read_from_fd(fd, 4096)? == 0 { fail std.os.Errno { code: std.os.EPIPE } }
+        let events = reader.feed(buf.view_of())
+        if events.is_empty() { continue }
+        let .Frame { wire, message } = events[0] else { fail std.os.Errno { code: std.os.EINVAL } }
+        if events.len() != 1 || wire != format || reader.finish().is_some() { fail std.os.Errno { code: std.os.EINVAL } }
+        return message.clone()
+    }
+}
+
+test "two live pipes negotiate roots, interleave ping and search a real index in both formats" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, std.sys.Threads.Live, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = "${tmp.path()}/project"
+        std.sys.Fs.make_dir_all(root)?
+        let graph = bloodcodegraph.api.CodeGraph.init_sync(root, "")?
+        defer graph.destroy()
+        std.sys.write_text("$root/a.ts", "function survivor() {}")?
+        for format in [WireFormat.Newline, WireFormat.ContentLength] {
+            let input = std.sys.PipePair { read: -1, write: -1 }
+            let output = std.sys.PipePair { read: -1, write: -1 }
+            let _ = std.sys.ProcSys.pipe(mut input)?
+            let _ = std.sys.ProcSys.pipe(mut output) catch {
+                e => {
+                    std.os.close_quiet(std.os.from_raw(input.read))
+                    std.os.close_quiet(std.os.from_raw(input.write))
+                    fail e
+                }
+            }
+            let job = PipeServer { input: input.read, output: output.write, root: tmp.path() }
+            let thread = match std.sys.Thread.spawn(move job, std.sys.Thread.Options {}, serve_pipe) {
+                .Ok(t) => t,
+                .Err(err) => {
+                    std.os.close_quiet(std.os.from_raw(err.arg.input))
+                    std.os.close_quiet(std.os.from_raw(err.arg.output))
+                    std.os.close_quiet(std.os.from_raw(input.write))
+                    std.os.close_quiet(std.os.from_raw(output.read))
+                    fail err.error
+                }
+            }
+            defer { assert thread.join() }
+            let fd = std.os.from_raw(output.read)
+            defer std.os.close_quiet(move fd)
+            {
+                defer std.os.close_quiet(std.os.from_raw(input.write))
+                std.os.write_raw_all(input.write, encode_wire(format, jsonrpc.parse_message(DIRECT_INIT)?))?
+                let .Response { response: init } = read_reply(fd, format)? else { assert false; return }
+                let hello = init.decode_result<InitializeResult>()?
+                assert init.id == jsonrpc.Id.int(0) && hello.protocol_version == "2024-11-05"
+                assert hello.instructions == SERVER_INSTRUCTIONS_UNINDEXED
+                std.os.write_raw_all(input.write, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")?
+                std.os.write_raw_all(input.write, encode_wire(format, session_request(1, "tools/list", "{}"))?)?
+                let .Response { response: list } = read_reply(fd, format)? else { assert false; return }
+                assert list.id == jsonrpc.Id.int(1)
+                assert list.decode_result<std.json.Value>()?.get("tools")? == std.json.Value.parse(std.json.encode(tools()))?
+                std.os.write_raw_all(input.write, encode_wire(format, jsonrpc.parse_message(DIRECT_SEARCH)?))?
+                let .Request { request } = read_reply(fd, format)? else { assert false; return }
+                assert request.method == "roots/list"
+                let other = if format == .Newline { WireFormat.ContentLength } else { WireFormat.Newline }
+                std.os.write_raw_all(input.write, encode_wire(other, session_request(2, "ping", "{}"))?)?
+                assert read_reply(fd, other)? == jsonrpc.parse_message(r#"{"jsonrpc":"2.0","id":2,"result":{}}"#)?
+                let roots = "{\"roots\":[{\"uri\":\"file://$root\"}]}"
+                std.os.write_raw_all(input.write, encode_wire(other, .Response { response: jsonrpc.Response.ok_raw(request.id.clone(), roots)? })?)?
+                let .Response { response: found } = read_reply(fd, format)? else { assert false; return }
+                assert found.id == jsonrpc.Id.str("查")
+                let result = found.decode_result<ToolResult>()?
+                assert result.content[0].text.contains("Found 1 result") && result.content[0].text.contains("survivor")
+                std.os.write_raw_all(input.write, encode_wire(format, session_request(3, "initialize", "{}"))?)?
+                let .Response { response: indexed } = read_reply(fd, format)? else { assert false; return }
+                assert indexed.decode_result<InitializeResult>()?.instructions == SERVER_INSTRUCTIONS
+            }
+            let tail = std.bytes.Bytes.new()
+            assert tail.read_from_fd(fd, 1)? == 0
+        }
+    }
+}
+
+test "mixed requests preserve IDs, notifications are silent and EOF completes an unterminated line" {
+    provide { std.sys.Host, std.os.Libc, std.sys.Threads.Live, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            let resources = session_request(10, "resources/list", "{}")
+            let prompts = session_request(11, "prompts/list", "{}")
+            let shutdown = session_request(12, "shutdown", "{}")
+            let unknown = session_request(13, "missing", "{}")
+            let input = encode_wire(.ContentLength, resources)?
+            input.push("{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\"}\n")
+            input.push(encode_wire(.Newline, prompts)?)
+            input.push(encode_wire(.ContentLength, shutdown)?)
+            input.push(jsonrpc.encode_message(unknown)?)
+            std.sys.Stdio.Capture.feed_text(input)
+            run_mcp_stdio(tmp.path(), .None, "", "", false)?
+            let expected = wire_result(.ContentLength, resources, r#"{"resources":[]}"#)?
+            expected.push(wire_result(.Newline, prompts, r#"{"prompts":[]}"#)?)
+            expected.push(wire_result(.ContentLength, shutdown, "{}")?)
+            expected.push(wire_error(.Newline, unknown, jsonrpc.RpcError { code: -32601, message: "Method not found: missing", data: .None })?)
+            assert std.sys.Stdio.Capture.stdout_text()? == expected
+            assert std.sys.Fs.list(tmp.path())?.is_empty()
+        }
+    }
+}
+
+test "initialize defers watcher acquisition until the reply is written and close releases it" {
+    provide { std.sys.Host, std.os.Libc, std.sys.Threads.Live, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let graph = bloodcodegraph.api.CodeGraph.init_sync(root, "")?
+        defer graph.destroy()
+        let pool = WatchRegistry.new()
+        defer pool.destroy()
+        let s = DirectSession.new(root, .None, "", "", ToolCatalog.direct(""), true)
+        let result = s.receive(mut pool, .Newline, jsonrpc.parse_message(DIRECT_INIT)?)?
+        assert result.contains("output budget") && result.contains("previously returned source")
+        assert pool.count() == 0
+        s.after_write(mut pool)
+        assert pool.count() == 1
+        s.close(mut pool)
+        assert pool.count() == 0
+    }
+}
+
+test "a lost configured host stops the session before consuming more input" {
+    provide { std.sys.Host, std.os.Libc, std.sys.Threads.Live, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("BLOODCODEGRAPH_HOST_PPID", "2147483647")
+            std.sys.Stdio.Capture.feed_text("$DIRECT_INIT\n")
+            run_mcp_stdio(tmp.path(), .None, "", "", false)?
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+        }
+    }
+}
