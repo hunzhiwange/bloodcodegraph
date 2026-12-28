@@ -342,6 +342,29 @@ pub fn ScriptIndex.resolve(mut index: ScriptIndex, mut ctx: ResolutionContext, r
     -> ScriptResolution needs { std.sys.Fs, bloodcodegraph.syntax.TreeSitter, bloodcodegraph.db.Sqlite }
     fails { bloodcodegraph.db.SqlError } {
     let m = index.read(mut ctx, r.file_path)
+    // A named re-export has a source candidate but no local import binding.
+    if r.reference_kind == .Imports && r.candidates is .Some(sources) && !sources.is_empty() {
+        let source = sources[0]
+        let name = r.reference_name
+        let alias = name.clone()
+        for entry in m.exports {
+            if entry is .Named { exported_name, original_name, source: spec } && spec == source && original_name == name {
+                alias = exported_name.clone()
+                break
+            }
+        }
+        let path = index.path(r.file_path, source)
+        let binding = ImportMapping { local_name: move alias, exported_name: name.clone(), source: source.clone(),
+            is_default: name == "default", is_namespace: false, resolved_path: path.clone() }
+        let result = ScriptResolution { binding: .Some(move binding), dependency: path.clone(), reason: .MissingFile }
+        if path is .Some(file) {
+            let stack: Vec<str> = []
+            let hit = index.follow(mut ctx, file, name, mut stack)?
+            result.reason = hit.reason
+            result.target = hit.target.clone()
+        }
+        return result
+    }
     if r.reference_kind == .Imports && m.sources.contains(r.reference_name) {
         let path = index.path(r.file_path, r.reference_name)
         if path is .Some(file) {

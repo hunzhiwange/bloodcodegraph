@@ -1,0 +1,190 @@
+namespace bloodcodegraph.resolve
+
+@derive(Copy, Eq)
+pub enum ImportReason { Unbound, Resolved, Blocked, MissingFile, MissingExport, Shadowed, TypeOnly, Cycle, DepthLimit }
+
+// files holds first-hop dependencies, even for a missing export. Go packages
+// may span several files. Only resolved identifies the actual reference edge.
+pub struct ImportResolution {
+    pub reason: ImportReason = .Unbound
+    pub binding: Option<ImportMapping> = .None
+    pub files: Vec<str> = []
+    pub resolved: Option<ResolvedRef> = .None
+}
+
+pub fn ImportResolution.scope(result: ImportResolution) -> NameSearch {
+    if result.resolved is .Some(h) { return .Restricted([h.target_node_id.clone()]) }
+    if result.reason == .Unbound { return .Open }
+    .Blocked
+}
+
+priv fn ImportResolution.target(mut result: ImportResolution, r: UnresolvedRef, n: bloodcodegraph.model.Node, confidence: f64) {
+    result.reason = .Resolved
+    result.resolved = .Some(ResolvedRef { original: r.clone(), target_node_id: n.id.clone(), confidence, resolved_by: .Import })
+}
+
+priv fn ImportResolution.file_edge(mut result: ImportResolution, r: UnresolvedRef, mut ctx: ResolutionContext)
+    needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    result.reason = .MissingFile
+    if result.files.len() != 1 {
+        if !result.files.is_empty() { result.reason = .Blocked }
+        return
+    }
+    for n in ctx.get_nodes_in_file(result.files[0])? {
+        if n.kind != .File { continue }
+        let sibling = (r.language == .C || r.language == .Cpp) && relative_module(r.file_path, r.reference_name) == n.file_path
+        result.target(r, n, if sibling { 0.92 } else { 0.9 })
+        return
+    }
+}
+
+priv fn ScriptIndex.script_import(mut index: ScriptIndex, mut ctx: ResolutionContext, r: UnresolvedRef)
+    -> ImportResolution needs { std.sys.Fs, bloodcodegraph.syntax.TreeSitter, bloodcodegraph.db.Sqlite }
+    fails { bloodcodegraph.db.SqlError } {
+    let name = r.reference_name
+    let result = ImportResolution {}
+    if r.reference_kind == .Exports || (r.reference_kind == .Imports && r.candidates is .None &&
+        (name.starts_with(".") || name.contains("/") || index.read(mut ctx, r.file_path).sources.contains(name))) {
+        if index.path(r.file_path, name) is .Some(path) { result.files.push(path.clone()) }
+        result.file_edge(r, mut ctx)?
+        return result
+    }
+    let hit = index.resolve(mut ctx, r)?
+    result.binding = hit.binding.clone()
+    result.reason = import_reason(hit.reason)
+    if hit.dependency is .Some(path) { result.files.push(path.clone()) }
+    if hit.target is .Some(n) { result.target(r, n, 0.9) }
+    move result
+}
+
+priv fn import_reason(reason: ScriptReason) -> ImportReason {
+    match reason {
+        .Resolved => .Resolved, .Unbound => .Unbound, .Shadowed => .Shadowed, .TypeOnly => .TypeOnly,
+        .MissingFile => .MissingFile, .MissingExport => .MissingExport, .Cycle => .Cycle, .DepthLimit => .DepthLimit
+    }
+}
+
+priv fn ModuleMaps.system_import(maps: ModuleMaps, mut ctx: ResolutionContext, r: UnresolvedRef)
+    -> ImportResolution needs { std.sys.Fs, bloodcodegraph.syntax.TreeSitter, bloodcodegraph.db.Sqlite }
+    fails { bloodcodegraph.db.SqlError } {
+    let name = r.reference_name
+    let header = r.language == .C || r.language == .Cpp
+    let dirs: Vec<str> = if header { maps.include_dirs(mut ctx) } else { [] }
+    let imports = system_imports(ctx.read_file(r.file_path) ?? "", r.language)
+    let result = ImportResolution {}
+    let declaration = r.reference_kind == .Imports
+    for b in imports {
+        let matches = if declaration {
+            name == b.source || (r.language == .Rust && name == rust_join(b.source, b.exported_name))
+        } else if r.language == .Rust {
+            name == b.local_name || name.starts_with("${b.local_name}::")
+        } else { r.language == .Go && b.local_name != "_" && name.starts_with("${b.local_name}.") }
+        if !matches { continue }
+        result.binding = .Some(b.clone())
+        result.files = maps.system_files(r.file_path, b, r.language, dirs)
+        break
+    }
+    if declaration && result.binding is .None {
+        if header || r.language == .Go {
+            result.files = maps.system_files(r.file_path, system_mapping(name, "*", name), r.language, dirs)
+        } else if maps.rust_module(r.file_path, name) is .Some(path) { result.files.push(path.clone()) }
+    }
+    if !declaration || r.language == .Rust {
+        result.resolved = maps.system_symbol(r, imports, dirs, mut ctx)?
+        if result.resolved is .Some(h) {
+            result.reason = .Resolved
+            if result.files.is_empty() && ctx.get_node_by_id(h.target_node_id)? is .Some(n) {
+                result.files.push(n.file_path.clone())
+            }
+            return result
+        }
+    }
+    if declaration { result.file_edge(r, mut ctx)? }
+    else if result.binding is .Some(_) || (r.language == .Rust && name.contains("::")) {
+        result.reason = if result.files.is_empty() { .MissingFile } else { .MissingExport }
+    }
+    move result
+}
+
+priv fn module_import(mut ctx: ResolutionContext, r: UnresolvedRef)
+    -> ImportResolution needs { std.sys.Fs, bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let imports = module_imports(ctx.get_nodes_in_file(r.file_path)?)
+    let hit = resolve_module(r, imports, mut ctx)?
+    if !hit.bound { return ImportResolution {} }
+    let result = ImportResolution { reason: .MissingFile }
+    for b in imports {
+        if b.local_name == r.reference_name || r.reference_name.starts_with("${b.local_name}.") ||
+            (r.reference_kind == .Imports && b.source == r.reference_name) {
+            result.binding = .Some(b.clone())
+            break
+        }
+    }
+    if hit.file is .Some(file) {
+        result.files.push(file.file_path.clone())
+        result.reason = .MissingExport
+        if r.reference_kind == .Imports { result.target(r, file, 0.9) }
+    }
+    if hit.symbol is .Some(n) {
+        let jvm = r.language == .Java || r.language == .Kotlin || r.language == .Scala
+        let score = if r.language == .Python { 0.85 } else if jvm && r.reference_kind == .Imports { 0.95 } else { 0.9 }
+        result.target(r, n, score)
+    }
+    move result
+}
+
+priv fn ModuleMaps.relative_import(maps: ModuleMaps, r: UnresolvedRef, mut ctx: ResolutionContext)
+    -> ImportResolution needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let name = r.reference_name
+    if r.reference_kind != .Imports || !(name.starts_with("./") || name.starts_with("../")) { return ImportResolution {} }
+    let base = relative_module(r.file_path, name)
+    let extensions: Vec<str> = match r.language {
+        .CSharp => [".cs"], .ObjC => [".h", ".m", ".mm"],
+        .Svelte => [".ts", ".js", ".svelte", ".tsx", ".jsx", "/index.ts", "/index.js", "/index.svelte"],
+        .Vue => [".ts", ".js", ".vue", ".tsx", ".jsx", "/index.ts", "/index.js", "/index.vue"],
+        .Astro => [".ts", ".js", ".astro", ".tsx", ".jsx", "/index.ts", "/index.js", "/index.astro"],
+        _ => []
+    }
+    extensions.push("")
+    let result = ImportResolution {}
+    for ext in extensions {
+        if maps.files.contains("$base$ext") { result.files.push("$base$ext"); break }
+    }
+    result.file_edge(r, mut ctx)?
+    move result
+}
+
+// Reuse the script cache and the same indexed path snapshot for every family.
+pub fn ScriptIndex.resolve_import(mut index: ScriptIndex, mut ctx: ResolutionContext, r: UnresolvedRef)
+    -> ImportResolution needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { bloodcodegraph.db.SqlError } {
+    let result = ImportResolution {}
+    match r.language {
+        .JavaScript | .TypeScript | .Jsx | .Tsx => result = index.script_import(mut ctx, r)?,
+        .Rust | .Go | .C | .Cpp => result = index.maps.system_import(mut ctx, r)?,
+        .Java | .Kotlin | .Scala | .Python | .Ruby | .Lua | .Luau | .Php => result = module_import(mut ctx, r)?,
+        .Nix | .Terraform | .Arkts | .Solidity => {
+            let hit = resolve_address(r, mut ctx)?
+            if hit.dependency is .Some(path) { result.files.push(path.clone()) }
+            result.resolved = hit.resolved.clone()
+            result.reason = match hit.status { .NotApplicable => .Unbound, .Missing => .Blocked, .Resolved => .Resolved }
+        },
+        .Erlang | .Vbnet | .Cobol | .Cfml => {
+            match resolve_scoped(r, mut ctx)? {
+                .NotApplicable => (),
+                .Blocked => result.reason = .Blocked,
+                .Resolved(h) => {
+                    if ctx.get_node_by_id(h.target_node_id)? is .Some(n) { result.files.push(n.file_path.clone()) }
+                    result.resolved = .Some(h.clone())
+                    result.reason = .Resolved
+                }
+            }
+        },
+        _ => result = index.maps.relative_import(r, mut ctx)?
+    }
+    if result.binding is .Some(b) && result.files.len() == 1 {
+        let binding = b.clone()
+        binding.resolved_path = .Some(result.files[0].clone())
+        result.binding = .Some(move binding)
+    }
+    move result
+}
