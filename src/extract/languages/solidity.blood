@@ -1,0 +1,84 @@
+namespace bloodcodegraph.extract
+
+pub fn extract_solidity(path: str, source: str) -> bloodcodegraph.model.ExtractionResult
+    needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    extract_with_hook(path, source, .Solidity, LanguageExtractor {}) { ctx, tree, node, kind =>
+        match kind {
+            "import_directive" => {
+                let .Some(part) = tree.field(node, "source") else { return .Skip }
+                let raw = tree.text(part)
+                let start: u64 = 0
+                let end = raw.len()
+                while start < end && (raw.byte(start) == 34 || raw.byte(start) == 39) { start += 1 }
+                while start < end && (raw.byte(end - 1) == 34 || raw.byte(end - 1) == 39) { end -= 1 }
+                let path_name = raw[start..end].clone()
+                // Selective imports share one path node. Resolution handles the aliases.
+                if ctx.create_node(tree, node, .Import, path_name, NodeExtra {}) is .Some(index) {
+                    ctx.push_scope(index)
+                    ctx.pending(tree, node, path_name, .Imports)
+                }
+                .Skip
+            },
+            "call_expression" | "modifier_invocation" | "new_expression" => {
+                let .Some(first) = tree.named_child(node, 0) else { return .Children }
+                let target = tree.field(node, "function") ?? tree.field(node, "name") ?? tree.field(node, "type") ?? first
+                if tree.kind(target) != "new_expression" {
+                    let ref_kind: bloodcodegraph.model.ReferenceKind =
+                        if kind == "new_expression" { .Instantiates } else { .Calls }
+                    ctx.pending(tree, node, tree.text(target), ref_kind)
+                }
+                .Children
+            },
+            "function_definition" | "constructor_definition" | "fallback_receive_definition" => {
+                let name = if tree.field(node, "name") is .Some(part) { tree.text(part) }
+                    else if kind == "constructor_definition" { "constructor" }
+                    else if tree.text(node).starts_with("receive") { "receive" }
+                    else { "fallback" }
+                let owner = ctx.result.nodes[ctx.owner()].kind
+                let symbol: bloodcodegraph.model.NodeKind =
+                    if owner == .Class || owner == .Interface { .Method } else { .Function }
+                let .Some(index) = ctx.create_node(tree, node, symbol, name, NodeExtra {}) else { return .Skip }
+                ctx.push_scope(index)
+                // Modifier invocations and base constructors precede the body.
+                .Children
+            },
+            _ => solidity_declaration(mut ctx, tree, node, kind)
+        }
+    }
+}
+
+priv fn solidity_declaration(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node, kind: str) -> Visit needs { bloodcodegraph.syntax.TreeSitter } {
+    let symbol: bloodcodegraph.model.NodeKind = match kind {
+        "contract_declaration" | "library_declaration" => .Class,
+        "interface_declaration" => .Interface,
+        "struct_declaration" => .Struct,
+        "event_definition" => .Field,
+        "modifier_definition" => .Method,
+        _ => return .Children
+    }
+    let .Some(part) = tree.field(node, "name") else { return .Skip }
+    let extra = NodeExtra {}
+    if symbol == .Field {
+        let signature = ""
+        let count: u64 = 0
+        for c in tree.text(node).trim().chars() {
+            if count == 200 { break }
+            std.text.push_scalar(mut signature, c)
+            count += 1
+        }
+        extra.signature = .Some(signature)
+    }
+    let .Some(index) = ctx.create_node(tree, node, symbol, tree.text(part), extra) else { return .Skip }
+    if symbol == .Field || symbol == .Struct { return .Skip }
+    ctx.push_scope(index)
+    if symbol == .Class || symbol == .Interface {
+        for i in 0..tree.named_child_count(node) {
+            if tree.named_child(node, i) is .Some(child) && tree.kind(child) == "inheritance_specifier" &&
+                tree.field(child, "ancestor") is .Some(base) {
+                ctx.pending(tree, base, tree.text(base), .Extends)
+            }
+        }
+    }
+    .Only("body")
+}

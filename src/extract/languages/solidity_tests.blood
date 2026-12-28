@@ -1,0 +1,89 @@
+namespace bloodcodegraph.extract
+
+priv fn solidity_sample(source: str, owners: Vec<u64>) -> bloodcodegraph.model.ExtractionResult
+    needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    let r = extract_solidity("vault.sol", source)
+    let again = extract_solidity("vault.sol", source)
+    r.duration_ms = 0
+    again.duration_ms = 0
+    assert std.json.encode(r) == std.json.encode(again)
+    assert r.errors.is_empty() && r.nodes.len() == owners.len() + 1
+    assert r.nodes[0].kind == .File && r.edges.len() == owners.len()
+    for i in 0..owners.len() {
+        let n = r.nodes[i + 1]
+        let parent = r.nodes[owners[i]]
+        assert n.language == .Solidity && n.is_exported == .Some(false)
+        assert n.qualified_name == "${parent.qualified_name}::${n.name}"
+        assert r.edges[i].kind == .Contains && r.edges[i].source == parent.id && r.edges[i].target == n.id
+    }
+    r
+}
+
+test "Solidity scopes events and structs without emitting members, locals or fake declarations" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = solidity_sample("// contract Fake {}\ncontract Vault {\n struct Entry { uint amount; }\n event Changed(uint amount);\n modifier guarded() { uint local = 1; _; }\n string text = 'event Fake(uint x);';\n}\ninterface IVault { event Changed(uint amount); }\nlibrary Helpers { struct Entry { uint value; } }", [0,1,1,1,0,5,0,7])
+        assert r.nodes[1].kind == .Class && r.nodes[1].name == "Vault"
+        assert r.nodes[1].start_line == 2 && r.nodes[1].end_line == 7 && r.nodes[1].end_column == 1
+        assert r.nodes[2].kind == .Struct && r.nodes[2].name == "Entry"
+        assert r.nodes[3].kind == .Field && r.nodes[3].name == "Changed"
+        assert r.nodes[3].signature == .Some("event Changed(uint amount);")
+        assert r.nodes[3].start_line == 4 && r.nodes[3].start_column == 1 && r.nodes[3].end_column == 28
+        assert r.nodes[4].kind == .Method && r.nodes[4].name == "guarded"
+        assert r.nodes[5].kind == .Interface && r.nodes[5].name == "IVault"
+        assert r.nodes[6].kind == .Field && r.nodes[6].name == "Changed"
+        assert r.nodes[7].kind == .Class && r.nodes[7].name == "Helpers"
+        assert r.nodes[8].kind == .Struct && r.nodes[8].name == "Entry"
+        assert r.unresolved_references.is_empty()
+    }
+}
+
+test "Solidity selective imports retain a single path and overloaded methods own distinct calls" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = solidity_sample("import {Tools as T, Base} from './lib.sol';\ncontract C is Base, I {\n function run(uint x) public { T.work(x); }\n function run() public { run(1); }\n}\nfunction free() pure { /* fake(); */ }", [0,0,2,2,0])
+        assert r.nodes[1].kind == .Import && r.nodes[1].name == "./lib.sol"
+        assert r.nodes[2].name == "C" && r.nodes[2].kind == .Class
+        assert r.nodes[3].kind == .Method && r.nodes[3].qualified_name == "vault.sol::C::run"
+        assert r.nodes[4].kind == .Method && r.nodes[4].qualified_name == r.nodes[3].qualified_name
+        assert r.nodes[3].id != r.nodes[4].id && r.nodes[3].start_line == 3 && r.nodes[4].start_line == 4
+        assert r.nodes[5].kind == .Function && r.nodes[5].name == "free"
+        assert r.unresolved_references.len() == 5
+        expect_ref(r, 1, .Imports, "./lib.sol", 1, 0)
+        expect_ref(r, 2, .Extends, "Base", 2, 14)
+        expect_ref(r, 2, .Extends, "I", 2, 20)
+        expect_ref(r, 3, .Calls, "T.work", 3, 31)
+        expect_ref(r, 4, .Calls, "run", 4, 25)
+    }
+}
+
+test "Solidity constructor arguments, modifiers and nested calls follow their callable scopes" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = solidity_sample("contract C is Base {\n modifier guard() { check(); _; }\n constructor() Base(seed()) { init(); }\n function go() public guard { token.send(amount()); new Child(); }\n receive() external payable { pay(); }\n fallback() external { string memory s = 'fake()'; }\n}", [0,1,1,1,1,1])
+        assert r.nodes[3].name == "constructor" && r.nodes[3].kind == .Method
+        assert r.nodes[5].name == "receive" && r.nodes[6].name == "fallback"
+        expect_ref(r, 1, .Extends, "Base", 1, 14)
+        expect_ref(r, 2, .Calls, "check", 2, 20)
+        expect_ref(r, 3, .Calls, "Base", 3, 15)
+        expect_ref(r, 3, .Calls, "seed", 3, 20)
+        expect_ref(r, 3, .Calls, "init", 3, 30)
+        expect_ref(r, 4, .Calls, "guard", 4, 22)
+        expect_ref(r, 4, .Calls, "token.send", 4, 30)
+        expect_ref(r, 4, .Calls, "amount", 4, 41)
+        expect_ref(r, 4, .Instantiates, "Child", 4, 52)
+        expect_ref(r, 5, .Calls, "pay", 5, 30)
+        assert r.unresolved_references.len() == 10
+    }
+}
+
+test "Solidity caps event signatures at 200 Unicode scalars and keeps empty files" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        for source in ["", "// struct Fake {}"] {
+            let empty = solidity_sample(source, [])
+            assert empty.nodes[0].language == .Solidity && empty.unresolved_references.is_empty()
+        }
+        let prefix = "event E(/*${std.text.repeat("列", 190)}"
+        let r = solidity_sample("interface I { $prefix */ uint x); function get() external; }", [0,1,1])
+        assert r.nodes[2].kind == .Field && r.nodes[2].signature == .Some(prefix)
+        assert r.nodes[3].kind == .Method && r.nodes[3].name == "get"
+        assert r.unresolved_references.is_empty()
+    }
+}
