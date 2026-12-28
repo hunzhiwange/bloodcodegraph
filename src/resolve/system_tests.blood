@@ -146,3 +146,23 @@ test "C++ dependency keeps the header and resolves the call in its matching sour
         assert (ctx.get_node_by_id(hit.target_node_id)? ?? fail std.sys.io(.Invalid, "missing node")).file_path == "src/net/api.cpp"
     }
 }
+
+test "system imports distinguish languages and refresh with the source snapshot" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let ctx = ResolutionContext.with_limit(root, bloodcodegraph.db.open_graph(root, "")?, 2)
+        defer ctx.close()
+        let index = ScriptIndex.new(load_module_maps(mut ctx)?)
+        std.sys.write_text("$root/main.rs", "use crate::api::{run};")?
+        let call = system_call("main.rs", "run", .Rust)
+        assert index.resolve_import(mut ctx, system_call("main.rs", "run", .C))?.binding is .None
+        assert index.resolve_import(mut ctx, call)?.binding is .Some(_)
+        std.sys.write_text("$root/main.rs", "use crate::api::{stop};")?
+        assert index.resolve_import(mut ctx, call)?.binding is .Some(_)
+        ctx.clear_caches()
+        assert index.resolve_import(mut ctx, call)?.binding is .None
+        assert index.resolve_import(mut ctx, system_call("main.rs", "stop", .Rust))?.binding is .Some(_)
+    }
+}

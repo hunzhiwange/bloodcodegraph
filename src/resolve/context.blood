@@ -6,6 +6,9 @@ pub linear struct ResolutionContext {
     priv manifest: Option<Vec<str>> = .None
     priv root: str
     priv db: bloodcodegraph.db.Connection
+    priv rust_impls: LruCache<Vec<RustImpl>>
+    priv rust_calls: RustCalls = RustCalls {}
+    priv system_bindings: LruCache<Vec<ImportMapping>>
     priv contents: LruCache<Option<str>>
     priv exists: LruCache<bool>
     priv files: LruCache<Vec<bloodcodegraph.model.Node>>
@@ -26,7 +29,9 @@ pub fn ResolutionContext.with_limit(root: str, move db: bloodcodegraph.db.Connec
 }
 
 priv fn make_context(root: str, move db: bloodcodegraph.db.Connection, limit: u64, content_limit: u64) -> ResolutionContext {
-    ResolutionContext { root: root.clone(), db: move db, contents: LruCache.new(content_limit),
+    ResolutionContext { root: root.clone(), db: move db,
+        rust_impls: LruCache.new(limit), system_bindings: LruCache.new(std.num.min(64, content_limit)),
+        contents: LruCache.new(content_limit),
         exists: LruCache.new(limit), files: LruCache.new(limit), names: LruCache.new(limit),
         lower: LruCache.new(limit), qualified: LruCache.new(limit) }
 }
@@ -41,6 +46,9 @@ pub fn ResolutionContext.close(move ctx: ResolutionContext) needs { bloodcodegra
 }
 
 pub fn ResolutionContext.clear_caches(mut ctx: ResolutionContext) {
+    ctx.rust_impls.clear()
+    ctx.rust_calls = RustCalls {}
+    ctx.system_bindings.clear()
     ctx.contents.clear()
     ctx.exists.clear()
     ctx.files.clear()

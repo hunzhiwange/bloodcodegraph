@@ -32,11 +32,14 @@ priv fn relation_optional(value: Option<str>) -> SqlValue {
     .Null
 }
 
+// Probe by caller. Popular targets can have tens of thousands of incoming
+// references, and scanning those for each insert makes queue writes quadratic.
 // Match all nullable identity fields with IS. Keep the same call at different sites.
 priv const EDGE_INSERT: str = r#"
     INSERT INTO edges(source,target,kind,metadata,line,col,provenance)
     SELECT ?1,?2,?3,?4,?5,?6,?7
-    WHERE NOT EXISTS (SELECT 1 FROM edges WHERE source=?1 AND target=?2 AND kind=?3
+    WHERE NOT EXISTS (SELECT 1 FROM edges INDEXED BY idx_edges_source_kind
+        WHERE source=?1 AND target=?2 AND kind=?3
         AND metadata IS ?4 AND line IS ?5 AND col IS ?6 AND provenance IS ?7)
 "#
 

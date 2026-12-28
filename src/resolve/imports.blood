@@ -64,13 +64,23 @@ priv fn import_reason(reason: ScriptReason) -> ImportReason {
     }
 }
 
+// Queue rows are grouped by source. Cache empty import lists too.
+priv fn ResolutionContext.system_bindings_for(mut ctx: ResolutionContext, path: str, lang: bloodcodegraph.model.Language)
+    -> Vec<ImportMapping> needs { std.sys.Fs, bloodcodegraph.syntax.TreeSitter } {
+    let key = "${lang.key()}:$path"
+    if move ctx.system_bindings.get(key) is .Some(hit) { return move hit }
+    let bindings = system_imports(ctx.read_file(path) ?? "", lang)
+    ctx.system_bindings.set(key, bindings.clone())
+    move bindings
+}
+
 priv fn ModuleMaps.system_import(maps: ModuleMaps, mut ctx: ResolutionContext, r: UnresolvedRef)
     -> ImportResolution needs { std.sys.Fs, bloodcodegraph.syntax.TreeSitter, bloodcodegraph.db.Sqlite }
     fails { bloodcodegraph.db.SqlError } {
     let name = r.reference_name
     let header = r.language == .C || r.language == .Cpp
     let dirs: Vec<str> = if header { maps.include_dirs(mut ctx) } else { [] }
-    let imports = system_imports(ctx.read_file(r.file_path) ?? "", r.language)
+    let imports = ctx.system_bindings_for(r.file_path, r.language)
     let result = ImportResolution {}
     let declaration = r.reference_kind == .Imports
     for b in imports {

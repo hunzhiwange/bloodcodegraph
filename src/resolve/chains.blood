@@ -6,9 +6,6 @@ priv fn chain_type(raw: str) -> str {
     parts[parts.len() - 1].trim()
 }
 
-// The extractor flattens Rust impl functions into file-level functions.
-// Recover the actual impl from the declaration position, even for two impls
-// in one file. A filename is never receiver evidence.
 priv fn chain_path(tree: bloodcodegraph.syntax.Tree, line: u64, column: u64)
     -> Vec<bloodcodegraph.syntax.Node> needs { bloodcodegraph.syntax.TreeSitter } {
     let node = tree.root()
@@ -32,20 +29,51 @@ priv fn chain_path(tree: bloodcodegraph.syntax.Tree, line: u64, column: u64)
     move path
 }
 
+// The extractor flattens Rust impl functions into file-level functions.
+// Recover the actual impl from the declaration position, even for two impls
+// in one file. A filename is never receiver evidence.
+priv struct RustImpl {
+    priv span: bloodcodegraph.syntax.NodeRange
+    priv owner: str
+}
+
+priv fn rust_impl_ranges(source: str) -> Vec<RustImpl> needs { bloodcodegraph.syntax.TreeSitter } {
+    let parser = bloodcodegraph.syntax.new_parser() ?? return []
+    defer parser.close()
+    let tree = parser.parse("rust", source, 0) ?? return []
+    defer tree.close()
+    let ranges: Vec<RustImpl> = []
+    let stack: Vec<bloodcodegraph.syntax.Node> = [tree.root()]
+    while !stack.is_empty() {
+        let node = stack.pop() ?? break
+        if tree.kind(node) == "impl_item" {
+            let owner = if tree.field(node, "type") is .Some(ty) { chain_type(tree.text(ty)) } else { "" }
+            ranges.push(RustImpl { span: tree.range(node), owner: move owner })
+        }
+        for i in 0..tree.named_child_count(node) {
+            if tree.named_child(node, i) is .Some(child) { stack.push(child) }
+        }
+    }
+    move ranges
+}
+
 priv fn chain_owner(n: bloodcodegraph.model.Node, mut ctx: ResolutionContext) -> str
     needs { std.sys.Fs, bloodcodegraph.syntax.TreeSitter } {
     if n.language == .Rust && n.kind == .Function {
-        let source = ctx.read_file(n.file_path) ?? return ""
-        let parser = bloodcodegraph.syntax.new_parser() ?? return ""
-        defer parser.close()
-        let tree = parser.parse("rust", source, 0) ?? return ""
-        defer tree.close()
+        if !ctx.rust_impls.has(n.file_path) {
+            let source = ctx.read_file(n.file_path) ?? ""
+            ctx.rust_impls.set(n.file_path, rust_impl_ranges(source))
+        }
         let owner = ""
-        for part in chain_path(tree, n.start_line, n.start_column) {
-            if tree.kind(part) == "impl_item" {
-                let ty = tree.field(part, "type") ?? return ""
-                owner = chain_type(tree.text(ty))
-            }
+        // Parents precede their children, so the innermost containing impl wins.
+        for item in ctx.rust_impls.get(n.file_path) ?? [] {
+            let span = item.span
+            let start = span.start_row.to_u64() + 1
+            let end = span.end_row.to_u64() + 1
+            if n.start_line < start || n.start_line > end { continue }
+            if n.start_line == start && n.start_column < span.start_column.to_u64() { continue }
+            if n.start_line == end && n.start_column >= span.end_column.to_u64() { continue }
+            owner = item.owner.clone()
         }
         return move owner
     }
@@ -324,11 +352,63 @@ priv fn java_local_type(tree: bloodcodegraph.syntax.Tree, path: Vec<bloodcodegra
 }
 
 // The reference stores the callee without its final argument list.
+// Keep calls from the current
+// source file separate from impl lookups across candidate files.
+priv struct RustCall {
+    priv callee: str
+    priv args: Vec<str>
+}
+
+priv struct RustCalls {
+    priv file: Option<str> = .None
+    priv sites: Map<str, Vec<RustCall>> = Map.new()
+}
+
+priv fn rust_calls(file: str, source: str) -> RustCalls needs { bloodcodegraph.syntax.TreeSitter } {
+    let calls = RustCalls { file: .Some(file.clone()) }
+    let parser = bloodcodegraph.syntax.new_parser() ?? return calls
+    defer parser.close()
+    let tree = parser.parse("rust", source, 0) ?? return calls
+    defer tree.close()
+    let stack: Vec<bloodcodegraph.syntax.Node> = [tree.root()]
+    while !stack.is_empty() {
+        let node = stack.pop() ?? break
+        for i in 0..tree.named_child_count(node) {
+            if tree.named_child(node, i) is .Some(child) { stack.push(child) }
+        }
+        let arguments = tree.field(node, "arguments") ?? continue
+        let callee = tree.field(node, "name") ?? tree.field(node, "function") ?? continue
+        let span = tree.range(node)
+        let key = "${span.start_row.to_u64() + 1}:${span.start_column}"
+        let args: Vec<str> = []
+        for i in 0..tree.named_child_count(arguments) {
+            let arg = tree.named_child(arguments, i) ?? continue
+            if !tree.kind(arg).ends_with("comment") { args.push(chain_literal(tree.text(arg))) }
+        }
+        let sites = calls.sites.remove(key) ?? []
+        sites.push(RustCall { callee: tree.text(callee), args: move args })
+        calls.sites.insert(key.clone(), move sites)
+    }
+    move calls
+}
+
 priv fn chain_site(r: UnresolvedRef, mut ctx: ResolutionContext) -> ChainSite
     needs { std.sys.Fs, bloodcodegraph.syntax.TreeSitter } {
     if r.reference_kind != .Calls { return ChainSite {} }
+    if r.language == .Rust {
+        if ctx.rust_calls.file != .Some(r.file_path.clone()) {
+            let source = ctx.read_file(r.file_path) ?? ""
+            ctx.rust_calls = rust_calls(r.file_path, source)
+        }
+        let sites = ctx.rust_calls.sites.get("${r.line}:${r.column}") ?? return ChainSite {}
+        for site in sites {
+            if !r.reference_name.ends_with(site.callee) { continue }
+            return ChainSite { args: .Some(site.args.clone()) }
+        }
+        return ChainSite {}
+    }
     let key = match r.language {
-        .Java => "java", .Cpp => "cpp", .Rust => "rust", _ => return ChainSite {}
+        .Java => "java", .Cpp => "cpp", _ => return ChainSite {}
     }
     let source = ctx.read_file(r.file_path) ?? return ChainSite {}
     let parser = bloodcodegraph.syntax.new_parser() ?? return ChainSite {}
