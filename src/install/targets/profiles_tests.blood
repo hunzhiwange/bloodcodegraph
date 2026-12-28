@@ -1,0 +1,167 @@
+namespace bloodcodegraph.install
+
+test "Hermes repairs missing cli membership with PyYAML indentation and preserves siblings" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = hermes_target(.Global, tmp.path(), tmp.path())
+        let p = "${tmp.path()}/config.yaml"
+        let prefix = "# keep\nmcp_servers:\n  rustcodegraph:\n    command: rustcodegraph\n"
+        let cli = "model: custom\nplatform_toolsets:\n  cli: # keep\n  - hermes-cli\n  - browser\n"
+        let other = "  discord:\n  - mcp-bloodcodegraph\n"
+        atomic_write_config(p, "$prefix  bloodcodegraph:\n    command: old\n$cli$other")?
+        assert t.detect()?.already_configured
+        assert t.install(InstallOptions {})?.files[0].action == .Updated
+        let body = std.sys.Fs.read_text(p)?
+        assert body.starts_with("$prefix  bloodcodegraph:\n    command: bloodcodegraph\n")
+        assert body.contains("    args:\n      - serve\n      - --mcp\n    timeout: 120\n    connect_timeout: 60\n    enabled: true\n")
+        assert body.ends_with("$cli  - mcp-bloodcodegraph\n$other")
+        assert t.install(InstallOptions {})?.files[0].action == .Unchanged
+        assert std.sys.Fs.read_text(p)? == body
+        assert t.uninstall()?.files[0].action == .Removed
+        assert std.sys.Fs.read_text(p)? == "$prefix$cli$other"
+        assert t.uninstall()?.files[0].action == .NotFound
+    }
+}
+
+test "dsh checks all profiles before creating a patch and removes only direct clients" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = dsh_target(.Global, tmp.path(), tmp.path(), "~/override")
+        let dir = "${tmp.path()}/override"
+        let root = "$dir/cordis.patch.yml"
+        let a = "$dir/profiles/a/cordis.patch.yml"
+        let b = "$dir/profiles/b/cordis.patch.yml"
+        let row = "    - name: '@deepseek-ai/dsh-mcp-client'\n      config: {serverName: bloodcodegraph, command: custom}\n"
+        let keep = "    - name: other\n      config: {serverName: other}\n"
+        assert !t.detect()?.installed
+        atomic_write_config(a, "# keep\n- insert:\n$row$keep")?
+        atomic_write_config(b, "- insert:\n$row$row")?
+        std.sys.Fs.make_dir_all("$dir/profiles/missing")?
+        assert t.detect()?.already_configured
+        assert t.install(InstallOptions {})?.files[0].action == .Unchanged
+        assert !std.sys.Fs.exists(root)?
+        atomic_write_config(root, "- insert:\n$row")?
+        assert t.uninstall()?.files.len() == 3
+        assert std.sys.Fs.read_text(root)? == "[]\n"
+        assert std.sys.Fs.read_text(a)? == "# keep\n- insert:\n$keep"
+        assert std.sys.Fs.read_text(b)? == "[]\n"
+        assert !t.detect()?.already_configured
+        assert t.uninstall()?.files.len() == 1
+    }
+}
+
+test "global profiles create the printed config and refuse local writes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        for t in [hermes_target(.Local, root, ""), dsh_target(.Local, root, root, "")] {
+            assert t.describe_paths().is_empty()
+            assert !t.detect()?.installed
+            assert t.install(InstallOptions {})?.files.is_empty()
+            assert t.uninstall()?.files.is_empty()
+            assert t.print_config().contains("--location=global")
+        }
+        for t in [hermes_target(.Global, root, ""), dsh_target(.Global, root, root, "")] {
+            let p = t.describe_paths()[0].clone()
+            assert !t.detect()?.installed
+            assert t.uninstall()?.files[0].action == .NotFound
+            assert t.install(InstallOptions {})?.files[0].action == .Created
+            let text = std.sys.Fs.read_text(p)?
+            assert t.print_config() == "# Add to $p\n\n$text"
+            assert t.detect()?.already_configured
+            assert t.install(InstallOptions {})?.files[0].action == .Unchanged
+            assert std.sys.Fs.read_text(p)? == text
+            assert t.uninstall()?.files[0].action == .Removed
+            assert !t.detect()?.already_configured
+        }
+    }
+}
+
+test "dsh inserts one client and round trips CRLF, empty lists and unrelated patches" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = dsh_target(.Global, tmp.path(), tmp.path(), "")
+        let p = t.describe_paths()[0].clone()
+        for old in ["# keep\r\n- remove: unrelated\r\n", "# keep\n[]\n",
+            "# serverName: bloodcodegraph\n- remove: other\n  serverName: bloodcodegraph-extra\n"] {
+            atomic_write_config(p, old)?
+            assert t.install(InstallOptions {})?.files[0].action == .Updated
+            let body = std.sys.Fs.read_text(p)?
+            assert body.split("id: mcp-bloodcodegraph").len() == 2
+            assert body.contains("transport: stdio") && body.contains("command: bloodcodegraph")
+            if old.contains("\r") { assert !body.replace("\r\n", "").contains("\n") }
+            assert t.install(InstallOptions {})?.files[0].action == .Unchanged
+            assert std.sys.Fs.read_text(p)? == body
+            assert t.uninstall()?.files[0].action == .Removed
+            assert std.sys.Fs.read_text(p)? == old
+        }
+    }
+}
+
+test "unsupported YAML and nested dsh names are never rewritten" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let h = hermes_target(.Global, tmp.path(), "")
+        let d = dsh_target(.Global, tmp.path(), tmp.path(), "")
+        let p = h.describe_paths()[0].clone()
+        for bad in ["bad yaml", "model: [broken", "mcp_servers: []\n", "platform_toolsets:\n  cli: invalid\n",
+            "mcp_servers:\n  bloodcodegraph:\nmcp_servers:\n"] {
+            atomic_write_config(p, bad)?
+            assert (try h.install(InstallOptions {})).is_err()
+            assert (try h.uninstall()).is_err()
+            assert std.sys.Fs.read_text(p)? == bad
+        }
+        let patch = d.describe_paths()[0].clone()
+        for bad in ["- insert: [broken", "mapping: value\n", "[]\n- remove: x\n", "- remove: x\nbroken\n"] {
+            atomic_write_config(patch, bad)?
+            assert d.install(InstallOptions {})?.files.is_empty()
+            assert d.uninstall()?.files[0].action == .NotFound
+            assert std.sys.Fs.read_text(patch)? == bad
+        }
+        let group = "- insert:\n    - name: group\n      config:\n        name: '@deepseek-ai/dsh-mcp-client'\n        serverName: bloodcodegraph\n"
+        atomic_write_config(patch, group)?
+        assert d.uninstall()?.files[0].action == .NotFound
+        assert std.sys.Fs.read_text(patch)? == group
+    }
+}
+
+test "Hermes inserts missing server without duplicating an existing CLI entry" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let h = hermes_target(.Global, tmp.path(), "")
+        let p = h.describe_paths()[0].clone()
+        let before = "mcp_servers:\n    other:\n        command: other\n# keep\nplatform_toolsets:\n  cli:\n    - hermes-cli\n    - mcp-bloodcodegraph\n  discord:\n    - hermes-discord\n"
+        atomic_write_config(p, before)?
+        assert !h.detect()?.already_configured
+        assert h.install(InstallOptions {})?.files[0].action == .Updated
+        let body = std.sys.Fs.read_text(p)?
+        assert body.contains("    bloodcodegraph:\n      command: bloodcodegraph\n")
+        assert body.split("- mcp-bloodcodegraph").len() == 2
+        assert h.install(InstallOptions {})?.files[0].action == .Unchanged
+        assert std.sys.Fs.read_text(p)? == body
+        assert h.uninstall()?.files[0].action == .Removed
+        assert std.sys.Fs.read_text(p)? == before.replace("    - mcp-bloodcodegraph\n", "")
+    }
+}
+
+test "quoted Hermes keys and tool names are recognized without duplicate insertion" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let h = hermes_target(.Global, tmp.path(), "")
+        let p = h.describe_paths()[0].clone()
+        let raw = "'mcp_servers':\n  'bloodcodegraph':\n    command: custom\nplatform_toolsets:\n  cli:\n    - 'mcp-bloodcodegraph'\n"
+        atomic_write_config(p, raw)?
+        assert h.detect()?.already_configured
+        assert h.install(InstallOptions {})?.files[0].action == .Unchanged
+        assert std.sys.Fs.read_text(p)? == raw
+        assert h.uninstall()?.files[0].action == .Removed
+        assert std.sys.Fs.read_text(p)? == "'mcp_servers':\nplatform_toolsets:\n  cli:\n"
+    }
+}

@@ -1,0 +1,406 @@
+namespace bloodcodegraph.install
+
+// The registry supplies HERMES_HOME / DSH_HOME, keeping all I/O under the selected home.
+pub struct ProfileTarget {
+    pub id: TargetId
+    pub loc: Location
+    pub dir: str
+}
+
+pub fn hermes_target(loc: Location, home: str, hermes_home: str) -> ProfileTarget {
+    let dir = if hermes_home.is_empty() { std.path.join(home, ".hermes") } else { hermes_home.clone() }
+    ProfileTarget { id: .Hermes, loc, dir }
+}
+
+pub fn dsh_target(loc: Location, home: str, cwd: str, dsh_home: str) -> ProfileTarget {
+    let path = dsh_home.trim()
+    let dir = if path.is_empty() { std.path.join(home, ".dsh") }
+        else if path == "~" { home.clone() }
+        else if path.starts_with("~/") || path.starts_with("~\\") {
+            let i: u64 = 2
+            while i < path.len() && (path.byte(i) == '/' || path.byte(i) == '\\') { i += 1 }
+            std.path.join(home, path[i..path.len()].clone())
+        } else if std.path.is_abs_in(std.path.host_flavor(), path) { path.clone() }
+        else { std.path.join(cwd, path) }
+    ProfileTarget { id: .Dsh, loc, dir }
+}
+
+priv const PATCH: str = "cordis.patch.yml"
+priv const CLIENT: str = r#"- insert:
+    - id: mcp-bloodcodegraph
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: bloodcodegraph
+        transport: stdio
+        command: bloodcodegraph
+        args:
+          - serve
+          - --mcp"#
+
+priv fn hermes_server(pad: str) -> str {
+    "${pad}bloodcodegraph:\n$pad  command: bloodcodegraph\n$pad  args:\n$pad    - serve\n$pad    - --mcp\n$pad  timeout: 120\n$pad  connect_timeout: 60\n$pad  enabled: true"
+}
+
+priv fn hermes_cli(pad: str) -> str {
+    "${pad}cli:\n$pad  - hermes-cli\n$pad  - mcp-bloodcodegraph"
+}
+
+pub fn ProfileTarget.describe_paths(t: ProfileTarget) -> Vec<str> {
+    if t.loc == .Local { return [] }
+    [std.path.join(t.dir, if t.id == .Hermes { "config.yaml" } else { PATCH })]
+}
+
+pub fn ProfileTarget.print_config(t: ProfileTarget) -> str {
+    if t.loc == .Local {
+        if t.id == .Dsh { return "# Use --location=global.\n" }
+        return r#"# Hermes Agent uses $HERMES_HOME/config.yaml; use --location=global.
+"#
+    }
+    let path = t.describe_paths()[0].clone()
+    if t.id == .Dsh { return "# Add to $path\n\n$CLIENT\n" }
+    let server = hermes_server("  ")
+    let cli = hermes_cli("  ")
+    "# Add to $path\n\nmcp_servers:\n$server\n\nplatform_toolsets:\n$cli\n"
+}
+
+priv fn padding(line: str) -> str {
+    let i: u64 = 0
+    while i < line.len() && line.byte(i) == ' ' { i += 1 }
+    line[0..i].clone()
+}
+
+priv fn yaml_code(line: str) -> str {
+    let stop = if line.starts_with("#") { 0u64 } else { line.find(" #") ?? line.len() }
+    line[0..stop].trim()
+}
+
+// This editor handles block YAML with single-line values. Do not append
+// into an unfinished flow collection or a multiline quoted scalar.
+priv fn complete_value(code: str) -> bool {
+    let colon = code.find(":") ?? return true
+    let tail = code[colon + 1..code.len()].trim()
+    if tail.starts_with("[") { return tail.ends_with("]") }
+    if tail.starts_with("{") { return tail.ends_with("}") }
+    if tail.starts_with("'") { return tail.len() > 1 && tail.ends_with("'") }
+    if tail.starts_with("\"") { return tail.len() > 1 && tail.ends_with("\"") }
+    true
+}
+
+priv fn hermes_tool(code: str) -> bool {
+    code.starts_with("- ") && scalar_is(code[2..code.len()], "mcp-bloodcodegraph")
+}
+
+priv fn yaml_join(lines: Vec<str>, raw: str) -> str {
+    let eol = if raw.contains("\r\n") { "\r\n" } else { "\n" }
+    let text = std.text.join(lines, "\n")
+    "$text\n".replace("\n", eol)
+}
+
+// Index only the two owned paths. PyYAML can align a sequence with its key.
+priv struct HermesBlock {
+    parent: bool = false
+    pad: str = "  "
+    end: u64 = 0
+    start: Option<u64> = .None
+    stop: u64 = 0
+    item_pad: Option<str> = .None
+    tool: bool = false
+}
+
+priv fn hermes_block(lines: Vec<str>, parent: str, key: str) -> HermesBlock fails { std.sys.IoError } {
+    let b = HermesBlock {}
+    let active = false
+    let child = false
+    let list = key == "cli"
+    for i in 0..lines.len() {
+        let code = yaml_code(lines[i])
+        if code.is_empty() || code == "---" && i == 0 { continue }
+        if !complete_value(code) { fail std.sys.io(.Invalid, parent) }
+        let pad = padding(lines[i])
+        if lines[i].byte(pad.len()) == '\t' { fail std.sys.io(.Invalid, parent) }
+        if pad.is_empty() {
+            if !code.contains(":") || code.starts_with("- ") { fail std.sys.io(.Invalid, parent) }
+            active = scalar_is(code.split(":")[0], parent)
+            if active {
+                if b.parent || !field_is(code, parent, "") { fail std.sys.io(.Invalid, parent) }
+                b.parent = true
+                b.end = i + 1
+            }
+            child = false
+            continue
+        }
+        if !active { continue }
+        if b.end > 0 && padding(lines[b.end - 1]).is_empty() { b.pad = pad.clone() }
+        b.end = i + 1
+        if pad.len() < b.pad.len() { fail std.sys.io(.Invalid, parent) }
+        if pad == b.pad && !code.starts_with("- ") {
+            if !code.contains(":") { fail std.sys.io(.Invalid, parent) }
+            child = scalar_is(code.split(":")[0], key)
+            if child {
+                if b.start.is_some() || !field_is(code, key, "") { fail std.sys.io(.Invalid, key) }
+                b.start = .Some(i)
+                b.stop = i + 1
+            }
+        } else if child {
+            b.stop = i + 1
+            if list {
+                if !code.starts_with("- ") || (b.item_pad is .Some(old) && old != pad) {
+                    fail std.sys.io(.Invalid, key)
+                }
+                b.item_pad = .Some(pad.clone())
+                if hermes_tool(code) { b.tool = true }
+            }
+        }
+    }
+    b
+}
+
+priv fn edit_hermes(raw: str, removing: bool) -> str fails { std.sys.IoError } {
+    let lines = raw.lines()
+    let server = hermes_block(lines, "mcp_servers", SERVER_KEY)?
+    let cli = hermes_block(lines, "platform_toolsets", "cli")?
+    if !removing && server.start.is_some() && cli.tool { return raw.clone() }
+    if removing && server.start.is_none() && !cli.tool { return raw.clone() }
+    let out: Vec<str> = []
+    for i in 0..lines.len() {
+        if server.start is .Some(start) && i >= start && i < server.stop {
+            if i == start && !removing { out.push(hermes_server(server.pad)) }
+            if yaml_code(lines[i]).is_empty() { out.push(lines[i].clone()) }
+            continue
+        }
+        if removing && cli.start is .Some(start) && i > start && i < cli.stop &&
+            hermes_tool(yaml_code(lines[i])) { continue }
+        out.push(lines[i].clone())
+        if removing { continue }
+        if server.start.is_none() && i + 1 == server.end { out.push(hermes_server(server.pad)) }
+        if cli.start.is_none() && i + 1 == cli.end { out.push(hermes_cli(cli.pad)) }
+        if !cli.tool && i + 1 == cli.stop {
+            let pad = cli.item_pad.clone() ?? "${cli.pad}  "
+            out.push("$pad- mcp-bloodcodegraph")
+        }
+    }
+    if !removing && !server.parent {
+        if !out.is_empty() { out.push("") }
+        out.push("mcp_servers:")
+        out.push(hermes_server("  "))
+    }
+    if !removing && !cli.parent {
+        if !out.is_empty() { out.push("") }
+        out.push("platform_toolsets:")
+        out.push(hermes_cli("  "))
+    }
+    yaml_join(out, raw)
+}
+
+priv fn scalar_is(value: str, expected: str) -> bool {
+    let s = value.trim()
+    s == expected || s == "'$expected'" || s == "\"$expected\""
+}
+
+priv fn field_is(code: str, key: str, value: str) -> bool {
+    let colon = code.find(":") ?? return false
+    scalar_is(code[0..colon], key) && scalar_is(code[colon + 1..code.len()], value)
+}
+
+priv fn dsh_server(line: str) -> bool {
+    let code = yaml_code(line)
+    if !code.contains("serverName") { return false }
+    if field_is(code, "serverName", SERVER_KEY) { return true }
+    let open = code.find("{") ?? return false
+    let close = code.find_from("}", open + 1) ?? return false
+    for pair in code[open + 1..close].clone().split(",") {
+        if field_is(pair, "serverName", SERVER_KEY) { return true }
+    }
+    false
+}
+
+priv fn dsh_configured(raw: str) -> bool {
+    for line in raw.lines() {
+        if dsh_server(line) { return true }
+    }
+    false
+}
+
+priv fn dsh_entry(lines: Vec<str>, start: u64, stop: u64) -> bool {
+    let code = yaml_code(lines[start])
+    let first = code[1..code.len()].trim()
+    let level = padding(lines[start]).len() + code.len() - first.len()
+    let client = "@deepseek-ai/dsh-mcp-client"
+    let named = field_is(first, "name", client)
+    let server = false
+    for i in start + 1..stop {
+        if padding(lines[i]).len() == level && field_is(yaml_code(lines[i]), "name", client) { named = true }
+        if dsh_server(lines[i]) { server = true }
+    }
+    named && server
+}
+
+priv fn dsh_trivia(line: str) -> bool {
+    let code = yaml_code(line)
+    code.is_empty() || code == "---"
+}
+
+// Edit one insert at a time. Nested lists (notably args) are part of the row.
+// A trailing property of the insert prevents deleting the entire operation.
+priv fn clean_insert(lines: Vec<str>, start: u64, stop: u64, mut out: Vec<str>) -> bool {
+    let head = yaml_code(lines[start])
+    let first = start + 1
+    while first < stop && dsh_trivia(lines[first]) { first += 1 }
+    if head[1..head.len()].trim() != "insert:" || first == stop || !yaml_code(lines[first]).starts_with("- ") {
+        return false
+    }
+    let level = padding(lines[first]).len()
+    let kept: Vec<str> = []
+    let removed = false
+    let sibling = false
+    let a = first
+    while a < stop {
+        if padding(lines[a]).len() != level || !yaml_code(lines[a]).starts_with("- ") {
+            if !sibling { return false }
+            for i in a..stop { kept.push(lines[i].clone()) }
+            break
+        }
+        let b = a + 1
+        while b < stop && (dsh_trivia(lines[b]) || padding(lines[b]).len() > level) { b += 1 }
+        let ours = dsh_entry(lines, a, b)
+        if ours { removed = true } else { sibling = true }
+        for i in a..b {
+            if !ours || dsh_trivia(lines[i]) { kept.push(lines[i].clone()) }
+        }
+        a = b
+    }
+    if !removed { return false }
+    if sibling { out.push(lines[start].clone()) }
+    else if !out.is_empty() && out[out.len() - 1].trim().is_empty() { let _ = try out.pop() }
+    for i in start + 1..first { out.push(lines[i].clone()) }
+    for line in kept { out.push(line.clone()) }
+    true
+}
+
+priv fn remove_dsh(raw: str) -> str {
+    let lines = raw.lines()
+    let out: Vec<str> = []
+    for line in lines {
+        if !complete_value(yaml_code(line)) { return raw.clone() }
+    }
+    let changed = false
+    let i: u64 = 0
+    while i < lines.len() {
+        if !lines[i].starts_with("- ") {
+            if !dsh_trivia(lines[i]) { return raw.clone() }
+            out.push(lines[i].clone())
+            i += 1
+            continue
+        }
+        let end = i + 1
+        while end < lines.len() && (dsh_trivia(lines[end]) || lines[end].starts_with(" ")) { end += 1 }
+        if clean_insert(lines, i, end, mut out) { changed = true }
+        else { for j in i..end { out.push(lines[j].clone()) } }
+        i = end
+    }
+    if !changed { return raw.clone() }
+    for line in out {
+        if !dsh_trivia(line) { return yaml_join(out, raw) }
+    }
+    out.push("[]")
+    yaml_join(out, raw)
+}
+
+priv fn append_dsh(raw: str) -> Option<str> {
+    let out: Vec<str> = []
+    let empty = false
+    let list = false
+    for line in raw.lines() {
+        if !dsh_trivia(line) {
+            if empty || !complete_value(yaml_code(line)) { return .None }
+            if yaml_code(line) == "[]" && !list {
+                empty = true
+                if (try line.find("#")) is .Ok(pos) { out.push(line[pos..line.len()].clone()) }
+                continue
+            }
+            if line.starts_with("- ") { list = true }
+            else if !list || !line.starts_with(" ") { return .None }
+        }
+        out.push(line.clone())
+    }
+    if list { out.push("") }
+    out.push(CLIENT.clone())
+    .Some(yaml_join(out, raw))
+}
+
+priv fn profile_paths(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let paths: Vec<str> = []
+    let base = std.path.join(dir, "profiles")
+    if !std.sys.Fs.exists(base)? || std.sys.Fs.stat(base)?.kind != .Dir { return paths }
+    for entry in std.sys.Fs.list(base)? {
+        let sub = std.path.join(base, entry.name)
+        if std.sys.Fs.stat(sub)?.kind != .Dir { continue }
+        let path = std.path.join(sub, PATCH)
+        if std.sys.Fs.exists(path)? && std.sys.Fs.stat(path)?.kind == .File { paths.push(move path) }
+    }
+    paths
+}
+
+priv fn has_dsh(dir: str, raw: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if dsh_configured(raw) { return true }
+    for path in profile_paths(dir)? {
+        if dsh_configured(read_config(path)? ?? "") { return true }
+    }
+    false
+}
+
+pub fn ProfileTarget.detect(t: ProfileTarget) -> DetectionResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    if t.loc == .Local { return DetectionResult {} }
+    let path = t.describe_paths()[0].clone()
+    let raw = read_config(path)? ?? ""
+    let configured = if t.id == .Dsh { has_dsh(t.dir, raw)? }
+        else { (try hermes_block(raw.lines(), "mcp_servers", SERVER_KEY)) is .Ok(b) && b.start.is_some() }
+    DetectionResult { installed: std.sys.Fs.exists(t.dir)?, already_configured: configured, config_path: .Some(move path) }
+}
+
+priv fn dsh_refused() -> WriteResult {
+    WriteResult { notes: .Some([r#"DeepSeek Harness uses $DSH_HOME; use --location=global."#]) }
+}
+
+pub fn ProfileTarget.install(t: ProfileTarget, opts: InstallOptions) -> WriteResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = opts
+    if t.loc == .Local {
+        if t.id == .Dsh { return dsh_refused() }
+        return WriteResult { notes: .Some([r#"Hermes Agent uses $HERMES_HOME/config.yaml; re-run with --location=global."#]) }
+    }
+    let path = t.describe_paths()[0].clone()
+    let before = read_config(path)?
+    let raw = before.clone() ?? ""
+    if t.id == .Hermes {
+        let file = save_change(path, before, edit_hermes(raw, false)?, false)?
+        return WriteResult { files: [file], notes: .Some(["Start a new Hermes session for MCP changes to take effect."]) }
+    }
+    if has_dsh(t.dir, raw)? { return WriteResult { files: [FileWrite { path, action: .Unchanged }] } }
+    let .Some(after) = append_dsh(raw) else {
+        return WriteResult { notes: .Some(["Patch is not a block-style YAML list; nothing changed. Add --print-config dsh manually."]) }
+    }
+    WriteResult { files: [save_change(path, before, after, false)?] }
+}
+
+priv fn remove_profile(path: str, hermes: bool) -> FileWrite needs { std.sys.Fs } fails { std.sys.IoError } {
+    let before = read_config(path)?
+    let .Some(raw) = before else { return FileWrite { path: path.clone(), action: .NotFound } }
+    let after = if hermes { edit_hermes(raw, true)? } else { remove_dsh(raw) }
+    save_change(path, before, after, true)?
+}
+
+pub fn ProfileTarget.uninstall(t: ProfileTarget) -> WriteResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    if t.loc == .Local {
+        if t.id == .Dsh { return dsh_refused() }
+        return WriteResult {}
+    }
+    let result = WriteResult {}
+    result.files.push(remove_profile(t.describe_paths()[0], t.id == .Hermes)?)
+    if t.id == .Dsh {
+        for path in profile_paths(t.dir)? {
+            let file = remove_profile(path, false)?
+            if file.action == .Removed { result.files.push(move file) }
+        }
+    }
+    result
+}
