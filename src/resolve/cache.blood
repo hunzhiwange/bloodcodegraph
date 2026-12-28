@@ -1,0 +1,76 @@
+namespace bloodcodegraph.resolve
+
+// Slots are reused on eviction. Both the index and the recency list stay
+// bounded even when every lookup supplies a different key.
+priv struct Slot<T> {
+    priv key: str
+    priv value: T
+    priv prev: u64
+    priv next: u64
+}
+
+priv const END: u64 = std.u64.MAX
+
+pub struct LruCache<T> {
+    priv limit: u64
+    priv index: Map<str, u64>
+    priv slots: Vec<Slot<T>>
+    priv oldest: u64
+    priv newest: u64
+}
+
+pub fn LruCache.new<T>(limit: u64) -> LruCache<T> {
+    assert limit > 0
+    LruCache { limit, index: Map.new(), slots: [], oldest: END, newest: END }
+}
+
+pub fn LruCache.size<T>(c: LruCache<T>) -> u64 { c.slots.len() }
+pub fn LruCache.has<T>(c: LruCache<T>, key: str) -> bool { c.index.contains(key) }
+
+priv fn LruCache.touch<T>(mut c: LruCache<T>, i: u64) {
+    if i == c.newest { return }
+    let prev = c.slots[i].prev
+    let next = c.slots[i].next
+    if prev != END { c.slots[prev].next = next }
+    if next != END { c.slots[next].prev = prev }
+    if c.oldest == i { c.oldest = next }
+    if c.oldest == END { c.oldest = i }
+    if c.newest != END { c.slots[c.newest].next = i }
+    c.slots[i].prev = c.newest
+    c.slots[i].next = END
+    c.newest = i
+}
+
+pub fn LruCache.get<T: std.Clone>(mut c: LruCache<T>, key: str) -> Option<T> {
+    let .Some(i) = c.index.get_cloned(key) else { return .None }
+    c.touch(i)
+    .Some(c.slots[i].value.clone())
+}
+
+pub fn LruCache.set<T>(mut c: LruCache<T>, key: str, move value: T) {
+    if c.index.get_cloned(key) is .Some(i) {
+        c.slots[i].value = move value
+        c.touch(i)
+        return
+    }
+    let i = if c.size() < c.limit {
+        let slot = c.size()
+        c.slots.push(Slot { key: key.clone(), value: move value, prev: END, next: END })
+        slot
+    } else {
+        let slot = c.oldest
+        let _ = c.index.remove(c.slots[slot].key)
+        c.slots[slot].key = key.clone()
+        c.slots[slot].value = move value
+        slot
+    }
+    c.index.insert(key.clone(), i)
+    c.touch(i)
+}
+
+pub fn LruCache.clear<T>(mut c: LruCache<T>) {
+    c.index.clear()
+    c.slots.clear()
+    c.oldest = END
+    c.newest = END
+}

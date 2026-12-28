@@ -1,0 +1,66 @@
+namespace bloodcodegraph.resolve
+
+// The extraction queue permits missing locations. Resolution requires both
+// path and language, supplied by the caller when loading a file's references.
+pub struct UnresolvedRef {
+    pub from_node_id: str
+    pub reference_name: str
+    pub reference_kind: bloodcodegraph.model.ReferenceKind
+    pub line: u64
+    pub column: u64
+    pub file_path: str
+    pub language: bloodcodegraph.model.Language
+    pub candidates: Option<Vec<str>> = .None
+}
+
+@derive(Copy, Eq)
+pub enum ResolvedBy {
+    ExactMatch, Import, QualifiedName, Framework, Fuzzy, InstanceMethod, FilePath, FunctionRef
+}
+
+pub struct ResolvedRef {
+    pub original: UnresolvedRef
+    pub target_node_id: str
+    pub confidence: f64
+    pub resolved_by: ResolvedBy
+}
+
+pub struct ResolutionStats {
+    pub total: u64
+    pub resolved: u64
+    pub unresolved: u64
+    pub by_method: Map<str, u64>
+}
+
+pub struct ResolutionResult {
+    pub resolved: Vec<ResolvedRef>
+    pub unresolved: Vec<UnresolvedRef>
+    pub stats: ResolutionStats
+}
+
+pub enum ReExport {
+    Named { exported_name: str, original_name: str, source: str }
+    Wildcard { source: str }
+}
+
+pub struct ImportMapping {
+    pub local_name: str
+    pub exported_name: str
+    pub source: str
+    pub is_default: bool
+    pub is_namespace: bool
+    pub resolved_path: Option<str> = .None
+}
+
+pub struct FrameworkExtractionResult {
+    pub nodes: Vec<bloodcodegraph.model.Node>
+    pub references: Vec<UnresolvedRef>
+}
+
+pub service FrameworkResolver {
+    fn name() -> str;
+    fn detect(mut ctx: ResolutionContext) -> bool fails { bloodcodegraph.db.SqlError };
+    fn resolve(reference: UnresolvedRef, mut ctx: ResolutionContext) -> Option<ResolvedRef> fails { bloodcodegraph.db.SqlError };
+    fn extract(path: str, content: str, nodes: Vec<bloodcodegraph.model.Node>) -> FrameworkExtractionResult;
+    fn post_extract(mut ctx: ResolutionContext) -> Vec<bloodcodegraph.model.Node> fails { bloodcodegraph.db.SqlError };
+}

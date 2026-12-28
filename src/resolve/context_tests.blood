@@ -1,0 +1,142 @@
+namespace bloodcodegraph.resolve
+
+priv fn candidate(id: str, path: str) -> bloodcodegraph.model.Node {
+    bloodcodegraph.model.Node { id: id.clone(), kind: .Function, name: "Run", qualified_name: "mod.Run",
+        file_path: path.clone(), language: .Rust, start_line: 1, end_line: 1, start_column: 0, end_column: 8, updated_at: 1 }
+}
+
+test "LRU promotes reads and overwrites and remains bounded under churn" {
+    let c: LruCache<u64> = LruCache.new(2)
+    c.set("a", 1)
+    c.set("b", 2)
+    assert c.get("a") is .Some(1)
+    c.set("c", 3)
+    assert !c.has("b")
+    c.set("a", 4)
+    c.set("d", 5)
+    assert !c.has("c") && c.get("a") is .Some(4)
+    for i in 0..10000 {
+        c.set("$i", i)
+        assert c.size() == 2
+    }
+    assert c.get("9998") is .Some(9998)
+    c.clear()
+    assert c.size() == 0 && !c.has("9999")
+}
+
+test "negative cache and graph misses refresh together and read-only reopen sees new snapshot" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let writer = bloodcodegraph.db.open_graph(root, "")?
+        defer writer.close()
+        let path = "$root/.bloodcodegraph/bloodcodegraph.db"
+        {
+            let ctx = ResolutionContext.new(root, bloodcodegraph.db.open_sqlite(path, true)?)
+            defer ctx.close()
+            assert ctx.read_file("a.rs") is .None && !ctx.file_exists("a.rs")
+            assert ctx.get_nodes_by_name("Run")?.is_empty()
+            std.sys.write_text("$root/a.rs", "old")?
+            writer.insert_node(candidate("one", "a.rs"))?
+            assert ctx.read_file("a.rs") is .None && !ctx.file_exists("a.rs")
+            assert ctx.get_nodes_by_name("Run")?.is_empty()
+            ctx.clear_caches()
+            assert ctx.read_file("a.rs") is .Some("old") && ctx.file_exists("a.rs")
+            assert ctx.get_nodes_by_name("Run")?[0].id == "one"
+            std.sys.write_text("$root/a.rs", "new")?
+            writer.delete_node("one")?
+            writer.insert_node(candidate("two", "a.rs"))?
+            assert ctx.read_file("a.rs") is .Some("old")
+            assert ctx.get_nodes_by_name("Run")?[0].id == "one"
+        }
+        let ctx = ResolutionContext.new(root, bloodcodegraph.db.open_sqlite(path, true)?)
+        defer ctx.close()
+        assert ctx.read_file("a.rs") is .Some("new")
+        assert ctx.get_nodes_by_name("Run")?[0].id == "two"
+        assert ctx.get_nodes_by_lower_name("run")?[0].id == "two"
+        assert ctx.get_nodes_by_qualified_name("mod.Run")?[0].id == "two"
+        assert ctx.get_nodes_by_qualified_name("Run")?.is_empty()
+        assert ctx.get_nodes_in_file("a.rs")?[0].id == "two"
+        assert ctx.get_node_by_id("one")? is .None
+        assert ctx.get_nodes_by_kind(.Function)?.len() == 1
+    }
+}
+
+test "same names stay project local and file LRU evicts only the cold entry" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let a = std.r#test.TempDir.new()?
+        defer a.close_quiet()
+        let b = std.r#test.TempDir.new()?
+        defer b.close_quiet()
+        let left = bloodcodegraph.db.open_graph(a.path(), "")?
+        defer left.close()
+        let right = bloodcodegraph.db.open_graph(b.path(), "")?
+        defer right.close()
+        left.insert_node(candidate("a", "x.rs"))?
+        left.insert_node(candidate("preferred", "lib/x.rs"))?
+        right.insert_node(candidate("b", "x.rs"))?
+        std.sys.write_text("${a.path()}/x.rs", "left")?
+        std.sys.write_text("${b.path()}/x.rs", "right")?
+        let x = ResolutionContext.with_limit(a.path(), bloodcodegraph.db.open_sqlite("${a.path()}/.bloodcodegraph/bloodcodegraph.db", true)?, 2)
+        defer x.close()
+        let y = ResolutionContext.new(b.path(), bloodcodegraph.db.open_sqlite("${b.path()}/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer y.close()
+        assert x.resolve_by_name_and_kind("Run", [.Function], ["lib/"])? is .Some("preferred")
+        assert x.resolve_by_name_and_kind("Run", [.Class], [])? is .None
+        assert y.get_nodes_by_name("Run")?[0].id == "b"
+        assert x.read_file("x.rs") is .Some("left")
+        assert y.read_file("x.rs") is .Some("right")
+        assert x.read_file("missing") is .None
+        std.sys.write_text("${a.path()}/missing", "")?
+        std.sys.write_text("${a.path()}/x.rs", "changed")?
+        assert x.read_file("x.rs") is .Some("left")
+        assert x.read_file("third") is .None
+        assert x.read_file("missing") is .Some("")
+        assert x.read_file("x.rs") is .Some("changed")
+        std.sys.Fs.symlink("${b.path()}/x.rs", "${a.path()}/out")?
+        std.sys.write_text("${a.path()}/.env", "secret")?
+        std.sys.Fs.symlink("${a.path()}/.env", "${a.path()}/alias")?
+        assert !x.file_exists("out") && x.read_file("out") is .None
+        assert x.read_file(".env") is .None && x.read_file("alias") is .None
+        assert x.read_file(".") is .None
+    }
+}
+
+test "single slot caches negative values without confusing them with misses" {
+    let c: LruCache<Option<str>> = LruCache.new(1)
+    c.set("a", .None)
+    assert c.get("a") is .Some(.None)
+    c.set("b", .Some("ok"))
+    assert c.get("a") is .None && c.get("b") is .Some(.Some("ok"))
+    c.clear()
+    c.set("c", .None)
+    assert c.size() == 1 && c.has("c")
+}
+
+test "indexed candidates and one-hop supertypes use the bound graph" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let db = bloodcodegraph.db.open_graph(tmp.path(), "")?
+        defer db.close()
+        let child = candidate("child", "src/x.js")
+        child.kind = .Class
+        child.language = .JavaScript
+        let parent = candidate("parent", "src/x.js")
+        parent.name = "Base"
+        parent.kind = .Class
+        parent.language = .JavaScript
+        db.replace_file_nodes(bloodcodegraph.model.FileRecord { path: "src/x.js", content_hash: "h", language: .JavaScript,
+            size: 8, modified_at: 1, indexed_at: 2, node_count: 2 }, .None, [child, parent])?
+        db.insert_edge(bloodcodegraph.model.Edge { source: "child", target: "parent", kind: .Extends })?
+        let ctx = ResolutionContext.new(tmp.path(), bloodcodegraph.db.open_sqlite("${tmp.path()}/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        assert ctx.get_project_root() == tmp.path()
+        assert ctx.get_all_files()? == ["src/x.js"]
+        assert ctx.javascript_candidate_files()? == ["src/x.js"]
+        assert ctx.get_nodes_in_file("src\\x.js")?.len() == 2
+        assert ctx.get_supertypes("Run", .JavaScript)? == ["Base"]
+        assert ctx.get_supertypes("Run", .Rust)?.is_empty()
+    }
+}

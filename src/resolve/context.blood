@@ -1,0 +1,158 @@
+namespace bloodcodegraph.resolve
+
+// Move the project's open connection into one resolution pass. After a
+// graph or source change clear the entire pass, including negative entries.
+pub linear struct ResolutionContext {
+    priv root: str
+    priv db: bloodcodegraph.db.Connection
+    priv contents: LruCache<Option<str>>
+    priv exists: LruCache<bool>
+    priv files: LruCache<Vec<bloodcodegraph.model.Node>>
+    priv names: LruCache<Vec<bloodcodegraph.model.Node>>
+    priv lower: LruCache<Vec<bloodcodegraph.model.Node>>
+    priv qualified: LruCache<Vec<bloodcodegraph.model.Node>>
+}
+
+pub fn ResolutionContext.new(root: str, move db: bloodcodegraph.db.Connection) -> ResolutionContext needs { std.sys.Env } {
+    let raw = std.sys.Env.var("BLOODCODEGRAPH_RESOLVER_CACHE_SIZE") ?? ""
+    let parsed = std.num.parse_u64(raw) ?? 0
+    let limit = if parsed == 0 { 5000 } else { parsed }
+    make_context(root, move db, limit, std.num.max(64, limit / 5))
+}
+
+pub fn ResolutionContext.with_limit(root: str, move db: bloodcodegraph.db.Connection, limit: u64) -> ResolutionContext {
+    make_context(root, move db, limit, limit)
+}
+
+priv fn make_context(root: str, move db: bloodcodegraph.db.Connection, limit: u64, content_limit: u64) -> ResolutionContext {
+    ResolutionContext { root: root.clone(), db: move db, contents: LruCache.new(content_limit),
+        exists: LruCache.new(limit), files: LruCache.new(limit), names: LruCache.new(limit),
+        lower: LruCache.new(limit), qualified: LruCache.new(limit) }
+}
+
+pub fn ResolutionContext.finish(move ctx: ResolutionContext) -> bloodcodegraph.db.Connection {
+    let ResolutionContext { db, .. } = move ctx
+    move db
+}
+
+pub fn ResolutionContext.close(move ctx: ResolutionContext) needs { bloodcodegraph.db.Sqlite } {
+    ctx.finish().close()
+}
+
+pub fn ResolutionContext.clear_caches(mut ctx: ResolutionContext) {
+    ctx.contents.clear()
+    ctx.exists.clear()
+    ctx.files.clear()
+    ctx.names.clear()
+    ctx.lower.clear()
+    ctx.qualified.clear()
+}
+
+pub fn ResolutionContext.get_project_root(ctx: ResolutionContext) -> str { ctx.root.clone() }
+
+priv fn checked_path(root: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Ready(target) = bloodcodegraph.project.within_root(root, path) else { return .None }
+    if bloodcodegraph.project.is_sensitive_file(path) || bloodcodegraph.project.is_sensitive_file(target) { return .None }
+    .Some(target.clone())
+}
+
+pub fn ResolutionContext.file_exists(mut ctx: ResolutionContext, path: str) -> bool needs { std.sys.Fs } {
+    let key = bloodcodegraph.project.normalize_path(path)
+    if ctx.exists.get(key) is .Some(found) { return found }
+    let found = if checked_path(ctx.root, key) is .Some(target) { std.sys.Fs.exists(target) ?? false } else { false }
+    ctx.exists.set(key, found)
+    found
+}
+
+priv fn load_source(root: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(target) = checked_path(root, path) else { return .None }
+    let info = std.sys.Fs.stat(target) ?? return .None
+    if info.kind != .File { return .None }
+    .Some(std.sys.Fs.read_text(target) ?? return .None)
+}
+
+pub fn ResolutionContext.read_file(mut ctx: ResolutionContext, path: str) -> Option<str> needs { std.sys.Fs } {
+    let key = bloodcodegraph.project.normalize_path(path)
+    if move ctx.contents.get(key) is .Some(hit) { return move hit }
+    let source = load_source(ctx.root, key)
+    ctx.contents.set(key, source.clone())
+    move source
+}
+
+pub fn ResolutionContext.get_nodes_in_file(mut ctx: ResolutionContext, path: str) -> Vec<bloodcodegraph.model.Node> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let key = bloodcodegraph.project.normalize_path(path)
+    if move ctx.files.get(key) is .Some(hit) { return move hit }
+    let nodes = ctx.db.get_nodes_by_file(key)?
+    ctx.files.set(key, nodes.clone())
+    move nodes
+}
+
+pub fn ResolutionContext.get_nodes_by_name(mut ctx: ResolutionContext, key: str) -> Vec<bloodcodegraph.model.Node> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    if move ctx.names.get(key) is .Some(hit) { return move hit }
+    let nodes = ctx.db.get_nodes_by_name(key)?
+    ctx.names.set(key, nodes.clone())
+    move nodes
+}
+
+pub fn ResolutionContext.get_nodes_by_lower_name(mut ctx: ResolutionContext, key: str) -> Vec<bloodcodegraph.model.Node> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    if move ctx.lower.get(key) is .Some(hit) { return move hit }
+    let nodes = ctx.db.get_nodes_by_lower_name(key)?
+    ctx.lower.set(key, nodes.clone())
+    move nodes
+}
+
+pub fn ResolutionContext.get_nodes_by_qualified_name(mut ctx: ResolutionContext, key: str) -> Vec<bloodcodegraph.model.Node> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    if move ctx.qualified.get(key) is .Some(hit) { return move hit }
+    let nodes = ctx.db.get_nodes_by_qualified_name_exact(key)?
+    ctx.qualified.set(key, nodes.clone())
+    move nodes
+}
+
+pub fn ResolutionContext.get_all_files(ctx: ResolutionContext) -> Vec<str> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    ctx.db.get_all_file_paths()?
+}
+
+pub fn ResolutionContext.get_nodes_by_kind(ctx: ResolutionContext, kind: bloodcodegraph.model.NodeKind) -> Vec<bloodcodegraph.model.Node> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    ctx.db.get_nodes_by_kind(kind)?
+}
+
+pub fn ResolutionContext.get_node_by_id(ctx: ResolutionContext, id: str) -> Option<bloodcodegraph.model.Node> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    ctx.db.get_node_by_id(id)?
+}
+
+pub fn ResolutionContext.resolve_by_name_and_kind(mut ctx: ResolutionContext, name: str,
+    kinds: Vec<bloodcodegraph.model.NodeKind>, preferred_dirs: Vec<str>) -> Option<str> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let first: Option<str> = .None
+    for node in ctx.get_nodes_by_name(name)? {
+        if !kinds.contains(node.kind) { continue }
+        if first is .None { first = .Some(node.id.clone()) }
+        for dir in preferred_dirs {
+            if node.file_path.contains(dir) { return .Some(node.id.clone()) }
+        }
+    }
+    move first
+}
+
+pub fn ResolutionContext.javascript_candidate_files(ctx: ResolutionContext) -> Vec<str> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    ctx.db.get_javascript_candidate_files()?
+}
+
+// Only direct graph evidence. The caller controls traversal depth and cycles.
+pub fn ResolutionContext.get_supertypes(mut ctx: ResolutionContext, name: str,
+    language: bloodcodegraph.model.Language) -> Vec<str> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let result: Vec<str> = []
+    for node in ctx.get_nodes_by_name(name)? {
+        if node.language != language { continue }
+        match node.kind {
+            .Class | .Struct | .Interface | .Trait | .Protocol | .Enum => ()
+            _ => continue
+        }
+        for edge in ctx.db.get_outgoing_edges(node.id, .Some([.Extends, .Implements]), .None)? {
+            let .Some(target) = ctx.get_node_by_id(edge.target)? else { continue }
+            if !target.name.is_empty() && target.name != name && !result.contains(target.name) {
+                result.push(target.name.clone())
+            }
+        }
+    }
+    move result
+}
