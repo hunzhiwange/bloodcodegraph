@@ -1,0 +1,86 @@
+namespace bloodcodegraph.extract
+
+priv fn objc_sample(path: str, source: str, owners: Vec<u64>)
+    -> bloodcodegraph.model.ExtractionResult needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    let r = extract_objc(path, source)
+    let again = extract_objc(path, source)
+    r.duration_ms = 0
+    again.duration_ms = 0
+    assert std.json.encode(r) == std.json.encode(again)
+    assert r.errors.is_empty() && r.nodes.len() == owners.len() + 1
+    assert r.nodes[0].kind == .File && r.nodes[0].language == .ObjC
+    assert r.edges.len() == owners.len()
+    for i in 0..owners.len() {
+        assert r.edges[i].kind == .Contains && r.edges[i].source == r.nodes[owners[i]].id
+        assert r.edges[i].target == r.nodes[i + 1].id
+    }
+    r
+}
+
+test "Objective-C shares class scope and separates nested selectors" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let source = "#import <Kit/Kit.h>\n#import \"App.h\"\n@interface App : Base <Read, Write>\n@property (nonatomic, copy) NSString *name;\n- (void)onlyDeclared;\n@end\n@implementation App\n+ (instancetype)shared { return [[App alloc] init]; }\n- (void)send:(id)x to:(id)y {\n    [self send:[obj get:x] to:@\"fake:\"];\n    NSLog(x);\n}\n@end\n"
+        let r = objc_sample("App.m", source, [0, 0, 0, 3, 3, 3])
+        assert r.nodes[1].kind == .Import && r.nodes[1].name == "Kit/Kit.h"
+        assert r.nodes[2].kind == .Import && r.nodes[2].signature == .Some("#import \"App.h\"")
+        assert r.nodes[3].kind == .Class && r.nodes[3].qualified_name == "App.m::App"
+        assert r.nodes[3].start_line == 3 && r.nodes[3].end_line == 6
+        assert r.nodes[4].kind == .Property && r.nodes[4].qualified_name == "App.m::App::name"
+        let m = r.nodes[5]
+        assert m.kind == .Method && m.name == "shared" && m.is_static == .Some(true)
+        assert m.start_line == 8 && m.start_column == 0 && m.end_line == 8 && m.end_column == 53
+        assert m.return_type is .None
+        assert r.nodes[6].qualified_name == "App.m::App::send:to:" && r.nodes[6].is_static == .Some(false)
+        assert r.unresolved_references.len() == 11
+        expect_ref(r, 0, .Imports, "Kit/Kit.h", 1, 0)
+        expect_ref(r, 0, .Imports, "App.h", 2, 0)
+        expect_ref(r, 3, .Extends, "Base", 3, 0)
+        expect_ref(r, 3, .Implements, "Read", 3, 0)
+        expect_ref(r, 3, .Implements, "Write", 3, 0)
+        expect_ref(r, 5, .Calls, "App.alloc().init", 8, 32)
+        expect_ref(r, 5, .References, "App", 8, 33)
+        expect_ref(r, 5, .Calls, "App.alloc", 8, 33)
+        expect_ref(r, 6, .Calls, "send:to:", 10, 4)
+        expect_ref(r, 6, .Calls, "obj.get:", 10, 15)
+        expect_ref(r, 6, .Calls, "NSLog", 11, 4)
+    }
+}
+
+test "Objective-C creates an implementation owner and keeps C calls in the function" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let source = "@implementation Caller\n- (Widget *)item { return [super item]; }\n@end\nvoid run(void) {\n  Caller *obj = [Caller shared];\n  [obj put:make(1) forKey:@\"k\" retry:YES];\n}\n"
+        let r = objc_sample("Caller.mm", source, [0, 1, 0])
+        assert r.nodes[1].kind == .Class && r.nodes[1].name == "Caller"
+        assert r.nodes[2].kind == .Method && r.nodes[2].return_type == .Some("Widget")
+        assert r.nodes[3].kind == .Function && r.nodes[3].qualified_name == "Caller.mm::run"
+        assert r.unresolved_references.len() == 5
+        expect_ref(r, 2, .Calls, "item", 2, 26)
+        expect_ref(r, 3, .References, "Caller", 5, 16)
+        expect_ref(r, 3, .Calls, "Caller.shared", 5, 16)
+        expect_ref(r, 3, .Calls, "obj.put:forKey:retry:", 6, 2)
+        expect_ref(r, 3, .Calls, "make", 6, 11)
+    }
+}
+
+test "Objective-C protocol excludes declarations and macro includes" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let r = objc_sample("Data.h", "#include HEADER\n@protocol Data <Base>\n- (id)value;\n@end\n", [0])
+        assert r.nodes[1].kind == .Protocol && r.nodes[1].qualified_name == "Data.h::Data"
+        assert r.nodes[1].start_line == 2 && r.nodes[1].end_line == 4
+        assert r.unresolved_references.len() == 1
+        expect_ref(r, 1, .Extends, "Base", 2, 0)
+    }
+}
+
+test "Objective-C promotes inline typedef bodies without duplicating tags" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let source = "typedef enum Tag { Fast, Slow } Mode;\ntypedef struct { int x; } Point;\ntypedef int Count;\n"
+        let r = objc_sample("Types.m", source, [0, 1, 1, 0, 0])
+        assert r.nodes[1].kind == .Enum && r.nodes[1].qualified_name == "Types.m::Mode"
+        assert r.nodes[2].kind == .EnumMember && r.nodes[2].qualified_name == "Types.m::Mode::Fast"
+        assert r.nodes[3].kind == .EnumMember && r.nodes[3].name == "Slow"
+        assert r.nodes[4].kind == .Struct && r.nodes[4].name == "Point" && r.nodes[4].start_line == 2
+        assert r.nodes[5].kind == .TypeAlias && r.nodes[5].name == "Count"
+        assert r.unresolved_references.is_empty()
+    }
+}

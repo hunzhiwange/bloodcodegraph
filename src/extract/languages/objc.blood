@@ -1,0 +1,222 @@
+namespace bloodcodegraph.extract
+
+pub fn extract_objc(path: str, source: str) -> bloodcodegraph.model.ExtractionResult
+    needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    let rules = LanguageExtractor { declarations: [
+        SyntaxRule { kind: "struct_specifier", symbol: .Struct },
+        SyntaxRule { kind: "enum_specifier", symbol: .Enum },
+        SyntaxRule { kind: "enumerator", symbol: .EnumMember }
+    ] }
+    let parameters = Map.new<str, bool>()
+    extract_with_hook(path, source, .ObjC, rules) { ctx, tree, node, kind =>
+        match kind {
+            "preproc_include" => {
+                if tree.field(node, "path") is .Some(part) {
+                    let raw = tree.text(part)
+                    let name = ""
+                    if tree.kind(part) == "system_lib_string" && raw.len() > 2 {
+                        name = raw[1..raw.len() - 1].clone()
+                    } else if objc_child(tree, part, "string_content") is .Some(content) {
+                        name = tree.text(content)
+                    }
+                    if !name.is_empty() {
+                        let extra = NodeExtra { signature: .Some(tree.text(node).trim()) }
+                        let _ = ctx.create_node(tree, node, .Import, name, extra)
+                        ctx.pending(tree, node, name, .Imports)
+                    }
+                }
+                .Skip
+            },
+            "class_interface" | "class_implementation" | "protocol_declaration" =>
+                objc_container(mut ctx, tree, node, kind),
+            "property_declaration" => {
+                if objc_child(tree, node, "struct_declaration") is .Some(decl) &&
+                    objc_child(tree, decl, "struct_declarator") is .Some(part) &&
+                    objc_declarator(tree, part) is .Some(name) {
+                    let _ = ctx.create_node(tree, node, .Property, name, NodeExtra {})
+                }
+                .Skip
+            },
+            "method_definition" => objc_method(mut ctx, tree, node),
+            "method_declaration" | "method_type" | "type_identifier" => .Skip,
+            // The shared callback collector knows C parameters but not method_parameter.
+            "method_parameter" => {
+                if objc_child(tree, node, "identifier") is .Some(key) {
+                    parameters.insert("${ctx.owner()}:${tree.text(key)}", true)
+                }
+                .Skip
+            },
+            "identifier" => {
+                if parameters.get_view("${ctx.owner()}:${tree.text(node)}") is .Some(_) { .Skip }
+                else { .Delegate }
+            },
+            "message_expression" => {
+                objc_message(mut ctx, tree, node)
+                .Children
+            },
+            "function_definition" | "type_definition" => {
+                if objc_declarator(tree, node) is .Some(name) {
+                    let symbol: bloodcodegraph.model.NodeKind = if kind == "function_definition" { .Function } else { .TypeAlias }
+                    if symbol == .TypeAlias && tree.field(node, "type") is .Some(t) && tree.field(t, "body") is .Some(_) {
+                        if tree.kind(t) == "enum_specifier" { symbol = .Enum }
+                        if tree.kind(t) == "struct_specifier" { symbol = .Struct }
+                    }
+                    if ctx.create_node(tree, node, symbol, name, NodeExtra {}) is .Some(index) {
+                        ctx.push_scope(index)
+                    }
+                }
+                if kind == "function_definition" { .Children } else { .Only("type") }
+            },
+            "enum_specifier" | "struct_specifier" => {
+                if tree.parent(node) is .Some(p) && tree.kind(p) == "type_definition" {
+                    .Only("body")
+                } else { .Delegate }
+            },
+            _ => .Delegate
+        }
+    }
+}
+
+priv fn objc_child(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node, kind: str)
+    -> Option<bloodcodegraph.syntax.Node> needs { bloodcodegraph.syntax.TreeSitter } {
+    for i in 0..tree.named_child_count(node) {
+        if tree.named_child(node, i) is .Some(child) && tree.kind(child) == kind { return .Some(child) }
+    }
+    .None
+}
+
+priv fn objc_declarator(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    -> Option<str> needs { bloodcodegraph.syntax.TreeSitter } {
+    let cursor = node
+    while true {
+        match tree.kind(cursor) {
+            "identifier" | "type_identifier" => return .Some(tree.text(cursor)),
+            "struct_declarator" | "parenthesized_declarator" => {
+                let .Some(child) = tree.named_child(cursor, 0) else { return .None }
+                cursor = child
+            },
+            _ => {
+                let .Some(child) = tree.field(cursor, "declarator") else { return .None }
+                cursor = child
+            }
+        }
+    }
+    .None
+}
+
+priv fn objc_container(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    node: bloodcodegraph.syntax.Node, kind: str) -> Visit needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(key) = objc_child(tree, node, "identifier") else { return .Skip }
+    let name = tree.text(key)
+    if kind == "class_implementation" {
+        for i in 0..ctx.result.nodes.len() {
+            if ctx.result.nodes[i].kind == .Class && ctx.result.nodes[i].name == name {
+                ctx.push_scope(i)
+                return .Children
+            }
+        }
+    }
+    let protocol = kind == "protocol_declaration"
+    let symbol: bloodcodegraph.model.NodeKind = if protocol { .Protocol } else { .Class }
+    let .Some(index) = ctx.create_node(tree, node, symbol, name, NodeExtra {}) else { return .Skip }
+    ctx.push_scope(index)
+    if kind == "class_implementation" { return .Children }
+    if tree.field(node, "superclass") is .Some(base) { ctx.pending(tree, node, tree.text(base), .Extends) }
+    // Protocols after a superclass can also parse as generic type arguments.
+    let text = tree.text(node)
+    let limit = text.find("\n") ?? text.len()
+    let header = text[0..limit].clone()
+    let start = header.find("<") ?? limit
+    let end = header.find(">") ?? limit
+    if start < end && end < limit {
+        let names = header[start + 1..end].clone()
+        for part in names.split(",") {
+            let label = part.trim()
+            if !label.is_empty() && (std.text.is_ascii_alpha(label.byte(0)) || label.byte(0) == 95) {
+                ctx.pending(tree, node, label, if protocol { .Extends } else { .Implements })
+            }
+        }
+    }
+    if protocol { .Skip } else { .Children }
+}
+
+priv fn objc_result_type(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    -> Option<str> needs { bloodcodegraph.syntax.TreeSitter } {
+    if tree.kind(node) == "type_identifier" {
+        let name = tree.text(node)
+        match name {
+            "nonnull" | "nullable" | "null_unspecified" | "null_resettable" | "_Nonnull" |
+            "_Nullable" | "_Null_unspecified" | "__nonnull" | "__nullable" | "const" |
+            "volatile" | "strong" | "weak" | "copy" | "assign" | "retain" | "oneway" |
+            "__strong" | "__weak" | "__unsafe_unretained" | "__autoreleasing" | "__kindof" => return .None,
+            _ => return .Some(name)
+        }
+    }
+    for i in 0..tree.named_child_count(node) {
+        if tree.named_child(node, i) is .Some(child) && objc_result_type(tree, child) is .Some(name) {
+            return .Some(name)
+        }
+    }
+    .None
+}
+
+priv fn objc_method(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    -> Visit needs { bloodcodegraph.syntax.TreeSitter } {
+    let parameters = objc_child(tree, node, "method_parameter") is .Some(_)
+    let name = ""
+    for i in 0..tree.named_child_count(node) {
+        let .Some(child) = tree.named_child(node, i) else { continue }
+        if tree.kind(child) != "identifier" { continue }
+        name.push(tree.text(child))
+        if !parameters { break }
+        name.push(":")
+    }
+    if name.is_empty() { return .Skip }
+    let extra = NodeExtra { is_static: tree.text(node).trim().starts_with("+") }
+    if objc_child(tree, node, "method_type") is .Some(t) && objc_result_type(tree, t) is .Some(ret) &&
+        ret != "void" && ret != "id" && ret != "instancetype" && ref_ident(ret) {
+        extra.return_type = .Some(ret.clone())
+    }
+    if ctx.create_node(tree, node, .Method, name, extra) is .Some(index) { ctx.push_scope(index) }
+    .Children
+}
+
+// Only direct colons separate labels. Nested messages and literals have
+// their own children and are visited independently.
+priv fn objc_selector(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    -> str needs { bloodcodegraph.syntax.TreeSitter } {
+    let selector = ""
+    let label = ""
+    for i in 0..tree.child_count(node) {
+        let .Some(part) = tree.child(node, i) else { continue }
+        match tree.kind(part) {
+            "identifier" => label = tree.text(part),
+            ":" => { selector.push(label); selector.push(":"); label = "" },
+            _ => ()
+        }
+    }
+    if selector.is_empty() && tree.field(node, "method") is .Some(method) { return tree.text(method) }
+    selector
+}
+
+priv fn objc_message(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node)
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    let .Some(target) = tree.field(node, "receiver") else { return }
+    let receiver = tree.text(target)
+    let selector = objc_selector(tree, node)
+    if receiver.is_empty() || selector.is_empty() { return }
+    let name = selector.clone()
+    if tree.kind(target) == "message_expression" && ref_ident(selector) {
+        if tree.field(target, "receiver") is .Some(inner) {
+            let base = tree.text(inner)
+            if !base.is_empty() && std.text.is_ascii_upper(base.byte(0)) {
+                let method = objc_selector(tree, target)
+                name = "$base.$method().$selector"
+            }
+        }
+    } else if receiver != "self" && receiver != "super" {
+        if std.text.is_ascii_upper(receiver.byte(0)) { ctx.pending(tree, node, receiver, .References) }
+        name = "$receiver.$selector"
+    }
+    ctx.pending(tree, node, name, .Calls)
+}
