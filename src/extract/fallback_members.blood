@@ -1,0 +1,185 @@
+namespace bloodcodegraph.extract
+
+priv struct FacadeDecl {
+    priv name: str
+    priv kind: bloodcodegraph.model.NodeKind
+    priv visibility: Option<bloodcodegraph.model.Visibility> = .None
+    priv is_static: bool = false
+    priv annotation: str = ""
+    priv receiver: str = ""
+}
+
+priv fn facade_word(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() && ref_word(s.byte(i)) { i += 1 }
+    s[0..i].clone()
+}
+
+priv fn distinctive_value(s: str) -> bool {
+    if s.len() < 3 { return false }
+    for b in std.bytes.of_str(s) {
+        if b == 95 || b >= 65 && b <= 90 { return true }
+    }
+    false
+}
+
+priv fn facade_header(text: str, lang: bloodcodegraph.model.Language, parent: str, opens: bool) -> Option<FacadeDecl> {
+    let member = !parent.is_empty()
+    let rest = text.clone()
+    if lang == .ObjC {
+        if rest.starts_with("@implementation ") {
+            return .Some(FacadeDecl { name: facade_word(rest[16..rest.len()].trim()), kind: .Class })
+        }
+        if rest.starts_with("+") || rest.starts_with("-") {
+            let close = rest.find(")") catch { std.NotFound {} => return .None }
+            return .Some(FacadeDecl { name: facade_word(rest[close + 1..rest.len()].trim()), kind: .Method, is_static: rest.starts_with("+") })
+        }
+    }
+    if rest.starts_with("import ") {
+        if lang != .Java && lang != .Scala && lang != .Kotlin && lang != .Php { return .None }
+        let names = std.text.split_whitespace(rest)
+        let name = names[names.len() - 1].clone()
+        if name.ends_with(".*") { return .None }
+        return .Some(FacadeDecl { name, kind: .Import })
+    }
+    let visibility: Option<bloodcodegraph.model.Visibility> = .None
+    let stat = false
+    let final_value = false
+    while !rest.is_empty() {
+        let word = std.text.split_whitespace(rest)[0].clone()
+        match word {
+            "public" => visibility = .Some(.Public),
+            "private" => visibility = .Some(.Private),
+            "protected" => visibility = .Some(.Protected),
+            "internal" => visibility = .Some(.Internal),
+            "static" => stat = true,
+            "final" | "readonly" => final_value = true,
+            "export" | "default" | "open" | "abstract" | "pub" | "data" | "sealed" |
+            "async" | "override" | "declare" | "virtual" | "mutating" => (),
+            _ => if !word.starts_with("@") && !word.starts_with("pub(") { break },
+        }
+        rest = rest[word.len()..rest.len()].trim()
+    }
+    let key = facade_word(rest)
+    let tail = rest[key.len()..rest.len()].trim()
+    let container: Option<bloodcodegraph.model.NodeKind> = match key {
+        "class" | "object" => .Some(.Class),
+        "struct" => .Some(.Struct),
+        "trait" => .Some(.Trait),
+        "enum" => .Some(.Enum),
+        "interface" => .Some(.Interface),
+        "type" if tail.ends_with(" struct") => .Some(.Struct),
+        "type" if tail.ends_with(" interface") => .Some(.Class),
+        "type" if tail.contains("=") => .Some(.TypeAlias),
+        _ => .None,
+    }
+    if container is .Some(kind) { return .Some(FacadeDecl { name: facade_word(tail), kind }) }
+    if key.is_empty() || key == "return" || key == "new" { return .None }
+    let receiver = ""
+    if key == "func" && lang == .Go && tail.starts_with("(") {
+        let end = tail.find(")") catch { std.NotFound {} => return .None }
+        receiver = (facade_callee_before_paren(tail[0..end]) ?? "")
+        tail = tail[end + 1..tail.len()].trim()
+    }
+    if key == "func" || key == "function" || key == "def" || key == "fun" || key == "fn" || key == "procedure" {
+        if tail.starts_with("self.") { stat = true; tail = tail[5..tail.len()].clone() }
+        let kind: bloodcodegraph.model.NodeKind = if member || !receiver.is_empty() || lang == .Swift && stat { .Method } else { .Function }
+        return .Some(FacadeDecl { name: facade_word(tail), kind, is_static: stat, visibility, receiver })
+    }
+    if lang == .Ruby && (!rest.contains("=") || !distinctive_value(key)) { return .None }
+    let eq = rest.find("=") ?? rest.len()
+    let paren = rest.find("(") ?? rest.len()
+    if paren < eq {
+        let head = rest[0..paren].trim()
+        if head.contains(".") || !rest.contains(")") { return .None }
+        let name = facade_callee_before_paren(head) ?? ""
+        if name.is_empty() || name == "if" || name == "for" || name == "while" || name == "switch" || name == "catch" { return .None }
+        if (lang == .C || lang == .Cpp) && !opens { return .None }
+        if lang == .Cpp && head.contains("::") {
+            let parts = head.split("::")
+            receiver = facade_callee_before_paren(parts[parts.len() - 2]) ?? ""
+        }
+        if !member && (!opens || head == name) { return .None }
+        if member && head == name && !opens && parent != name && lang != .TypeScript && lang != .Tsx { return .None }
+        let kind: bloodcodegraph.model.NodeKind = if member || !receiver.is_empty() { .Method } else { .Function }
+        return .Some(FacadeDecl { name, kind, visibility, is_static: stat, receiver })
+    }
+    let value = key == "const" || key == "let" || key == "var" || key == "val"
+    let head = rest[0..eq].trim()
+    let colon = head.find(":") ?? head.len()
+    let left = head[0..colon].trim()
+    let name = facade_callee_before_paren(left) ?? ""
+    if name.is_empty() || left.contains(".") || !left.ends_with(name) { return .None }
+    let constant = key == "const" || stat && (final_value || lang == .Swift || lang == .Rust) ||
+        (lang == .Python || lang == .Ruby) && eq < rest.len() && distinctive_value(name)
+    if !member && !value && !constant { return .None }
+    if member && !value && !constant && left == name && colon == head.len() && eq == rest.len() { return .None }
+    let kind: bloodcodegraph.model.NodeKind = if rest.contains("=>") || rest.contains("= function") {
+        if member { .Method } else { .Function }
+    } else if constant { .Constant } else if member { .Property } else { .Variable }
+    let annotation = if colon < head.len() { head[colon + 1..head.len()].trim() }
+        else if !value { left[0..left.len() - name.len()].trim() } else { "" }
+    .Some(FacadeDecl { name, kind, visibility, is_static: stat, annotation })
+}
+
+priv fn facade_pending(mut r: bloodcodegraph.model.ExtractionResult, index: u64, name: str,
+    kind: bloodcodegraph.model.ReferenceKind, line: u64, column: u64) {
+    if name.is_empty() { return }
+    let n = r.nodes[index]
+    r.unresolved_references.push(bloodcodegraph.model.UnresolvedReference {
+        from_node_id: n.id.clone(), reference_name: name.clone(), reference_kind: kind,
+        line, column, file_path: .Some(n.file_path.clone()), language: .Some(n.language)
+    })
+}
+
+priv fn facade_calls(mut r: bloodcodegraph.model.ExtractionResult, owner: u64, text: str, line: u64) {
+    let i: u64 = 0
+    let construct = false
+    while i < text.len() {
+        if !ref_word(text.byte(i)) { i += 1; continue }
+        let start = i
+        while i < text.len() && ref_word(text.byte(i)) { i += 1 }
+        let name = text[start..i].clone()
+        while i < text.len() && (text.byte(i) == 32 || text.byte(i) == 9) { i += 1 }
+        if name == "new" { construct = true; continue }
+        if name != r.nodes[owner].name {
+            if construct {
+                facade_pending(mut r, owner, name, .Instantiates, line, 0)
+            } else if i < text.len() && text.byte(i) == 40 && name != "if" && name != "while" &&
+                name != "for" && name != "switch" && name != "catch" && name != "return" && name != "super" {
+                facade_pending(mut r, owner, name, .Calls, line, 0)
+            }
+        }
+        construct = false
+    }
+}
+
+priv fn facade_relations(mut r: bloodcodegraph.model.ExtractionResult, index: u64, header: str) {
+    let lang = r.nodes[index].language
+    let relation: Option<bloodcodegraph.model.ReferenceKind> = .None
+    let want = false
+    for token in std.text.split_whitespace(header.replace(",", " , ").replace(":", " : ")) {
+        if token == "extends" || token == "<" && lang == .Ruby || token == ":" && (lang == .C || lang == .Cpp) {
+            relation = .Some(.Extends)
+            want = true
+        } else if token == "implements" || token == "with" && lang == .Dart {
+            relation = .Some(.Implements)
+            want = true
+        } else if token == "," { want = true }
+        else if want && token != "public" && token != "private" && token != "protected" && token != "virtual" {
+            if relation is .Some(kind) { facade_pending(mut r, index, facade_word(token), kind, r.nodes[index].start_line, 0) }
+            want = false
+        }
+    }
+}
+
+priv fn store_action(s: str, opens: bool) -> Option<FacadeDecl> {
+    let name = facade_word(s)
+    if name.is_empty() { return .None }
+    let rest = s[name.len()..s.len()].trim()
+    if rest.starts_with(":") {
+        let value = rest[1..rest.len()].trim()
+        if !value.contains("=>") && !value.starts_with("function") && !value.starts_with("async function") { return .None }
+    } else if !opens || !rest.starts_with("(") { return .None }
+    .Some(FacadeDecl { name, kind: .Function })
+}

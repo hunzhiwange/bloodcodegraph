@@ -1,0 +1,142 @@
+namespace bloodcodegraph.extract
+
+test "inline class splits members but not method statements" {
+    let r = extract_fallback("a.ts", "export class A extends Base implements I { private x: Item; static go() { one(); two(); } next() {} }", .TypeScript, 7)
+    assert r.nodes.len() == 5 && r.edges.len() == 4
+    assert r.nodes[1].id == "a.ts:1:class:A" && r.nodes[1].is_exported == .Some(true)
+    assert r.nodes[2].signature == .Some("Item x") && r.nodes[2].visibility == .Some(.Private)
+    assert r.nodes[3].is_static == .Some(true) && r.nodes[4].qualified_name == "a.ts::A::next"
+    assert r.edges[3].source == r.nodes[1].id && r.edges[3].line == .Some(1)
+    let refs = r.unresolved_references
+    assert refs.len() == 5 && refs[0].reference_kind == .Extends && refs[0].reference_name == "Base"
+    assert refs[1].reference_kind == .Implements && refs[1].reference_name == "I"
+    assert refs[2].reference_name == "Item" && refs[3].reference_name == "one"
+    assert refs[4].from_node_id == r.nodes[3].id && refs[4].reference_name == "two"
+}
+
+test "ruby control blocks and nested classes preserve sibling owner" {
+    let src = "class A < Parent\n def first\n  if ok\n   work()\n  end\n end\n class B\n  def b; end\n end\n def second\n end\nend\ndef outside\nend"
+    let r = extract_fallback("a.rb", src, .Ruby, 1)
+    assert r.nodes.len() == 7 && r.nodes[1].end_line == 12
+    assert r.nodes[2].end_line == 6 && r.nodes[4].end_line == 8
+    assert r.nodes[5].qualified_name == "a.rb::A::second" && r.nodes[5].end_line == 11
+    assert r.edges[3].source == r.nodes[3].id && r.edges[4].source == r.nodes[1].id
+    assert r.nodes[6].kind == .Function && r.edges[5].source == "file:a.rb"
+    assert r.unresolved_references[0].reference_name == "Parent"
+    assert r.unresolved_references[1].line == 4
+}
+
+test "anonymous Java class owns its override and masked text cannot close scopes" {
+    let src = "package p;\nimport q.Task;\nclass A {\n void start() {\n  Task t = new Task() {\n   @Override public void run() {\n    log(\"} class Fake {\"); // bad()\n   }\n  };\n }\n /* void fake() {} */\n}"
+    let r = extract_fallback("A.java", src, .Java, 5)
+    assert r.nodes.len() == 6 && r.nodes[3].end_line == 10
+    assert r.nodes[4].qualified_name == "p::A::start::Task$$anon@5" && r.nodes[4].end_line == 9
+    assert r.nodes[5].id == "A.java:6:method:Task$$anon_5:run" && r.nodes[5].end_line == 8
+    assert r.edges[3].source == r.nodes[3].id && r.edges[4].source == r.nodes[4].id
+    let refs = r.unresolved_references
+    assert refs[0].reference_kind == .Imports && refs[0].reference_name == "q.Task"
+    assert refs[1].reference_kind == .Instantiates && refs[1].line == 5
+    assert refs[2].reference_kind == .Extends && refs[2].column == 9
+    assert refs[3].reference_name == "log" && refs[3].from_node_id == r.nodes[5].id && refs.len() == 4
+}
+
+test "native ownership and ranges survive repeated Swift supplementation" {
+    let src = "struct S {\n func keep() {}\n static func missing() {\n  act()\n }\n}"
+    let r = extract_fallback("s.swift", "struct S {\n func keep() {}\n}", .Swift, 4)
+    r.nodes[1].id = "native"
+    r.edges[0].target = "native"
+    r.edges[1].source = "native"
+    for i in 0..2 { supplement_fallback(mut r, "s.swift", src, .Swift, 9) }
+    assert r.nodes.len() == 4 && r.edges.len() == 3 && r.nodes[1].end_line == 3
+    assert r.nodes[2].updated_at == 4 && r.nodes[3].updated_at == 9
+    assert r.nodes[3].is_static == .Some(true) && r.nodes[3].end_line == 5
+    assert r.edges[2].source == "native" && r.unresolved_references.len() == 1
+}
+
+test "normal native parsing and non-code formats are left alone" {
+    let r = extract_fallback("a.ts", "", .TypeScript, 0)
+    supplement_fallback(mut r, "a.ts", "class Extra {}", .TypeScript, 1)
+    assert r.nodes.len() == 1 && r.edges.is_empty()
+    assert extract_fallback("a.yml", "class Fake {}", .Yaml, 0).nodes.len() == 1
+    let clean = extract_fallback("a.rb", "# class Ghost\n\"def ghost\"\n=begin\nclass Ghost\n=end", .Ruby, 0)
+    assert clean.nodes.len() == 1 && clean.unresolved_references.is_empty()
+}
+
+test "Swift multiline string and Java text block cannot introduce declarations" {
+    let swift = extract_fallback("s.swift", "struct Real {\n let s = \"\"\"\n func fake() {}\n \"\"\"\n func ok() {}\n}", .Swift, 3)
+    assert swift.nodes.len() == 4 && swift.nodes[3].name == "ok"
+    let java = extract_fallback("A.java", "class A {\n String s = \"\"\"\n class Fake {}\n \"\"\";\n}", .Java, 3)
+    assert java.nodes.len() == 3 && java.nodes[2].name == "s"
+}
+
+test "Go receiver and C++ qualified definitions attach to their declared types" {
+    let go = extract_fallback("a.pb.go", "type msgServer struct {}\nfunc (m *msgServer) Run() {\n send()\n}", .Go, 2)
+    assert go.nodes.len() == 3 && go.nodes[2].qualified_name == "msgServer::Run"
+    assert go.edges[1].source == go.nodes[1].id && go.unresolved_references[0].line == 3
+    let cpp = extract_fallback("a.cpp", "class A : public B { void run(); };\nvoid A::run() { work(); }", .Cpp, 2)
+    assert cpp.nodes.len() == 3 && cpp.nodes[2].qualified_name == "A::run"
+    assert cpp.edges[1].source == cpp.nodes[1].id && cpp.unresolved_references[0].reference_name == "B"
+}
+
+test "Python indentation and Pascal forward declarations bound executable ranges" {
+    let py = extract_fallback("a.py", "def a():\n    if ok:\n        work()\n\ndef b():\n    pass\n", .Python, 1)
+    assert py.nodes.len() == 3 && py.nodes[1].end_line == 3 && py.nodes[2].end_line == 6
+    let pas = extract_fallback("a.pas", "procedure Run;\nimplementation\nprocedure Run;\nbegin\n work();\nend;", .Pascal, 1)
+    assert pas.nodes.len() == 2 && pas.nodes[1].start_line == 3 && pas.nodes[1].end_line == 6
+    assert pas.unresolved_references[0].reference_name == "work"
+}
+
+test "Java new outside a method and plain construction have no anonymous type" {
+    let r = extract_fallback("A.java", "class A {\n Task t = new Task();\n void run() { new Task(); }\n}", .Java, 1)
+    assert r.nodes.len() == 4 && r.nodes[2].kind == .Property && r.nodes[3].kind == .Method
+    assert r.unresolved_references[1].reference_kind == .Instantiates
+}
+
+test "function reference is anchored to the declaring method at its byte column" {
+    let r = extract_fallback("a.ts", "class A { start() {\n  register(cb);\n } }", .TypeScript, 1)
+    let refs = r.unresolved_references
+    assert refs.len() == 2 && refs[1].reference_kind == .FunctionRef
+    assert refs[1].reference_name == "cb" && refs[1].line == 2 && refs[1].column == 11
+    assert refs[1].from_node_id == r.nodes[2].id
+}
+
+test "inline callbacks use their own method and PHP callable literals remain visible" {
+    let ts = extract_fallback("a.ts", "class A { first(){ use(cb); } last(){} }", .TypeScript, 0)
+    assert ts.unresolved_references[1].from_node_id == ts.nodes[2].id
+    let php = extract_fallback("a.php", "function run() { array_map('apply_it', $$xs); }", .Php, 0)
+    assert php.unresolved_references[1].reference_kind == .FunctionRef
+    assert php.unresolved_references[1].reference_name == "apply_it"
+}
+
+test "brace on next line preserves class and method nesting" {
+    let r = extract_fallback("A.java", "class A\n{\n void run()\n {\n  work();\n }\n}", .Java, 1)
+    assert r.nodes.len() == 3 && r.nodes[2].kind == .Method && r.nodes[2].end_line == 6
+    assert r.nodes[1].end_line == 7 && r.unresolved_references[0].line == 5
+}
+
+test "native annotated Java method anchors an anonymous class without duplicate method" {
+    let src = "class A {\n @Override\n public void run() {\n  new Task() { public void work() {} };\n }\n}"
+    let r = extract_fallback("A.java", "class A {\n void run() {\n\n\n }\n}", .Java, 1)
+    r.nodes[2].id = "native-run"
+    r.edges[1].target = "native-run"
+    supplement_fallback(mut r, "A.java", src, .Java, 2)
+    assert r.nodes.len() == 5 && r.edges.len() == 4
+    assert r.edges[2].source == "native-run" && r.nodes[3].name == "Task$$anon@4"
+}
+
+test "Ruby hooks reference class methods without declaring hook properties" {
+    let r = extract_fallback("a.rb", "class A\n before_action :check\n def check\n end\nend", .Ruby, 0)
+    assert r.nodes.len() == 3 && r.nodes[2].name == "check"
+    assert r.unresolved_references[0].reference_name == "this.check"
+    assert r.unresolved_references[0].from_node_id == r.nodes[1].id
+}
+
+test "only the returned create object contributes store actions" {
+    let src = "export const store = create(() => ({\n count: 1, save: (a, b) => persist(a, b),\n clear() { reset(); }, valid: function() { check(); }\n}));\nconst other = { pretend: () => bad() };"
+    let r = extract_fallback("a.ts", src, .TypeScript, 0)
+    assert r.nodes.len() == 6 && r.nodes[2].name == "save" && r.nodes[2].start_line == 2
+    assert r.nodes[3].name == "clear" && r.nodes[4].name == "valid"
+    assert r.nodes[5].name == "other"
+    assert r.edges[1].source == "file:a.ts" && r.unresolved_references[0].from_node_id == r.nodes[2].id
+    assert r.unresolved_references[0].reference_name == "persist"
+}

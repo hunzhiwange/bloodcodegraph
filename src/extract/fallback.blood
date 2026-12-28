@@ -1,0 +1,327 @@
+namespace bloodcodegraph.extract
+
+priv fn facade_container(kind: bloodcodegraph.model.NodeKind) -> bool {
+    match kind {
+        .Class | .Struct | .Interface | .Trait | .Enum | .Protocol => true,
+        _ => false,
+    }
+}
+
+priv fn facade_prefix(lines: Vec<str>, lang: bloodcodegraph.model.Language, path: str) -> str {
+    let marker = match lang {
+        .Java | .Scala | .Kotlin => "package ",
+        .Php | .CSharp => "namespace ",
+        _ => return path.clone(),
+    }
+    for line in lines {
+        let s = line.trim()
+        if s.starts_with(marker) {
+            let tail = s[marker.len()..s.len()].clone()
+            let fields = tail.replace("{", ";").split(";")
+            return fields[0].trim()
+        }
+    }
+    path.clone()
+}
+
+priv fn facade_add(mut r: bloodcodegraph.model.ExtractionResult, owner: u64, prefix: str,
+    decl: FacadeDecl, header: str, raw: str, line: u64) -> u64 {
+    let path = r.nodes[0].file_path.clone()
+    let lang = r.nodes[0].language
+    let name = decl.name.clone()
+    let kind = decl.kind
+    let parent = owner
+    let scope = if owner == 0 { prefix.clone() } else { r.nodes[owner].qualified_name.clone() }
+    if !decl.receiver.is_empty() {
+        scope = decl.receiver.clone()
+        for i in 1..r.nodes.len() {
+            if facade_container(r.nodes[i].kind) && r.nodes[i].name == scope { parent = i; break }
+        }
+    }
+    let id = bloodcodegraph.model.facade_node_id(path, kind, name, line)
+    let anon = name.contains("$$anon@")
+    let override_method = kind == .Method && r.nodes[parent].name.contains("$$anon@")
+    if override_method {
+        let base = bloodcodegraph.model.facade_node_id(path, .Method, r.nodes[parent].name, line)
+        id = "$base:$name"
+    }
+    let signature: Option<str> = if kind == .Property {
+        if decl.annotation.is_empty() { .None } else { .Some("${decl.annotation} $name") }
+    } else if anon || override_method || kind == .Interface || kind == .Function || kind == .Import ||
+        kind == .TypeAlias || lang == .Ruby || lang == .ObjC || !decl.receiver.is_empty() || owner == 0 && !facade_container(kind) {
+        .Some(raw.trim())
+    } else { .None }
+    let index = r.nodes.len()
+    let timestamp = r.nodes[0].updated_at
+    let source = r.nodes[parent].id.clone()
+    r.nodes.push(bloodcodegraph.model.Node {
+        id: id.clone(), kind, name: name.clone(), file_path: path.clone(), language: lang,
+        qualified_name: if kind == .Import { "$path::$name" } else { "$scope::$name" },
+        start_line: line, end_line: line, start_column: 0, end_column: raw.len(),
+        signature, visibility: decl.visibility, is_static: .Some(decl.is_static),
+        is_exported: .Some(header.starts_with("export ")), is_async: .Some(header.contains("async ")),
+        is_abstract: .Some(header.contains("abstract ")), updated_at: timestamp
+    })
+    r.edges.push(bloodcodegraph.model.Edge { source, target: id, kind: .Contains, line: .Some(line), column: .Some(0) })
+    if kind == .Import { facade_pending(mut r, index, name, .Imports, line, 0) }
+    if facade_container(kind) && !anon { facade_relations(mut r, index, header) }
+    if kind == .Property && !decl.annotation.is_empty() {
+        for token in std.text.split_whitespace(decl.annotation.replace("<", " ").replace(">", " ").replace(",", " ")) {
+            let ty = facade_word(token)
+            if !ty.is_empty() && ty.byte(0) >= 65 && ty.byte(0) <= 90 {
+                facade_pending(mut r, index, ty, .References, line, 0)
+            }
+        }
+    }
+    if kind == .Function || kind == .Method {
+        if (try header.find("=>")) is .Ok(pos) { facade_calls(mut r, index, header[pos + 2..header.len()], line) }
+    }
+    index
+}
+
+priv struct FacadeScope {
+    priv owner: u64
+    priv declaration: bool
+    priv store: bool = false
+    priv indent: u64
+}
+
+priv fn facade_close(mut r: bloodcodegraph.model.ExtractionResult, mut stack: Vec<FacadeScope>, line: u64) {
+    if stack.len() <= 1 { return }
+    let frame = stack.pop() catch { std.NotFound {} => return }
+    if frame.declaration { r.nodes[frame.owner].end_line = line }
+}
+
+priv fn ruby_opens(s: str) -> bool {
+    match facade_word(s) {
+        "if" | "unless" | "while" | "until" | "case" | "begin" | "for" | "module" => true,
+        _ => s.ends_with(" do") || s.contains(" do |"),
+    }
+}
+
+priv fn facade_segment(mut r: bloodcodegraph.model.ExtractionResult, mut stack: Vec<FacadeScope>,
+    prefix: str, s: str, raw: str, line: u64, indent: u64, opens: bool) -> u64 {
+    let lang = r.nodes[0].language
+    if (lang == .Ruby || lang == .Pascal) && s == "end" || lang == .ObjC && s == "@end" {
+        facade_close(mut r, mut stack, line)
+        return 0
+    }
+    let owner = stack[stack.len() - 1].owner
+    let kind = r.nodes[owner].kind
+    let child = owner
+    let js = lang == .TypeScript || lang == .Tsx || lang == .Jsx || lang == .JavaScript
+    let store = js && s.starts_with("export const ") && s.contains("create(") && s.ends_with("=> (")
+    if stack[stack.len() - 1].store {
+        if store_action(s, opens) is .Some(action) {
+            child = facade_add(mut r, 0, prefix, action, s, s, line)
+        }
+    } else if kind == .Method || kind == .Function {
+        facade_calls(mut r, owner, s, line)
+        if lang == .Java && kind == .Method && opens {
+            let pos = s.find("new ") ?? s.len()
+            if pos < s.len() && (pos == 0 || !ref_word(s.byte(pos - 1))) {
+                let tail = s[pos + 4..s.len()].trim()
+                let base = facade_word(tail)
+                if !base.is_empty() && tail[base.len()..tail.len()].trim() == "()" {
+                    let decl = FacadeDecl { name: "${base}$$anon@$line", kind: .Class }
+                    child = facade_add(mut r, owner, prefix, decl, s, raw, line)
+                    facade_pending(mut r, child, base, .Extends, line, pos)
+                }
+            }
+        }
+    } else if !s.is_empty() {
+        let parent = if owner > 0 { r.nodes[owner].name.clone() } else { "" }
+        if facade_header(s, lang, parent, opens) is .Some(decl) {
+            if !decl.name.is_empty() {
+                child = facade_add(mut r, owner, prefix, decl, s, raw, line)
+            }
+        }
+    }
+    let block = child != owner && (facade_container(r.nodes[child].kind) || r.nodes[child].kind == .Function || r.nodes[child].kind == .Method)
+    if opens || lang == .Pascal && (block || s == "begin") || lang == .Ruby && (block || ruby_opens(s)) || lang == .Python && block && s.ends_with(":") ||
+        lang == .ObjC && s.starts_with("@implementation ") {
+        stack.push(FacadeScope { owner: if block { child } else { owner }, declaration: block, store, indent })
+    }
+    child
+}
+
+// Extend the common scanner only where a triple delimiter spans physical lines.
+priv fn facade_code(source: str, lang: bloodcodegraph.model.Language) -> str {
+    if (lang != .Swift && lang != .Java && lang != .Kotlin && lang != .CSharp) || !source.contains("\"\"\"") {
+        return mask_non_code(source, lang)
+    }
+    let bytes = std.bytes.of_str(source)
+    let i: u64 = 0
+    while i < source.len() {
+        let end = if scan_at(source, i, "\"\"\"") { quote_end(source, i, 3, true, false) }
+            else { scan_span(source, i, lang, false).end }
+        if end == i { i += 1; continue }
+        for j in i..end {
+            if source.byte(j) != 10 { bytes[j] = 32 }
+        }
+        i = end
+    }
+    std.text.from_utf8(bytes) ?? ""
+}
+
+priv fn pascal_body(lines: Vec<str>, start: u64) -> Option<u64> {
+    for j in start..lines.len() {
+        let s = lines[j].trim()
+        if s == "begin" || s.starts_with("begin ") { return .Some(j) }
+        if s == "implementation" || s == "end." || s.starts_with("procedure ") || s.starts_with("function ") ||
+            s.starts_with("constructor ") || s.starts_with("destructor ") { break }
+    }
+    .None
+}
+
+/// Standalone facade path for unavailable parsers. Normal parsing uses supplement_fallback.
+pub fn extract_fallback(path: str, source: str, lang: bloodcodegraph.model.Language, indexed_at: i64) -> bloodcodegraph.model.ExtractionResult {
+    let raw = source.lines()
+    let parts = path.split("/")
+    let last: u64 = if raw.is_empty() { 1 } else { raw.len() }
+    let file = bloodcodegraph.model.Node {
+        id: bloodcodegraph.model.file_node_id(path), name: parts[parts.len() - 1].clone(), kind: .File,
+        file_path: path.clone(), qualified_name: path.clone(), language: lang, updated_at: indexed_at,
+        start_line: 1, start_column: 0, end_line: last, end_column: 0,
+        is_exported: .Some(false), is_async: .Some(false), is_static: .Some(false), is_abstract: .Some(false)
+    }
+    let r = bloodcodegraph.model.ExtractionResult { nodes: [file], edges: [], unresolved_references: [], errors: [], duration_ms: 0 }
+    if extraction_action(lang) != .Native || lang == .Pascal && is_pascal_form(path) { return r }
+    let code = facade_code(source, lang)
+    let lines = code.lines()
+    let prefix = facade_prefix(lines, lang, path)
+    let stack: Vec<FacadeScope> = [FacadeScope { owner: 0, declaration: false, indent: 0 }]
+    let previous: u64 = 1
+    let begin_line = lines.len()
+    let delayed_brace = false
+    let nesting: u64 = 0
+    // PHP callable names can be string literals. The shared scanner validates their call context.
+    let candidates = scan_function_refs(if lang == .Php { source } else { code }, lang)
+    let cursor: u64 = 0
+    for i in 0..lines.len() {
+        let text = lines[i].clone()
+        if text.trim().is_empty() { continue }
+        let indent = text.find(text.trim()) ?? 0
+        if lang == .Python {
+            while stack.len() > 1 && stack[stack.len() - 1].indent >= indent {
+                facade_close(mut r, mut stack, previous)
+            }
+        }
+        if lang == .Pascal {
+            if text.trim().starts_with("procedure ") || text.trim().starts_with("function ") {
+                let .Some(body) = pascal_body(lines, i + 1) else { continue }
+                begin_line = body
+            }
+            if i == begin_line { text = text.trim()[5..text.trim().len()].trim() }
+        }
+        previous = i + 1
+        let start: u64 = 0
+        for j in 0..=text.len() {
+            let b: u8 = if j == text.len() { 0 } else { text.byte(j) }
+            if stack[stack.len() - 1].store {
+                if b == 40 || b == 91 { nesting += 1 }
+                if (b == 41 || b == 93) && nesting > 0 { nesting -= 1 }
+            }
+            let separator = stack[stack.len() - 1].store && b == 44 && nesting == 0
+            if j < text.len() && b != 123 && b != 125 && b != 59 && !separator { continue }
+            let s = text[start..j].trim()
+            if delayed_brace && b == 123 && s.is_empty() {
+                delayed_brace = false
+                start = j + 1
+                continue
+            }
+            if !s.is_empty() || b == 123 {
+                delayed_brace = j == text.len() && i + 1 < lines.len() && lines[i + 1].trim().starts_with("{")
+                let owner = facade_segment(mut r, mut stack, prefix, s, raw[i], i + 1, indent, b == 123 || delayed_brace)
+                // A single physical line may contain several sibling bodies.
+                while cursor < candidates.len() && candidates[cursor].line <= i + 1 {
+                    let c = candidates[cursor]
+                    if c.line == i + 1 && c.column >= j { break }
+                    if c.line == i + 1 && c.column >= start {
+                        facade_pending(mut r, owner, c.name, .FunctionRef, c.line, c.column)
+                    }
+                    cursor += 1
+                }
+            }
+            if b == 125 { facade_close(mut r, mut stack, i + 1) }
+            start = j + 1
+        }
+    }
+    while stack.len() > 1 { facade_close(mut r, mut stack, previous) }
+    r
+}
+
+priv fn facade_needed(r: bloodcodegraph.model.ExtractionResult, path: str, lang: bloodcodegraph.model.Language, code: str) -> bool {
+    let has_type = false
+    let qualified = false
+    for n in r.nodes {
+        if n.file_path != path { continue }
+        if facade_container(n.kind) { has_type = true }
+        if (n.kind == .Function || n.kind == .Method) && n.qualified_name.contains("::") { qualified = true }
+    }
+    match lang {
+        .Java | .Php => true,
+        .Ruby => code.contains("def ") || code.contains("="),
+        .Swift => code.contains("func ") || code.contains("static let "),
+        .Go => path.ends_with(".pb.go") || code.contains("type msgServer"),
+        .ObjC => !has_type,
+        .CSharp => !has_type || code.contains("const ") || code.contains("readonly "),
+        .Cpp | .C => !qualified && code.contains("::") || code.contains("*") && (code.contains("class ") || code.contains("struct ")) || code.contains("const "),
+        .Scala | .Kotlin => code.contains("val ") || code.contains("var "),
+        _ => false,
+    }
+}
+
+priv fn facade_key(n: bloodcodegraph.model.Node, line: u64) -> str {
+    let family = match n.kind {
+        .Function | .Method => "callable",
+        .Field | .Property | .Constant | .Variable => "value",
+        _ => if facade_container(n.kind) { "type" } else { n.kind.key() },
+    }
+    "$family:$line:${n.name}"
+}
+
+/// Native declarations win. Only new children and their pending references are appended.
+/// The first native declaration at a matching location anchors any missing children.
+pub fn supplement_fallback(mut r: bloodcodegraph.model.ExtractionResult, path: str, source: str,
+    lang: bloodcodegraph.model.Language, indexed_at: i64) {
+    let code = facade_code(source, lang)
+    if !facade_needed(r, path, lang, code) { return }
+    let lines = code.lines()
+    let extra = extract_fallback(path, source, lang, indexed_at)
+    let existing = Map.new<str, str>()
+    let ids = Map.new<str, str>()
+    let added = Set.new<str>()
+    for n in r.nodes {
+        if n.file_path != path { continue }
+        if n.kind == .File { ids.insert(extra.nodes[0].id.clone(), n.id.clone()) }
+        // Native ranges may start at the first annotation above a declaration.
+        let line = n.start_line
+        while line > 0 && line <= lines.len() {
+            let key = facade_key(n, line)
+            if !existing.contains(key) { existing.insert(key, n.id.clone()) }
+            if line >= n.end_line || !lines[line - 1].trim().starts_with("@") { break }
+            line += 1
+        }
+    }
+    for n in extra.nodes {
+        if n.kind == .File && ids.contains(n.id) { continue }
+        let key = facade_key(n, n.start_line)
+        if existing.lookup(key) is .Some(id) {
+            ids.insert(n.id.clone(), id)
+        } else {
+            existing.insert(key, n.id.clone())
+            let _ = added.insert(n.id.clone())
+            r.nodes.push(n.clone())
+        }
+    }
+    for edge in extra.edges {
+        if !added.contains(edge.target) { continue }
+        let e = edge.clone()
+        e.source = ids.get(edge.source) ?? edge.source.clone()
+        r.edges.push(e)
+    }
+    for pending in extra.unresolved_references {
+        if added.contains(pending.from_node_id) { r.unresolved_references.push(pending.clone()) }
+    }
+}
