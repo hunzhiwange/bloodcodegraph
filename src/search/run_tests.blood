@@ -1,0 +1,159 @@
+namespace bloodcodegraph.search
+
+priv fn entry(id: str, name: str, path: str) -> bloodcodegraph.model.Node {
+    bloodcodegraph.model.Node {
+        id: id.clone(), name: name.clone(), qualified_name: "scope::$name", file_path: path.clone(),
+        kind: .Function, language: .Rust, start_line: 1, end_line: 1,
+        start_column: 0, end_column: 1, updated_at: 0
+    }
+}
+
+priv fn ids(rows: Vec<SearchResult>) -> Vec<str> {
+    rows.map { r => r.node.id.clone() }
+}
+
+test "exact supplement from window two appears once and adjacent pages preserve order" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let db = bloodcodegraph.db.open_graph(tmp.path(), "")?
+        defer db.close()
+        let nodes: Vec<bloodcodegraph.model.Node> = [entry("exact", "item", "z.rs"), entry("outside", "item", "a.js")]
+        for i in 100..619 {
+            let n = entry("id$i", "item$i", "a.rs")
+            n.start_line = i
+            n.end_line = i
+            if i < 200 || (i >= 220 && i < 600) { n.kind = .Variable }
+            nodes.push(move n)
+        }
+        db.insert_nodes(nodes)?
+        let query = "item path:.rs"
+        let parsed = parse_query(query)
+        let pool = candidates(db, filters_for(db, parsed, SearchOptions {})?, parsed, 1000)?
+        assert pool.len() == 520 && pool[519].node.id == "exact"
+        let all = ids(search_nodes(db, query, SearchOptions { limit: .Some(600) })?)
+        let left = ids(search_nodes(db, query, SearchOptions { limit: .Some(500) })?)
+        let right = ids(search_nodes(db, query, SearchOptions { limit: .Some(20), offset: 500 })?)
+        assert all.len() == 520 && left.len() == 500 && right.len() == 20
+        assert all[0] == "exact" && all[1] == "id200" && all[501] == "id600"
+        let seen = Set.new<str>()
+        for id in right { left.push(id.clone()) }
+        for i in 0..all.len() {
+            assert all[i] == left[i] && !seen.contains(all[i]) && all[i] != "outside"
+            let _ = seen.insert(all[i].clone())
+        }
+        assert search_nodes(db, query, SearchOptions { offset: 520 })?.is_empty()
+    }
+}
+
+test "filters apply before limit to listings and full text" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let db = bloodcodegraph.db.open_graph(tmp.path(), "")?
+        defer db.close()
+        db.insert_nodes([entry("a", "Render", "src/a.rs"), entry("b", "render", "src/mod/b.rs"),
+            entry("c", "render", "src/generated/b.rs"), entry("d", "render", "xsrc/mod/b.rs"),
+            entry("e", "Étude", "École.rs")])?
+        let opt = SearchOptions { include_patterns: ["src/**/*.rs"], exclude_patterns: ["**/generated/**"], case_sensitive: true, limit: .Some(1) }
+        assert ids(search_nodes(db, "render", opt)?) == ["b"]
+        opt.case_sensitive = false
+        opt.limit = .Some(10)
+        assert ids(search_nodes(db, "render kind:function lang:rust", opt)?) == ["a", "b"]
+        opt.offset = 1
+        assert ids(search_nodes(db, "name:RENDER", opt)?) == ["b"]
+        let q = "name:étude path:école"
+        assert ids(search_nodes(db, q, SearchOptions {})?) == ["e"]
+        assert search_nodes(db, q, SearchOptions { case_sensitive: true })?.is_empty()
+        assert search_nodes(db, "", SearchOptions { limit: .Some(0) })?.is_empty()
+    }
+}
+
+test "FTS terms, literal fallback, typo distance and empty pages" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let db = bloodcodegraph.db.open_graph(tmp.path(), "")?
+        defer db.close()
+        let docs = entry("docs", "guide", "notes.rs")
+        docs.docstring = .Some("manual")
+        db.insert_nodes([entry("exact", "alpha", "src/a.rs"), entry("other", "alphabet", "src/b.rs"),
+            entry("beta", "beta", "lib/b.rs"), entry("quote", "O'Brien", "src/c.rs"), docs.clone(),
+            entry("wild", "A%_B", "w.rs"), entry("plain", "AXXB", "x.rs")])?
+        let opt = SearchOptions {}
+        assert ids(search_nodes(db, "alpha", opt)?) == ["exact", "other"]
+        assert ids(search_nodes(db, "alpha beta path:src name:alpha", opt)?) == ["exact", "other"]
+        // The O prefix also matches the zero-weight FTS id column.
+        assert ids(search_nodes(db, "O'Brien", opt)?) == ["quote", "other"]
+        assert ids(search_nodes(db, "manual", opt)?) == ["docs"]
+        assert ids(search_nodes(db, "cope", opt)?) == ["wild", "plain", "quote", "exact", "other", "beta", "docs"]
+        assert ids(search_nodes(db, "scope::alpha", SearchOptions { case_sensitive: true })?) == ["exact", "other"]
+        assert ids(search_nodes(db, "%_", opt)?) == ["wild"]
+        assert ids(search_nodes(db, "lph", opt)?) == ["exact", "other"]
+        assert ids(search_nodes(db, "alphx", opt)?) == ["exact"]
+        assert search_nodes(db, "alphx", SearchOptions { offset: 1 })?.is_empty()
+        assert search_nodes(db, "unmatchedtoken", opt)?.is_empty()
+        assert search_nodes(db, "'", opt)?.is_empty()
+        assert search_nodes(db, "alpha kind:class", opt)?.is_empty()
+        assert search_nodes(db, "alpha lang:python", opt)?.is_empty()
+    }
+}
+
+test "path patterns respect separators and match one unicode character" {
+    assert matches_search_path("?.rs", "a/树.rs")
+    assert !matches_search_path("src/*.rs", "src/b/c.rs")
+    assert !matches_search_path("b.rs", "src/ab.rs")
+    assert matches_search_path("src/**/b.rs", "src/b.rs")
+    assert matches_search_path("src/**/b.rs", "src/a/c/b.rs")
+}
+
+test "exact name lookup boosts distinctive files and substring lookup excludes prefixes" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let db = bloodcodegraph.db.open_graph(tmp.path(), "")?
+        defer db.close()
+        let nodes: Vec<bloodcodegraph.model.Node> = [entry("unique", "anchor", "9.rs"), entry("sub", "preRun", "a.rs")]
+        for i in 0..10 { nodes.push(entry("run$i", "run", "$i.rs")) }
+        db.insert_nodes(nodes)?
+        let hits = find_nodes_by_exact_name(db, ["RUN", "anchor", "run"], SearchOptions { limit: .Some(3) })?
+        assert ids(hits) == ["run9", "unique", "run0"]
+        assert hits[0].score == 21.0 && hits[2].score == 1.0
+        assert ids(find_nodes_by_name_substring(db, "run", SearchOptions {}, true)?) == ["sub"]
+    }
+}
+
+test "name and path bonuses distinguish source, test and project tokens" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let db = bloodcodegraph.db.open_graph(tmp.path(), "")?
+        defer db.close()
+        db.insert_nodes([entry("src", "FindUser", "project/user.rs"),
+            entry("test", "FindUser", "src/user_test.rs")])?
+        let hits = search_nodes(db, "findUser", SearchOptions {})?
+        assert ids(hits) == ["src", "test"]
+        assert hits[0].score > 103.0 && hits[0].score < 103.1
+        assert hits[1].score > 88.0 && hits[1].score < 88.1
+        let query = "project findUser"
+        let normal = search_nodes(db, query, SearchOptions {})?
+        let filtered = search_nodes(db, query, SearchOptions { project_name_tokens: ["project"] })?
+        assert normal[0].score - filtered[0].score == 5.0
+    }
+}
+
+test "MATCH evaluation errors permit fallback while invalid SQL propagates" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let db = bloodcodegraph.db.open_graph(tmp.path(), "")?
+        defer db.close()
+        db.insert_node(entry("n", "fallback", "src/a.rs"))?
+        let f = Filters {}
+        let hits = select_hits(db, f,
+            "SELECT nodes.*, 1.0 FROM nodes_fts JOIN nodes ON nodes_fts.id=nodes.id WHERE nodes_fts MATCH ?",
+            ["("], "", 10, 0, true)?
+        assert hits.is_empty()
+        assert (try select_hits(db, f, "SELECT * FROM missing_table", [], "", 10, 0, true)).is_err()
+    }
+}

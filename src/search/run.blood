@@ -1,0 +1,422 @@
+namespace bloodcodegraph.search
+
+pub struct SearchOptions {
+    pub kinds: Vec<bloodcodegraph.model.NodeKind> = []
+    pub languages: Vec<bloodcodegraph.model.Language> = []
+    pub include_patterns: Vec<str> = []
+    pub exclude_patterns: Vec<str> = []
+    pub case_sensitive: bool = false
+    pub offset: u64 = 0
+    pub limit: Option<u64> = .None
+    pub project_name_tokens: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct SearchResult {
+    pub node: bloodcodegraph.model.Node
+    pub score: f64
+    @std.Json(omit_empty) pub highlights: Option<Vec<str>> = .None
+}
+
+priv const RANK_WINDOW: u64 = 500
+
+// Reachable UTF-8 boundaries after each pattern token. **/ also matches zero directories.
+pub fn matches_search_path(pattern: str, path: str) -> bool {
+    let p = if pattern.contains("/") { pattern.clone() } else { "**/$pattern" }
+    let row: Vec<bool> = [true]
+    for i in 0..path.len() { row.push(false) }
+    let i: u64 = 0
+    while i < p.len() {
+        let token = std.text.decode_char(p, i)
+        i += token.len
+        let star = token.c == '*'
+        let deep = star && i < p.len() && p.byte(i) == 42
+        if deep { i += 1 }
+        let dirs = deep && i < p.len() && p.byte(i) == 47
+        if dirs { i += 1 }
+        let j: u64 = 0
+        let prev = row[0]
+        row[0] = star && prev
+        let active = prev
+        while j < path.len() {
+            let d = std.text.decode_char(path, j)
+            j += d.len
+            let old = row[j]
+            if star {
+                active = active && (if deep { d.c != '\n' } else { d.c != '/' })
+                row[j] = old || (active && (!dirs || d.c == '/'))
+                active = active || old
+            } else {
+                row[j] = prev && (if token.c == '?' { d.c != '/' } else { d.c == token.c })
+            }
+            prev = old
+        }
+    }
+    row[path.len()]
+}
+
+priv struct Filters {
+    sql: str = ""
+    args: Vec<str> = []
+}
+
+priv fn Filters.include(mut f: Filters, column: str, json: str) {
+    f.sql.push(" AND nodes.$column IN (SELECT value FROM json_each(?))")
+    f.args.push(json.clone())
+}
+
+priv fn Filters.substring(mut f: Filters, db: bloodcodegraph.db.Connection, column: str, values: Vec<str>, sensitive: bool)
+    needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    if values.is_empty() { return }
+    if !sensitive && some_string(values, { v => std.text.char_count(v) != v.len() }) {
+        let folded = values.map { v => std.text.lower(v) }
+        let matches: Vec<str> = []
+        for value in db.graph_strings("SELECT DISTINCT $column FROM nodes")? {
+            let lower = std.text.lower(value)
+            if some_string(folded, { needle => lower.contains(needle) }) { matches.push(value.clone()) }
+        }
+        f.include(column, std.json.encode(matches))
+        return
+    }
+    f.sql.push(" AND (")
+    for i in 0..values.len() {
+        if i > 0 { f.sql.push(" OR ") }
+        if sensitive { f.sql.push("instr(nodes.$column, ?) > 0") }
+        else { f.sql.push("instr(lower(nodes.$column), lower(?)) > 0") }
+        f.args.push(values[i].clone())
+    }
+    f.sql.push(")")
+}
+
+priv fn filters_for(db: bloodcodegraph.db.Connection, q: ParsedQuery, opt: SearchOptions) -> Filters
+    needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let f = Filters {}
+    let kinds = opt.kinds.clone()
+    let languages = opt.languages.clone()
+    kinds.append_copy(q.kinds)
+    languages.append_copy(q.languages)
+    if !kinds.is_empty() { f.include("kind", std.json.encode(kinds)) }
+    if !languages.is_empty() { f.include("language", std.json.encode(languages)) }
+    f.substring(db, "file_path", q.path_filters, opt.case_sensitive)?
+    f.substring(db, "name", q.name_filters, opt.case_sensitive)?
+    if opt.case_sensitive && !q.text.is_empty() {
+        f.sql.push(" AND (instr(nodes.name, ?) > 0 OR instr(nodes.qualified_name, ?) > 0)")
+        f.args.push(q.text.clone())
+        f.args.push(q.text.clone())
+    }
+    if !opt.include_patterns.is_empty() || !opt.exclude_patterns.is_empty() {
+        let paths: Vec<str> = []
+        for path in db.graph_strings("SELECT DISTINCT file_path FROM nodes")? {
+            if !opt.include_patterns.is_empty() && !some_string(opt.include_patterns, { p => matches_search_path(p, path) }) { continue }
+            if some_string(opt.exclude_patterns, { p => matches_search_path(p, path) }) { continue }
+            paths.push(path.clone())
+        }
+        f.include("file_path", std.json.encode(paths))
+    }
+    f
+}
+
+// Only MATCH evaluation errors permit fallback. Binding, schema and decoding errors propagate.
+priv fn select_hits(db: bloodcodegraph.db.Connection, f: Filters, sql: str, args: Vec<str>, tail: str, limit: u64, offset: u64, fts: bool)
+    -> Vec<SearchResult> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let cap = std.num.min(limit, 9223372036854775807)
+    let stmt = db.prepare("$sql${f.sql} $tail LIMIT $cap OFFSET $offset")?
+    defer stmt.finalize()
+    let index: i32 = 1
+    for v in args { stmt.bind(index, .Text(v.clone()))?; index += 1 }
+    for v in f.args { stmt.bind(index, .Text(v.clone()))?; index += 1 }
+    let out: Vec<SearchResult> = []
+    loop {
+        let more = stmt.step() catch {
+            bloodcodegraph.db.SqlError { code, message } => {
+                if fts { return [] }
+                fail bloodcodegraph.db.SqlError { code: code, message: message }
+            }
+        }
+        if !more { break }
+        let .Real(score) = stmt.column(21)? else { fail bloodcodegraph.db.bad_column(21) }
+        out.push(SearchResult { node: stmt.read_node()?, score: if fts { -score } else { score } })
+    }
+    out
+}
+
+priv fn some_string(values: Vec<str>, pred: |str| -> bool) -> bool {
+    for v in values { if pred(v) { return true } }
+    false
+}
+
+priv fn fuzzy_hits(db: bloodcodegraph.db.Connection, f: Filters, text: str, cap: u64) -> Vec<SearchResult>
+    needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let lower = std.text.lower(text)
+    let bound: u64 = if lower.len() <= 4 { 1 } else { 2 }
+    let buckets: Vec<Vec<str>> = [[], [], []]
+    // get_all_node_names returns distinct names in binary order.
+    for name in db.get_all_node_names()? {
+        let dist = bounded_edit_distance(std.text.lower(name), lower, bound)
+        if dist <= bound { buckets[dist].push(name.clone()) }
+    }
+    let out: Vec<SearchResult> = []
+    let remaining = std.num.min(cap, std.u64.MAX / 2) * 2
+    for dist in 0..=bound {
+        for name in buckets[dist] {
+            if remaining == 0 || out.len() == cap { return out }
+            remaining -= 1
+            let rows = select_hits(db, f, "SELECT nodes.*, 1.0 / (1 + $dist) FROM nodes WHERE name = ?",
+                [name.clone()], "ORDER BY file_path, start_line, id", cap - out.len(), 0, false)?
+            out.append_cloned(rows)
+        }
+    }
+    out
+}
+
+priv fn candidates(db: bloodcodegraph.db.Connection, f: Filters, q: ParsedQuery, cap: u64) -> Vec<SearchResult>
+    needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    if q.match_param() is .Some(param) {
+        let rows = select_hits(db, f,
+            "SELECT nodes.*, bm25(nodes_fts,0,20,5,1,2) AS score FROM nodes_fts JOIN nodes ON nodes_fts.id=nodes.id WHERE nodes_fts MATCH ?",
+            [param.clone()], "ORDER BY score, nodes.file_path, nodes.start_line, nodes.id", cap, 0, true)?
+        if !rows.is_empty() { return rows }
+    }
+    if q.text.len() < 2 { return [] }
+    let rows = select_hits(db, f, r#"SELECT nodes.*, CASE
+        WHEN name = ?1 THEN 1.0
+        WHEN instr(lower(name),lower(?1)) = 1 THEN 0.9
+        WHEN instr(lower(name),lower(?1)) > 0 THEN 0.8
+        ELSE 0.7 END AS score FROM nodes
+        WHERE (instr(lower(name),lower(?1)) > 0 OR instr(lower(qualified_name),lower(?1)) > 0)"#,
+        [q.text.clone()], "ORDER BY score DESC, length(name), file_path, start_line, id", cap, 0, false)?
+    if !rows.is_empty() || q.text.len() < 3 { return rows }
+    fuzzy_hits(db, f, q.text, cap)?
+}
+
+pub fn kind_bonus(kind: bloodcodegraph.model.NodeKind) -> f64 {
+    match kind {
+        .Function | .Method => 10.0,
+        .Interface | .Trait | .Route | .Protocol => 9.0,
+        .Class | .Component => 8.0,
+        .TypeAlias | .Struct => 6.0,
+        .Enum => 5.0,
+        .Module | .Namespace => 4.0,
+        .Property | .Field | .Constant | .EnumMember => 3.0,
+        .Variable => 2.0,
+        .Import | .Export => 1.0,
+        .Parameter | .File => 0.0,
+    }
+}
+
+priv struct Ranking {
+    compact: str = ""
+    tokens: Vec<str> = []
+    parts: Vec<str> = []
+    paths: Vec<Vec<str>> = []
+    test_query: bool = false
+}
+
+priv fn ranking(text: str, project: Vec<str>) -> Ranking {
+    let lower = std.text.ascii_lower_str(text)
+    let r = Ranking { test_query: lower.contains("test") || lower.contains("spec") }
+    let words = std.text.split_whitespace(text)
+    for word in words {
+        let token = std.text.ascii_lower_str(word)
+        r.compact.push(token)
+        if token.len() >= 2 { r.tokens.push(move token) }
+        if !project.contains(normalize_name_token(word)) { r.paths.push(extract_search_terms(word, false)) }
+    }
+    if r.paths.is_empty() {
+        for word in words { r.paths.push(extract_search_terms(word, false)) }
+    }
+    for part in std.text.split_whitespace(text.replace("_"," ").replace("."," ").replace("-"," ")) {
+        let start: u64 = 0
+        for i in 1..=part.len() {
+            if i == part.len() || camel_boundary(part, i, false) {
+                if i - start >= 2 { r.parts.push(std.text.ascii_lower_str(part[start..i].clone())) }
+                start = i
+            }
+        }
+    }
+    r
+}
+
+priv fn Ranking.name_bonus(r: Ranking, raw: str) -> f64 {
+    let name = std.text.ascii_lower_str(raw)
+    if name == r.compact { return 80.0 }
+    if r.tokens.len() > 1 && r.tokens.contains(name) { return 60.0 }
+    if name.starts_with(r.compact) {
+        return 10.0 + ((30 * r.compact.len() + name.len() / 2) / name.len()).to_f64()
+    }
+    if r.parts.len() > 1 && !some_string(r.parts, { t => !name.contains(t) }) { return 15.0 }
+    if name.contains(r.compact) { 10.0 } else { 0.0 }
+}
+
+pub fn is_test_file(raw: str) -> bool {
+    let path = raw.replace("\\", "/")
+    let pieces = path.split("/")
+    for i in 0..pieces.len() - 1 {
+        let dir = pieces[i]
+        if dir.ends_with("Test") || dir.ends_with("Tests") || dir.ends_with("Spec") { return true }
+        match std.text.ascii_lower_str(dir) {
+            "test" | "tests" | "spec" | "specs" | "integration" | "sample" | "samples" |
+            "example" | "examples" | "fixture" | "fixtures" | "benchmark" | "benchmarks" |
+            "demo" | "demos" => return true,
+            "__tests__" | "testing" | "testlib" => { if i > 0 { return true } },
+            _ => (),
+        }
+    }
+    let file = pieces[pieces.len() - 1]
+    let lower = std.text.ascii_lower_str(file)
+    if lower.starts_with("test_") || lower.starts_with("test.") { return true }
+    let dot = std.text.rfind(file, ".") catch { _ => return false }
+    if dot + 1 == file.len() { return false }
+    for i in dot + 1..file.len() { if !std.text.is_ascii_alnum(file.byte(i)) { return false } }
+    let stem = file[0..dot].clone()
+    for suffix in ["Test", "Tests", "TestCase", "Tester", "Spec", "Specs"] {
+        if stem.ends_with(suffix) { return true }
+    }
+    let parts = lower[0..dot].clone().replace("_",".").replace("-",".").split(".")
+    match parts[parts.len() - 1] {
+        "test" | "tests" | "spec" | "specs" => true,
+        _ => false,
+    }
+}
+
+priv fn Ranking.path_bonus(r: Ranking, raw: str) -> f64 {
+    let path = std.text.ascii_lower_str(raw.replace("\\", "/"))
+    let slash = std.text.rfind(path, "/") ?? path.len()
+    let start = if slash == path.len() { 0 } else { slash + 1 }
+    let file = path[start..path.len()].clone()
+    let dir = path[0..start].clone()
+    let score = if !r.test_query && is_test_file(raw) { -15.0 } else { 0.0 }
+    for terms in r.paths {
+        if some_string(terms, { t => file.contains(t) }) { score += 10.0 }
+        if some_string(terms, { t => dir.contains(t) }) { score += 5.0 }
+        else if some_string(terms, { t => path.contains(t) }) { score += 3.0 }
+    }
+    score
+}
+
+priv fn rank_order(a: SearchResult, b: SearchResult) -> std.Ordering {
+    if a.score > b.score { return .Less }
+    if a.score < b.score { return .Greater }
+    if a.node.name != b.node.name { return std.text.cmp(a.node.name, b.node.name) }
+    if a.node.file_path != b.node.file_path { return std.text.cmp(a.node.file_path, b.node.file_path) }
+    if a.node.start_line != b.node.start_line { return a.node.start_line.cmp(b.node.start_line) }
+    std.text.cmp(a.node.id, b.node.id)
+}
+
+priv fn rank_window(mut rows: Vec<SearchResult>, r: Ranking) {
+    for i in 0..rows.len() {
+        let node = rows[i].node
+        let bonus = kind_bonus(node.kind) + r.path_bonus(node.file_path) + r.name_bonus(node.name)
+        rows[i].score += bonus
+    }
+    rows.sort_by({ a, b => rank_order(a, b) })
+}
+
+pub fn search_nodes(db: bloodcodegraph.db.Connection, query: str, opt: SearchOptions)
+    -> Vec<SearchResult> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let limit = opt.limit ?? 100
+    if limit == 0 || opt.offset >= 9223372036854775807 { return [] }
+    let q = parse_query(query)
+    let f = filters_for(db, q, opt)?
+    let end = opt.offset + std.num.min(limit, 9223372036854775807 - opt.offset)
+    if q.text.is_empty() {
+        return select_hits(db, f, "SELECT nodes.*, 1.0 FROM nodes WHERE 1", [],
+            "ORDER BY name, file_path, start_line, id", limit, opt.offset, false)?
+    }
+    let cap = ((end + RANK_WINDOW - 1) / RANK_WINDOW) * RANK_WINDOW
+    let pool = candidates(db, f, q, cap)?
+    if pool.is_empty() { return [] }
+    let r = ranking(q.text, opt.project_name_tokens)
+    let first = pool.slice(0, std.num.min(pool.len(), RANK_WINDOW))
+    let seen = Set.new<str>()
+    let best = 0.0
+    for hit in first {
+        let _ = seen.insert(hit.node.id.clone())
+        if hit.score > best { best = hit.score }
+    }
+    for term in q.exact_terms() {
+        let extra = select_hits(db, f, "SELECT nodes.*, 1.0 FROM nodes WHERE name = ? COLLATE NOCASE",
+            [term.clone()], "ORDER BY file_path, start_line, id", 20, 0, false)?
+        for hit in extra {
+            if seen.insert(hit.node.id.clone()) {
+                first.push(SearchResult { node: hit.node.clone(), score: best })
+            }
+        }
+    }
+    rank_window(mut first, r)
+    // Deduplicate after chunking: moving a later hit into the first window
+    // must never promote a candidate across another window boundary.
+    let page = first.slice(std.num.min(opt.offset, first.len()), std.num.min(end, first.len()))
+    let position = first.len()
+    let at = RANK_WINDOW
+    while at < pool.len() && position < end {
+        let chunk = pool.slice(at, std.num.min(at + RANK_WINDOW, pool.len()))
+        rank_window(mut chunk, r)
+        for hit in chunk {
+            if seen.contains(hit.node.id) { continue }
+            if position >= opt.offset { page.push(hit.clone()) }
+            position += 1
+            if position == end { break }
+        }
+        at += RANK_WINDOW
+    }
+    page
+}
+
+// Resolver lookups use kind/language filters only. The reference defaults
+// for these two entry points are 50 and 30 respectively.
+pub fn find_nodes_by_exact_name(db: bloodcodegraph.db.Connection, names: Vec<str>, opt: SearchOptions)
+    -> Vec<SearchResult> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let limit = opt.limit ?? 50
+    if names.is_empty() || limit == 0 { return [] }
+    let q = ParsedQuery { kinds: opt.kinds.clone() }
+    let by_kind = filters_for(db, q, SearchOptions {})?
+    let distinctive = Set.new<str>()
+    for name in names {
+        let stmt = db.prepare("SELECT DISTINCT file_path FROM nodes WHERE name COLLATE NOCASE = ?${by_kind.sql} LIMIT 100")?
+        defer stmt.finalize()
+        stmt.bind(1, .Text(name.clone()))?
+        if !by_kind.args.is_empty() { stmt.bind(2, .Text(by_kind.args[0].clone()))? }
+        let files: Vec<str> = []
+        while stmt.step()? { files.push(stmt.graph_text(0)?) }
+        if files.len() < 10 {
+            for file in files { let _ = distinctive.insert(file.clone()) }
+        }
+    }
+    q.languages = opt.languages.clone()
+    let f = filters_for(db, q, SearchOptions {})?
+    let quota = std.num.max(8, 1 + (limit - 1) / names.len())
+    let cap = std.num.max(50, std.num.min(quota, std.u64.MAX / 3) * 3)
+    let seen = Set.new<str>()
+    let out: Vec<SearchResult> = []
+    for name in names {
+        let rows = select_hits(db, f, "SELECT nodes.*, 1.0 FROM nodes WHERE name COLLATE NOCASE = ?",
+            [name.clone()], "", cap, 0, false)?
+        let count: u64 = 0
+        for boosted in [true, false] {
+            for hit in rows {
+                if count == quota { break }
+                if distinctive.contains(hit.node.file_path) == boosted && seen.insert(hit.node.id.clone()) {
+                    out.push(SearchResult { node: hit.node.clone(), score: if boosted { 21.0 } else { 1.0 } })
+                    count += 1
+                }
+            }
+        }
+    }
+    out.sort_by({ a, b => if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal } })
+    out.truncate(limit)
+    out
+}
+
+pub fn find_nodes_by_name_substring(db: bloodcodegraph.db.Connection, term: str, opt: SearchOptions, exclude_prefix: bool)
+    -> Vec<SearchResult> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let q = ParsedQuery { kinds: opt.kinds.clone(), languages: opt.languages.clone() }
+    let f = filters_for(db, q, SearchOptions {})?
+    let sql = "SELECT nodes.*, 1.0 FROM nodes WHERE name LIKE ?"
+    let args: Vec<str> = ["%$term%"]
+    if exclude_prefix {
+        sql.push(" AND name NOT LIKE ?")
+        args.push("$term%")
+    }
+    select_hits(db, f, sql, args, "ORDER BY length(name)", opt.limit ?? 30, 0, false)?
+}
