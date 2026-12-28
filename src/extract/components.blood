@@ -1,0 +1,242 @@
+namespace bloodcodegraph.extract
+
+// Give the native walker the original row and byte column from the outset.
+// This also keeps line-based IDs, edge sites and diagnostics in host coordinates.
+priv fn component_script(mut r: bloodcodegraph.model.ExtractionResult, body: str,
+    pos: bloodcodegraph.model.SourcePosition, ts: bool) needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    if body.trim().is_empty() { return }
+    let path = r.nodes[0].file_path.clone()
+    let language = r.nodes[0].language
+    let root = r.nodes[0].id.clone()
+    let file = bloodcodegraph.model.file_node_id(path)
+    let script = std.text.repeat("\n", pos.line - 1)
+    script.push(std.text.repeat(" ", pos.column))
+    script.push(body)
+    let result = if ts { extract_ts(path, script, .TypeScript) } else { extract_js(path, script, .JavaScript) }
+    for node in result.nodes {
+        if node.kind == .File { continue }
+        let n = node.clone()
+        n.language = language
+        r.nodes.push(n)
+    }
+    for edge in result.edges {
+        let e = edge.clone()
+        if e.source == file { e.source = root.clone() }
+        if e.target == file { e.target = root.clone() }
+        r.edges.push(e)
+    }
+    for item in result.unresolved_references {
+        let pending = item.clone()
+        if pending.from_node_id == file { pending.from_node_id = root.clone() }
+        pending.language = .Some(language)
+        pending.file_path = .Some(path.clone())
+        r.unresolved_references.push(pending)
+    }
+    for error in result.errors { r.errors.push(error.clone()) }
+}
+
+priv fn astro_fence(source: str) -> Option<(u64, u64, u64)> {
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < source.len() {
+        let end = scan_line_end(source, i)
+        let line = source[i..end].trim()
+        if line == "---" {
+            if start > 0 { return .Some((start, i, end)) }
+            start = end + 1
+        } else if start == 0 && !line.is_empty() { break }
+        i = end + 1
+    }
+    .None
+}
+
+priv fn component_ref(mut r: bloodcodegraph.model.ExtractionResult, name: str,
+    kind: bloodcodegraph.model.ReferenceKind, pos: bloodcodegraph.model.SourcePosition) {
+    r.unresolved_references.push(bloodcodegraph.model.UnresolvedReference {
+        from_node_id: r.nodes[0].id.clone(), reference_name: name.clone(), reference_kind: kind,
+        line: pos.line, column: pos.column, file_path: .Some(r.nodes[0].file_path.clone()),
+        language: .Some(r.nodes[0].language)
+    })
+}
+
+priv fn component_tag(mut r: bloodcodegraph.model.ExtractionResult, raw: str, pos: bloodcodegraph.model.SourcePosition) {
+    let language = r.nodes[0].language
+    let name = raw.clone()
+    if !std.text.is_ascii_upper(raw.byte(0)) {
+        if language != .Vue || !raw.contains("-") { return }
+        name = ""
+        for part in raw.split("-") {
+            if part.is_empty() { continue }
+            name.push(part[0..1].clone().ascii_upper_str())
+            name.push(part[1..part.len()].clone())
+        }
+    }
+    if language == .Vue {
+        match name {
+            "Transition" | "TransitionGroup" | "KeepAlive" | "Suspense" | "Teleport" | "Component" | "Slot" => return,
+            _ => ()
+        }
+    }
+    if language == .Astro && (name == "Fragment" || name == "Code" || name == "Debug") { return }
+    component_ref(mut r, name, .References, pos)
+}
+
+priv fn component_expr(mut r: bloodcodegraph.model.ExtractionResult, index: bloodcodegraph.model.LineIndex,
+    expr: str, offset: u64, binding: bool) {
+    let code = mask_non_code(expr, .JavaScript)
+    if binding {
+        for cap in template_matches(r"^\s*([A-Za-z_$][A-Za-z0-9_$.]*)\s*$", code) {
+            let .Some(span) = cap.get(1) else { continue }
+            let name = code[span.lo..span.hi].clone()
+            if name != "true" && name != "false" && name != "null" && name != "undefined" {
+                component_ref(mut r, name, .References, index.position(offset + span.lo))
+            }
+        }
+    }
+    if !code.contains("(") { return }
+    for cap in template_matches(r"([A-Za-z_$][A-Za-z0-9_$.]*)\s*\(", code) {
+        let .Some(span) = cap.get(1) else { continue }
+        let name = code[span.lo..span.hi].clone()
+        if name == "if" || name == "await" || name == "function" { continue }
+        if r.nodes[0].language == .Svelte {
+            match name {
+                r"$props" | r"$state" | r"$derived" | r"$effect" | r"$bindable" | r"$inspect" |
+                r"$host" | r"$snippet" | "else" | "each" => continue,
+                _ => ()
+            }
+        }
+        component_ref(mut r, name, .Calls, index.position(offset + span.lo))
+    }
+}
+
+// A template expression may enclose Astro markup. Stop at the next tag so
+// nested component tags and their own expressions still reach the scanner.
+priv fn component_brace(mut r: bloodcodegraph.model.ExtractionResult, index: bloodcodegraph.model.LineIndex,
+    s: str, start: u64, binding: bool) -> u64 {
+    let i = start + 1
+    let depth: u64 = 1
+    while i < s.len() {
+        let span = scan_span(s, i, .JavaScript, false)
+        if span.end > i { i = span.end; continue }
+        if s.byte(i) == '<' && !binding && i + 1 < s.len() && std.text.is_ascii_alpha(s.byte(i + 1)) { break }
+        if s.byte(i) == '{' { depth += 1 }
+        if s.byte(i) == '}' {
+            depth -= 1
+            if depth == 0 { break }
+        }
+        i += 1
+    }
+    let expr = s[start + 1..i].clone()
+    if !expr.starts_with("#") && !expr.starts_with("/") && !expr.starts_with(":") && !expr.starts_with("@") {
+        component_expr(mut r, index, expr, start + 1, binding)
+    }
+    if i < s.len() && s.byte(i) == '}' { i + 1 } else { i }
+}
+
+priv fn component_markup(mut r: bloodcodegraph.model.ExtractionResult, index: bloodcodegraph.model.LineIndex,
+    s: str, start: u64) needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    let language = r.nodes[0].language
+    let templates: u64 = 0
+    let i = start
+    while i < s.len() {
+        let markup = language != .Vue || templates > 0
+        if templates > 0 && scan_at(s, i, "</template>") {
+            templates -= 1
+            i += 11
+            continue
+        }
+        if scan_at(s, i, "<!--") {
+            i = block_end(s, i, "<!--", "-->", false)
+            continue
+        }
+        if markup && s.byte(i) == '{' && (language != .Vue || scan_at(s, i, "{{")) {
+            i = component_brace(mut r, index, s, i, false)
+            continue
+        }
+        if s.byte(i) != '<' || i + 1 >= s.len() || !std.text.is_ascii_alpha(s.byte(i + 1)) {
+            i += 1
+            continue
+        }
+        i += 1
+        let first = i
+        while i < s.len() && (std.text.is_ascii_alnum(s.byte(i)) || s.byte(i) == '-' ||
+            s.byte(i) == '_' || s.byte(i) == '$') { i += 1 }
+        let name = s[first..i].clone()
+        let block = name == "script" || name == "style"
+        let ts = language == .Astro
+        let key = ""
+        while i < s.len() && s.byte(i) != '>' && s.byte(i) != '<' {
+            let b = s.byte(i)
+            if xml_space(b) || b == '/' || b == '=' { i += 1; continue }
+            if b == 34 || b == 39 {
+                let end = quote_end(s, i, 1, true, true)
+                if end == i + 1 || s.byte(end - 1) != b { return }
+                let value = s[i + 1..end - 1].clone()
+                if key == "lang" && (value == "ts" || value == "typescript") { ts = true }
+                if markup && !block && language == .Vue && (key.starts_with(":") || key.starts_with("@") ||
+                    key.starts_with("v-on:") || key.starts_with("v-bind:")) {
+                    component_expr(mut r, index, value, i + 1, true)
+                }
+                i = end
+                key = ""
+                continue
+            }
+            if b == '{' && markup && !block {
+                i = component_brace(mut r, index, s, i, true)
+                key = ""
+                continue
+            }
+            let attr = i
+            i += 1
+            while i < s.len() && !xml_space(s.byte(i)) && s.byte(i) != '=' && s.byte(i) != '>' &&
+                s.byte(i) != '/' && s.byte(i) != '<' { i += 1 }
+            key = s[attr..i].clone()
+        }
+        if i == s.len() { break }
+        if s.byte(i) == '<' { continue }
+        i += 1
+        let empty = s.byte(i - 2) == '/'
+        if language == .Vue && name == "template" {
+            if !empty { templates += 1 }
+            continue
+        }
+        if !block && markup {
+            component_tag(mut r, name, index.position(first))
+            continue
+        }
+        // Top-level Vue custom blocks (i18n, docs, etc.) are opaque.
+        if empty { continue }
+        let close = "</$name>"
+        let delta = s[i..s.len()].find(close) catch { std.NotFound {} => return }
+        if name == "script" { component_script(mut r, s[i..i + delta], index.position(i), ts) }
+        i += delta + close.len()
+    }
+}
+
+pub fn extract_component(path: str, source: str, language: bloodcodegraph.model.Language)
+    -> bloodcodegraph.model.ExtractionResult needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let index = bloodcodegraph.model.LineIndex.new(source)
+    let end = index.position(source.len())
+    let parts = path.replace("\\", "/").split("/")
+    let file = parts[parts.len() - 1].clone()
+    let suffix = ".${language.key()}"
+    let name = if file.ends_with(suffix) { file[0..file.len() - suffix.len()].clone() } else { file.clone() }
+    let component = bloodcodegraph.model.Node {
+        id: bloodcodegraph.model.generate_node_id(path, .Component, name, 1),
+        kind: .Component, name: name.clone(), qualified_name: "$path::$name", file_path: path.clone(),
+        language, start_line: 1, start_column: 0, end_line: end.line, end_column: end.column,
+        is_exported: .Some(true), updated_at: std.sys.Clock.wall().ns / 1000000
+    }
+    let r = bloodcodegraph.model.ExtractionResult {
+        nodes: [component], edges: [], unresolved_references: [], errors: [], duration_ms: 0
+    }
+    let start: u64 = 0
+    if language == .Astro && astro_fence(source) is .Some(fence) {
+        component_script(mut r, source[fence.0..fence.1], index.position(fence.0), true)
+        start = fence.2
+    }
+    component_markup(mut r, index, source, start)
+    r.duration_ms = (std.sys.Clock.now() - started) / 1000000
+    r
+}

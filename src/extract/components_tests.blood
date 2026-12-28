@@ -1,0 +1,121 @@
+namespace bloodcodegraph.extract
+
+priv fn component_sample(path: str, source: str, language: bloodcodegraph.model.Language)
+    -> bloodcodegraph.model.ExtractionResult needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    let r = extract_component(path, source, language)
+    assert r.errors.is_empty() && r.nodes[0].kind == .Component
+    assert r.nodes[0].name == "Card" && r.nodes[0].is_exported == .Some(true)
+    assert r.nodes[0].id == bloodcodegraph.model.generate_node_id(path, .Component, "Card", 1)
+    let index = bloodcodegraph.model.LineIndex.new(source)
+    for i in 0..r.nodes.len() {
+        let n = r.nodes[i]
+        assert n.language == language && n.file_path == path && n.kind != .File
+        assert i == 0 || n.kind != .Component
+        let lo = index.offset(n.start_line, n.start_column) ?? source.len()
+        let hi = index.offset(n.end_line, n.end_column) ?? 0
+        if i == 0 { assert lo == 0 && hi == source.len() }
+        else { assert source[lo..hi].contains(n.name) }
+    }
+    for item in r.unresolved_references {
+        assert item.file_path == .Some(path.clone()) && item.language == .Some(language)
+        assert item.from_node_id != bloodcodegraph.model.file_node_id(path)
+        let at = index.offset(item.line, item.column) ?? source.len()
+        let raw = if item.reference_name == "MyButton" { "my-button" } else { item.reference_name.clone() }
+        assert source[at..source.len()].starts_with(raw)
+    }
+    r
+}
+
+test "Vue merges setup and ordinary scripts with inline UTF8 columns and bound attributes" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let source = "雪<script>function save(){ send() }</script>\r\n<script setup\r\n lang='ts'>interface Props { title: string }</script>\r\n<template><Transition><my-button :title=\"title\" @click=\"save\" /></Transition></template>"
+        let r = component_sample("ui/Card.vue", source, .Vue)
+        let save = ts_symbol(r, "save", .Function, 0, 1)
+        let props = ts_symbol(r, "Props", .Interface, 0, 3)
+        assert r.nodes[save].start_column == 11 && r.nodes[save].end_column == 36
+        expect_ref(r, save, .Calls, "send", 1, 28)
+        expect_ref(r, 0, .References, "MyButton", 4, 23)
+        expect_ref(r, 0, .References, "title", 4, 41)
+        expect_ref(r, 0, .References, "save", 4, 56)
+        assert props > save && r.unresolved_references.len() == 4
+    }
+}
+
+test "Svelte module, prop, event and expression retain distinct owners" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let source = "<script context='module'>function go(){ run() }</script>\n<script>export let title;</script><Child on:click={go}>{fmt(title)}</Child>"
+        let r = component_sample("Card.svelte", source, .Svelte)
+        let go = ts_symbol(r, "go", .Function, 0, 1)
+        let prop = ts_symbol(r, "title", .Variable, 0, 2)
+        assert r.nodes[prop].is_exported == .Some(true)
+        expect_ref(r, go, .Calls, "run", 1, 40)
+        expect_ref(r, 0, .References, "Child", 2, 35)
+        expect_ref(r, 0, .References, "go", 2, 51)
+        expect_ref(r, 0, .Calls, "fmt", 2, 56)
+        assert r.unresolved_references.len() == 4
+    }
+}
+
+test "Astro frontmatter and script use original ranges around multiline markup" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let source = "---\r\nexport function getStaticPaths(){ load() }\r\n---\r\n<Fragment><Layout>{posts.map(p => (\n  <Row>{render(p)}</Row>))}</Layout>\n<script>function track(){ log() }</script>"
+        let r = component_sample("Card.astro", source, .Astro)
+        let paths = ts_symbol(r, "getStaticPaths", .Function, 0, 2)
+        let track = ts_symbol(r, "track", .Function, 0, 6)
+        assert r.nodes[paths].is_exported == .Some(true)
+        expect_ref(r, paths, .Calls, "load", 2, 34)
+        expect_ref(r, track, .Calls, "log", 6, 26)
+        expect_ref(r, 0, .References, "Layout", 4, 11)
+        expect_ref(r, 0, .Calls, "posts.map", 4, 19)
+        expect_ref(r, 0, .References, "Row", 5, 3)
+        expect_ref(r, 0, .Calls, "render", 5, 8)
+        assert r.unresolved_references.len() == 6
+    }
+}
+
+test "strings, comments, styles and incomplete scripts cannot leak template matches" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let source = "---\n// <Ghost>{fake()}\n---\n<script></script><script>'<Ghost>{fake()}'</script><!-- <Ghost>{fake()} --><style>{fake()}</style><Live/>{real()}<script>fake(); '<Ghost>'"
+        let r = component_sample("Card.astro", source, .Astro)
+        assert r.nodes.len() == 1 && r.unresolved_references.len() == 2
+        for item in r.unresolved_references { assert item.reference_name == "Live" || item.reference_name == "real" }
+        let broken = component_sample("Card.astro", "---\nconst broken = true;\n<div>text</div>", .Astro)
+        assert broken.nodes.len() == 1 && broken.unresolved_references.is_empty()
+    }
+}
+
+test "Vue custom data stays outside template and Options API calls remain distinct" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let source = "<i18n>{\"sample\": \"<Ghost/> {{ fake() }}\"}</i18n>\n<template><Live/></template>\n<script>export default { methods: { save(){ token() } }, setup(){ token() } }</script>\n<script setup lang='ts'>const key = token()</script>"
+        let r = component_sample("Card.vue", source, .Vue)
+        expect_ref(r, 0, .References, "Live", 2, 11)
+        let calls: u64 = 0
+        for item in r.unresolved_references {
+            assert item.reference_name != "Ghost" && item.reference_name != "fake"
+            if item.reference_kind == .Calls && item.reference_name == "token" { calls += 1 }
+        }
+        assert calls == 3
+    }
+}
+
+test "Astro imports and top level calls attach to the component" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let source = "\n---\nimport Widget from './Widget.astro';\ninit();\n---\n<Widget/>"
+        let r = extract_component("Card.astro", source, .Astro)
+        assert r.errors.is_empty() && r.nodes.len() == 2 && r.nodes[1].kind == .Import
+        assert r.nodes[1].start_line == 3 && r.nodes[1].language == .Astro
+        expect_ref(r, 0, .Imports, "./Widget.astro", 3, 0)
+        expect_ref(r, 0, .Calls, "init", 4, 0)
+        expect_ref(r, 0, .References, "Widget", 6, 1)
+    }
+}
+
+test "Svelte template skips rune calls, quoted text and incomplete tags" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let source = r#"<Panel label="fake()" action={go()}>{$state(0)}{'fake() <Ghost/>'}<Broken"#
+        let r = component_sample("Card.svelte", source, .Svelte)
+        assert r.nodes.len() == 1 && r.unresolved_references.len() == 2
+        expect_ref(r, 0, .References, "Panel", 1, 1)
+        expect_ref(r, 0, .Calls, "go", 1, 30)
+    }
+}
