@@ -142,12 +142,15 @@ pub fn reconcile_project(db: bloodcodegraph.db.Connection, mut ctx: bloodcodegra
     let root = ctx.get_project_root()
     progress(bloodcodegraph.model.IndexProgress { phase: "Scanning changes", step: .Some("Finding source files"), current: 0, total: 0 })
     let delta = scan_changes(db, root, mode)?
+    report_stage("Scanning changes", "Loading file metadata", 0, progress)
+    report_stage("Scanning changes", "Checking files", delta.sources.len(), progress)
     check_scan(delta)?
     refresh_verified(db, delta.verified)?
     let manifest = delta.sources.clone()
     if !delta.full_scan && (!delta.added.is_empty() || !delta.modified.is_empty() || !delta.removed.is_empty()) {
         manifest = bloodcodegraph.project.try_scan_directory(root)?.files
     }
+    report_stage("Scanning changes", "Checking module configuration", 0, progress)
     let maps = manifest_maps(mut ctx, manifest)?
     let config: Option<str> = if delta.full_scan { scan_config(db, maps, mut delta)? } else { .None }
     let paths = delta.added.clone()
@@ -157,7 +160,12 @@ pub fn reconcile_project(db: bloodcodegraph.db.Connection, mut ctx: bloodcodegra
         files_modified: delta.modified.len(), files_removed: delta.removed.len(), nodes_updated: 0, duration_ms: 0, memory_skipped: false }
     if !paths.is_empty() {
         progress(bloodcodegraph.model.IndexProgress { phase: "Scanning changes", step: .Some("Finding affected files"), current: 0, total: 0 })
+        report_stage("Scanning changes", "Finding module importers", 0, progress)
+        if !delta.added.is_empty() { report_stage("Scanning changes", "Checking new module paths", 0, progress) }
         let selected = affected(db, delta, paths, move maps)?
+        report_stage("Scanning changes", "Resolving module importers", paths.len(), progress)
+        report_stage("Scanning files", "Preparing index database", 0, progress)
+        report_stage("Scanning files", "Finding source files", 0, progress)
         let batch = build_manifest(db, mut ctx, move manifest, .Some(selected), config, start, progress)?
         result.nodes_updated = batch.nodes_created
         result.changed_file_paths = .Some(paths)

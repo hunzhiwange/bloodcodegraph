@@ -98,6 +98,7 @@ test "post failure retains pending work and previous success until retry without
         std.sys.write_text("$root/a.py", "def changed(): pass\ndef other(): changed()")?
         let failed: Option<bloodcodegraph.model.IndexResult> = try g.index_all()
         assert failed.is_none() && g.get_nodes_by_name("changed").len() == 1
+        assert !g.is_indexing()
         assert db.get_unresolved_references_count()? == 0
         assert db.graph_strings("SELECT value FROM project_metadata WHERE key='pending_graph_finalization'")?.len() == 1
         assert g.status()?.last_indexed_at == .Some(42) && g.get_last_indexed_at() == .Some(42)
@@ -146,6 +147,7 @@ test "unreadable listed file rolls back the batch and invalid UTF8 is counted as
             }
         }
         assert failed.is_none()
+        assert !g.is_indexing()
         assert g.get_nodes_by_name("original").len() == 1 && g.get_nodes_by_name("newer").is_empty()
         assert g.connection()?.graph_strings("SELECT key FROM project_metadata WHERE key LIKE 'pending_%'")?.is_empty()
     }

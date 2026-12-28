@@ -60,17 +60,24 @@ priv fn finish_batch(db: bloodcodegraph.db.Connection, mut ctx: bloodcodegraph.r
     progress: |bloodcodegraph.model.IndexProgress| -> () from { progress }) -> u64
     needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
     fails { bloodcodegraph.db.SqlError, regex.Refused } {
+    report_stage("Synthesizing graph", "Loading references", 0, progress)
     let marker = db.graph_strings("SELECT value FROM project_metadata WHERE key='pending_graph_finalization'")?
     ctx.clear_caches()
     let active = bloodcodegraph.framework.detect_frameworks(mut ctx)
     let updates = provide { bloodcodegraph.framework.DefaultHooks } { active.post_extract(mut ctx)? }
     db.transaction { tx => for node in updates { tx.update_node(node)? } }?
     ctx.clear_caches()
+    report_stage("Synthesizing graph", "Preparing resolver", 0, progress)
     let _ = bloodcodegraph.resolve.resolve_batches(mut ctx, 1000, progress)?
+    report_stage("Synthesizing graph", "Finalizing resolved edges", 0, progress)
+    report_stage("Synthesizing graph", "Flushing resolved edges", 0, progress)
+    report_stage("Synthesizing graph", "Dynamic dispatch", 0, progress)
+    report_stage("Synthesizing graph", "Loading graph context", 0, progress)
     let _ = bloodcodegraph.dispatch.rebuild_dispatch(db, mut ctx) { step, current, total =>
         progress(bloodcodegraph.model.IndexProgress { phase: "Synthesizing graph", step: .Some(step.clone()), current, total })
     }?
-    progress(bloodcodegraph.model.IndexProgress { phase: "Finalizing index", step: .Some("Deduplicating edges"), current: 0, total: 0 })
+    report_stage("Synthesizing graph", "Finalizing dynamic edges", 0, progress)
+    progress(bloodcodegraph.model.IndexProgress { phase: "Finalizing index", step: .Some("Deduplicating stored edges"), current: 0, total: 0 })
     let created: u64 = 0
     db.transaction { tx =>
         if marker != tx.graph_strings("SELECT value FROM project_metadata WHERE key='pending_graph_finalization'")? ||
@@ -96,5 +103,8 @@ priv fn finish_batch(db: bloodcodegraph.db.Connection, mut ctx: bloodcodegraph.r
         created = edge_stat(tx, "SELECT COUNT(*) FROM edges WHERE id > $before")?
         tx.exec("DELETE FROM project_metadata WHERE key IN ('pending_previous_index','pending_index_version','pending_graph_finalization')")?
     }?
+    for step in ["Completing graph update", "Closing edge database", "Releasing index buffers"] {
+        report_stage("Finalizing index", step, 0, progress)
+    }
     created
 }

@@ -1,0 +1,203 @@
+namespace bloodcodegraph.syntax
+
+// Keep pipe handling, read-only SQLite snapshots and JSON comparisons in
+// the isolated test driver. Only the freshly built product is on its argv.
+priv const REPLAY: str = r#"
+import json, re, select, shutil, sqlite3, subprocess, sys, time
+from contextlib import closing
+from pathlib import Path
+exe, temp, version = sys.argv[1:]
+base = Path(temp).resolve()
+home = base/'home'
+home.mkdir()
+env = dict(HOME=str(home), PATH='/usr/bin:/bin', BLOODCODEGRAPH_DAEMON_IDLE_TIMEOUT_MS='600')
+ref = Path('tests/reference')
+cases = json.loads((ref/'cases.json').read_text())
+expected = json.loads((ref/'expected.json').read_text().replace(
+    'RustCodeGraph','BloodCodeGraph').replace('rustcodegraph','bloodcodegraph'))
+assert cases['version']=='2.9.13' and len(cases['scenarios'])==10
+assert sum(len(s['steps']) for s in cases['scenarios'])==73
+assert {key for s in cases['scenarios'] for _,key in s['steps']}==set(expected)
+
+def run(root, args, stdin='', **settings):
+    return subprocess.run([exe,*args], cwd=root, env=dict(env,**settings),
+        input=stdin, capture_output=True, text=True, timeout=12)
+def snapshot(root, queries):
+    path = root/'.bloodcodegraph/bloodcodegraph.db'
+    assert path.exists(),(path,list(root.iterdir()))
+    uri = path.as_uri()+'?mode=ro'
+    # All writers have exited. Avoid creating SHM files for a folded database.
+    if not Path(str(path)+'-wal').exists(): uri += '&immutable=1'
+    with closing(sqlite3.connect(uri,uri=True)) as db:
+        return {key:[list(row) for row in db.execute(sql)] for key,sql in queries.items()}
+def replay(root, cmd):
+    if cmd=='graph':
+        return snapshot(root,cases['graph'])
+    args = [a.replace('<ROOT>',str(root)) for a in cases['argv'][cmd]]
+    tools = cases['mcp']['RUSTCODEGRAPH_MCP_TOOLS']
+    stdin = ''.join(json.dumps(f)+'\n' for f in cases['mcp']['stdin']) if cmd in tools else ''
+    p = run(root,args,stdin,BLOODCODEGRAPH_NO_DAEMON='1',BLOODCODEGRAPH_MCP_TOOLS=tools.get(cmd,''))
+    def normalize(s):
+        return s.replace(str(root),'<ROOT>')
+    out = normalize(p.stdout)
+    if cmd in ('init','sync'):
+        out = re.sub(r' in [0-9]+ms\n$', ' in <MS>ms\n', out)
+    if '-j' in args and not p.returncode:
+        out = json.loads(out)
+        if cmd=='status':
+            assert out['version']==version
+            out['version']=cases['version']
+            if out['lastIndexed'] is not None:
+                assert re.fullmatch(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z',out['lastIndexed'])
+                out['lastIndexed']='<UTC>'
+    if cmd in tools:
+        out = [json.loads(line) for line in out.splitlines()]
+        info = out[0]['result']
+        info.pop('instructions',None)
+        assert info['serverInfo']['version']==version
+        info['serverInfo']['version']=cases['version']
+        listing = out[1]['result']
+        listing['tools']=[t['name'] for t in listing['tools']]
+    return dict(exit=p.returncode,stdout=out,stderr=normalize(p.stderr))
+for scenario in cases['scenarios']:
+    root = base/scenario['project']
+    root.mkdir(exist_ok=True)
+    for item in scenario['inputs']:
+        dest = root/Path(item).name
+        if item.startswith('-'): (root/Path(item[1:]).name).unlink()
+        else: shutil.copyfile(ref/item,dest)
+    assert scenario['steps']
+    def tree():
+        return {f.name:(f.stat().st_mtime_ns,f.read_bytes()) for f in root.iterdir()}
+    if scenario['name']=='unindexed': before = tree()
+    for cmd,key in scenario['steps']:
+        actual = replay(root,cmd)
+        assert actual==expected[key],(key,actual,expected[key])
+        if scenario['name']=='unindexed': assert tree()==before
+    print(scenario['name'],len(scenario['steps']))
+
+# Run the Cursor preview verbatim after expanding its workspace variable.
+root = base/'protocol'
+root.mkdir()
+shutil.copyfile(ref/'basic/example.ts',root/'example.ts')
+assert run(root,['init','-i','-q']).returncode==0
+def preview(target):
+    p = run(root,['install','--print-config',target])
+    assert p.returncode==0 and not p.stderr
+    return p.stdout
+cursor = json.loads(preview('cursor'))['mcpServers']['bloodcodegraph']
+assert cursor==dict(type='stdio',command='bloodcodegraph',args=['serve','--mcp','--path','${workspaceFolder}'])
+assert json.loads(preview('opencode'))['mcp']['bloodcodegraph']['command']==['bloodcodegraph','serve','--mcp']
+assert preview('codex').splitlines()==['[mcp_servers.bloodcodegraph]','args = ["serve", "--mcp"]','command = "bloodcodegraph"']
+assert not list(home.iterdir())
+print('preview',3)
+args = [a.replace('${workspaceFolder}',str(root)) for a in cursor['args']]
+requests = cases['mcp']['stdin'][:]
+for name,arguments in [('search',dict(query='outer')),('callers',dict(symbol='inner')),
+                       ('explore',dict(query='inner outer')),('search',{})]:
+    requests.append(dict(jsonrpc='2.0',id=len(requests)+1,method='tools/call',
+                         params=dict(name='bloodcodegraph_'+name,arguments=arguments)))
+payload = ''.join(json.dumps(f)+'\n' for f in requests)
+pidfile = root/'.bloodcodegraph/daemon.pid'
+def session(direct):
+    p = run(base,args,payload,BLOODCODEGRAPH_NO_DAEMON=str(direct))
+    assert p.returncode==0 and not p.stderr,p.stderr
+    frames = [json.loads(line) for line in p.stdout.splitlines()]
+    assert [f['id'] for f in frames]==[1,2,3,4,5,6]
+    assert pidfile.exists()==(not direct)
+    return frames
+frames = session(1)
+# Keep a client attached so PID reuse does not race the idle timeout.
+with subprocess.Popen([exe,*args],cwd=base,env=env,stdin=-1,stdout=-1,stderr=-1,text=True) as client:
+    try:
+        client.stdin.write(json.dumps(requests[0])+'\n')
+        client.stdin.flush()
+        assert select.select([client.stdout],[],[],8)[0]
+        assert json.loads(client.stdout.readline())==frames[0]
+        pid = json.loads(pidfile.read_text())['pid']
+        shared = session(0)
+        assert shared==frames, [(a,b) for a,b in zip(shared,frames) if a!=b]
+        assert json.loads(pidfile.read_text())['pid']==pid
+    finally:
+        out,err = client.communicate(timeout=8)
+    assert client.returncode==0 and not out and not err,(out,err)
+for _ in range(100):
+    if not pidfile.exists(): break
+    time.sleep(.03)
+assert not pidfile.exists()
+for i,want in enumerate(['Found 1 result(s) for `outer`:\n- function `outer` at example.ts:2',
+        expected['basic.callers']['stdout'][:-1],expected['basic.explore']['stdout'][:-1]],3):
+    assert frames[i-1]==dict(jsonrpc='2.0',id=i,result=dict(content=[
+        dict(type='text',text=want)])),frames[i-1]
+assert frames[5]==dict(jsonrpc='2.0',id=6,result=dict(isError=True,content=[
+    dict(type='text',text='Error: query must be a non-empty string')]))
+print('protocol',6)
+
+# Compare the entire persisted graph after every edit, including metadata,
+# locations, multiplicity and heuristic provenance. Reopen on every step.
+inc = base/'edits'
+inc.mkdir()
+for f in Path('tests/integration').glob('*/*'):
+    if f.name.startswith('.'): continue
+    shutil.copyfile(f,inc/f.name)
+queries = dict(cases['graph'], nodes='''SELECT id,kind,name,qualified_name,file_path,language,
+    start_line,end_line,start_column,end_column,docstring,signature,visibility,is_exported,
+    is_async,is_static,is_abstract,decorators,type_parameters,return_type FROM nodes ORDER BY id''')
+calls = '''SELECT s.name,t.name,t.file_path,e.provenance FROM edges e JOIN nodes s
+    ON e.source=s.id JOIN nodes t ON e.target=t.id WHERE e.kind='calls' ORDER BY s.name'''
+def compare(label, target='two.ts', http=True, event=True):
+    fresh = base/label
+    fresh.mkdir()
+    for f in inc.iterdir():
+        if f.is_file(): shutil.copyfile(f,fresh/f.name)
+    assert run(fresh,['init','-i','-q']).returncode==0
+    a,b = snapshot(inc,queries),snapshot(fresh,queries)
+    for k in queries:
+        assert a[k]==b[k],(label,k,[x for x in a[k] if x not in b[k]],[x for x in b[k] if x not in a[k]])
+    want = [['pong','finish','wire.js',None]]
+    if target: want.append(['run','load',target,None])
+    if http: want.append(['request','GET /orders','api.py','heuristic'])
+    if event: want.append(['ping','pong','wire.js','heuristic'])
+    got = snapshot(inc,dict(calls=calls))['calls']
+    assert got==sorted(want),(label,got)
+    assert replay(inc,'query')==expected['basic.extra']
+    assert replay(root,'query')==expected['basic.query']
+    print(label,len(a['nodes'])+len(a['edges'])+len(want)+2)
+assert run(inc,['init','-i','-q']).returncode==0
+compare('initial','one.ts')
+def edit(label,file,text,**state):
+    path = inc/file
+    change = (0,0,1) if text is None else (0,1,0) if path.exists() else (1,0,0)
+    if text is None: path.unlink()
+    else: path.write_text(text)
+    result = replay(inc,'sync')
+    assert result['exit']==0 and result['stdout']=='Synced 1 changed file(s): %d added, %d modified, %d removed in <MS>ms\n'%change,result
+    compare(label,**state)
+    stable = snapshot(inc,queries)
+    assert replay(inc,'sync')['stdout']==expected['basic.sync']['stdout']
+    assert snapshot(inc,queries)==stable
+edit('retarget','bar.ts',(inc/'bar.ts').read_text().replace('./one','./two'))
+edit('missing','two.ts',None,target=None)
+edit('restore','two.ts','export function load(x?: number) { return x; }')
+api = (inc/'api.py').read_text()
+edit('routeGone','api.py',api.replace('/orders','/new'),http=False)
+edit('routeBack','api.py',api)
+wire = (inc/'wire.js').read_text()
+edit('unregister','wire.js',wire.replace("'ping'","'gone'"),event=False)
+edit('register','wire.js',wire)
+"#
+
+priv fn check_library(g: bloodcodegraph.api.CodeGraph)
+    needs { bloodcodegraph.db.Sqlite, std.test.Asserts } {
+    let hits = g.search_nodes("outer", .None)
+    assert hits.len() == 1 && hits[0].node.id == "function:cd940e39305f31e760c7a48163cdb85c"
+    let outer = hits[0].node.id
+    let inner = "function:6151c2b17a25ba450b9e3e89124f3e89"
+    let calls = g.get_callers(inner, 1)
+    assert calls.len() == 1 && calls[0].node.id == outer
+    assert calls[0].edge.line == .Some(2) && calls[0].edge.column == .Some(33)
+    assert g.get_callees(outer, 1)[0].node.id == inner
+    assert (g.find_path(outer, inner, [.Calls]) ?? []).len() == 2
+    assert g.find_path(inner, outer, [.Calls]).is_none()
+    assert g.get_nodes_in_file("example.ts").len() == 3
+}

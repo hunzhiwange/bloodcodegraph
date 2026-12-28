@@ -79,7 +79,7 @@ priv fn build_manifest(db: bloodcodegraph.db.Connection, mut ctx: bloodcodegraph
     ctx.set_manifest(.None)
     let now = std.sys.Clock.wall().ns / 1000000
     let event = bloodcodegraph.model.IndexProgress { phase: "Parsing code", current: 0, total: files.len() }
-    progress(event)
+    if !files.is_empty() { progress(event) }
     let before = edge_stat(db, "SELECT COALESCE(MAX(id),0) FROM edges")?
     db.transaction { tx =>
         tx.exec(r#"
@@ -131,8 +131,19 @@ priv fn build_manifest(db: bloodcodegraph.db.Connection, mut ctx: bloodcodegraph
             for e in r.edges { graph.edges.push(e.clone()) }
             for ref in r.unresolved_references { graph.unresolved_references.push(ref.clone()) }
         }
-        progress(bloodcodegraph.model.IndexProgress { phase: "Resolving references", step: .Some("Test links"),
-            current: 0, total: files.len() })
+        let resolving = "Resolving references"
+        let nodes = graph.nodes.len()
+        let pending = graph.unresolved_references.len()
+        report_stage(resolving, "Deduplicating symbols", nodes, progress)
+        if nodes > 0 { report_stage(resolving, "Building lookup tables", nodes, progress) }
+        report_stage(resolving, "Type hierarchy", 0, progress)
+        let names = Set.new<str>()
+        for n in graph.nodes { if n.kind != .Import && n.kind != .File { let _ = names.insert(n.name.clone()) } }
+        let matches: u64 = 0
+        for r in graph.unresolved_references {
+            if names.contains(r.reference_name) { matches += 1 }
+        }
+        if matches > 0 { report_stage(resolving, "Matching symbols", matches, progress) }
         let direct = graph.edges.len()
         let local = Set.new<str>()
         if selection.is_some() {
@@ -140,14 +151,36 @@ priv fn build_manifest(db: bloodcodegraph.db.Connection, mut ctx: bloodcodegraph
             add_candidates(tx, mut graph, sources)?
         }
         bloodcodegraph.resolve.enrich_facade(mut graph, sources, true)
+        for step in ["Property types", "Value references", "Filtering shadowed names", "Python includes", "Test links"] {
+            report_stage(resolving, step, 0, progress)
+            let count = if step == "Property types" { nodes } else { sources.len() }
+            if count > 0 { report_stage(resolving, step, count, progress) }
+        }
         test_links(mut graph, sources)
+        report_stage(resolving, "Deduplicating edges", graph.edges.len(), progress)
+        if !graph.edges.is_empty() { report_stage(resolving, "Merging named edges", graph.edges.len(), progress) }
+        let writing = "Writing database"
+        report_stage(writing, "Starting transaction", 0, progress)
+        if selection is .Some(paths) {
+            report_stage(writing, "Preparing changed paths", 0, progress)
+            report_stage(writing, "Recording changed paths", paths.len(), progress)
+            report_stage(writing, "Saving incoming references", 0, progress)
+            report_stage(writing, "Clearing changed files", paths.len(), progress)
+        }
+        if batch.files_indexed > 0 { report_stage(writing, "Saving index version", 0, progress) }
+        if batch.files_indexed > 0 { report_stage(writing, "Files", batch.files_indexed, progress) }
+        if nodes > 0 { report_stage(writing, "Nodes", nodes, progress) }
+        if direct > 0 { report_stage(writing, "Edges", direct, progress) }
+        if pending > 0 { report_stage(writing, "Pending references", pending, progress) }
         for i in direct..graph.edges.len() {
             let edge = graph.edges[i]
             if selection.is_none() || local.contains(edge.source) { tx.insert_edge(edge)? }
         }
-        if selection.is_some() { restore_incoming_edges(tx)? }
-        progress(bloodcodegraph.model.IndexProgress { phase: "Writing index", step: .Some("Recording pending graph work"),
-            current: files.len(), total: files.len() })
+        if selection.is_some() {
+            report_stage(writing, "Restoring incoming references", 0, progress)
+            restore_incoming_edges(tx)?
+        }
+        report_stage(writing, "Recording pending graph work", 0, progress)
         tx.graph_change("INSERT OR REPLACE INTO project_metadata VALUES('detected_frameworks',?,?)",
             [.Text(std.json.encode(active.names())), .Integer(now)])?
         if config is .Some(value) { save_config(tx, value)? }
@@ -160,8 +193,22 @@ priv fn build_manifest(db: bloodcodegraph.db.Connection, mut ctx: bloodcodegraph
         }
         tx.graph_change("INSERT OR REPLACE INTO project_metadata VALUES('pending_graph_finalization',hex(randomblob(16)),?)",
             [.Integer(now)])?
+        report_stage(writing, "Committing transaction", 0, progress)
     }?
+    if selection.is_some() {
+        report_stage("Writing database", "Checkpointing WAL", 0, progress)
+        let _ = try db.exec("PRAGMA wal_checkpoint(PASSIVE)")
+    }
     batch.edges_created = finish_batch(db, mut ctx, before, progress)?
     batch.duration_ms = (std.sys.Clock.now() - start) / 1000000
     batch
+}
+
+// Grouped stages report the input size and completion of each logical pass.
+// Empty optional passes have no counter, while mandatory stages keep a label.
+priv fn report_stage(phase: str, step: str, count: u64,
+    progress: |bloodcodegraph.model.IndexProgress| -> () from { progress }) {
+    let e = bloodcodegraph.model.IndexProgress { phase: phase.clone(), step: .Some(step.clone()), current: 0, total: count }
+    progress(e)
+    if count > 0 { e.current = count; progress(e) }
 }

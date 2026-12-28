@@ -60,8 +60,18 @@ priv fn CodeGraph.build_index(g: CodeGraph, selection: Option<Vec<str>>,
     fails { ProjectError, std.sys.IoError, bloodcodegraph.db.SqlError, regex.Refused } {
     let owner = maintenance_lock(g)?
     defer bloodcodegraph.project.release_project_lock(owner)
+    g.set_indexing(true)
+    defer g.set_indexing(false)
     let path = checked_path(g.project_root, g.directory)?
     let ctx = bloodcodegraph.resolve.ResolutionContext.new(g.project_root, bloodcodegraph.db.open_sqlite(path, false)?)
     defer ctx.close()
     bloodcodegraph.index.build_index(g.connection()?, mut ctx, selection, progress)?
+}
+
+pub fn CodeGraph.is_indexing(g: CodeGraph) -> bool {
+    g.indexing.with(|mut active: bool| -> bool { active })
+}
+
+priv fn CodeGraph.set_indexing(g: CodeGraph, value: bool) {
+    g.indexing.with(|mut active: bool| { active = value })
 }

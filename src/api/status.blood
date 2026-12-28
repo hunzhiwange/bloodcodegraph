@@ -97,3 +97,14 @@ pub fn CodeGraph.status(g: CodeGraph) -> ProjectStatus
     }
     result
 }
+
+// SDK callers need a rebuild decision even for a legacy index with no stamp.
+// The status warning alone only flags a known, older extraction version.
+pub fn CodeGraph.is_index_stale(g: CodeGraph) -> bool
+    needs { bloodcodegraph.db.Sqlite } fails { ProjectError, bloodcodegraph.db.SqlError } {
+    let db = g.connection()?
+    if db.get_last_indexed_at()?.is_none() { return false }
+    let versions = db.graph_strings("SELECT value FROM project_metadata WHERE key='indexed_with_extraction_version'")?
+    if versions.is_empty() { return true }
+    (std.num.parse_u64(versions[0]) ?? 0) < EXTRACTION_VERSION
+}

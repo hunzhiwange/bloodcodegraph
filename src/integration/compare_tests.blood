@@ -1,0 +1,118 @@
+// Same namespace as the private parser/tree lifetime counter.
+namespace bloodcodegraph.syntax
+
+test "frozen CLI and MCP, shared sessions, previews and incremental graph replay" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let cmd = std.sys.command("/usr/bin/python3")
+        cmd.args = ["-I", "-S", "-c", REPLAY, std.sys.Env.var("BCG_BIN") ?? "", tmp.path().clone(), bloodcodegraph.VERSION]
+        cmd.timeout_ns = 60000000000
+        let result = std.sys.Process.run_status(cmd)?
+        std.sys.Stdio.eprintln(result.stdout)
+        if !(result.status is .Code(0)) { std.sys.Stdio.eprintln(result.stderr) }
+        assert result.status is .Code(0)
+    }
+}
+
+test "library indexing and read-only reopen preserve reference IDs and call sites" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.write_text("$root/example.ts", std.sys.Fs.read_text("tests/reference/basic/example.ts")?)?
+        let g = bloodcodegraph.api.CodeGraph.init_sync(root, "")?
+        defer g.destroy()
+        assert !g.is_indexing()
+        let active = false
+        let batch = g.index_all_with_progress { _ => active = g.is_indexing() }?
+        assert active && !g.is_indexing()
+        let phases: Vec<str> = []
+        let stable = g.sync_with_progress { event => phases.push(event.phase.clone()) }
+        assert phases.contains("Scanning changes") && stable.files_checked == 1 && stable.nodes_updated == 0
+        assert batch.files_indexed == 1 && batch.nodes_created == 3 && batch.edges_created == 3
+        check_library(g)
+        g.close()
+        let reopened = bloodcodegraph.api.CodeGraph.open_read_only(root, "")?
+        defer reopened.destroy()
+        check_library(reopened)
+    }
+}
+
+test "large TSX keeps arrow ranges and releases native trees across rebuilds" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let code = r#"class App {
+  state: number = 0;
+  public triggerRender = (
+    force?: boolean,
+  ) => {
+    if (force) {
+      const local = { nested: true };
+      return renderStaticScene(local);
+    }
+    renderStaticScene(null);
+  };
+}
+function renderStaticScene(value: unknown) { return value; }
+"#
+        let source = "$code//${std.text.repeat("x", 131072)}\n${std.text.repeat("\n", 5001)}"
+        std.sys.write_text("$root/App.tsx", source)?
+        let before = TreeSitter.live()
+        let g = bloodcodegraph.api.CodeGraph.init_sync(root, "")?
+        defer g.destroy()
+        for i in 0..2 {
+            let batch = g.index_all()?
+            let stats = g.status()?.stats
+            std.sys.Stdio.eprintln("TSX $i bytes=${source.len()} ms=${batch.duration_ms} nodes=${stats.node_count} edges=${stats.edge_count}")
+            assert batch.files_indexed == 1 && stats.node_count == batch.nodes_created && stats.edge_count == batch.edges_created
+            let method = g.get_nodes_by_name("triggerRender")
+            assert method.len() == 1 && method[0].kind == .Method
+            assert method[0].start_line == 3 && method[0].end_line == 11
+            assert g.get_nodes_by_name("state")[0].kind == .Property
+            for name in ["if","return","local","nested"] { assert g.get_nodes_by_name(name).is_empty() }
+            assert TreeSitter.live() == before
+        }
+        g.close()
+        assert TreeSitter.live() == before
+    }
+}
+
+test "selected indexing, ranked pages and build stamps agree after reopen" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        for path in ["one.ts", "two.ts", "main.ts", "bar.ts"] {
+            std.sys.write_text("$root/$path", std.sys.Fs.read_text("tests/integration/incremental/$path")?)?
+        }
+        let g = bloodcodegraph.api.CodeGraph.init_sync(root, "")?
+        defer g.destroy()
+        assert !g.is_index_stale()?
+        let first = g.index_all()?
+        assert first.files_indexed == 4
+        let hits = g.search_nodes("load", .None)
+        assert hits.len() == 2 && hits[0].node.file_path == "one.ts" && hits[1].node.file_path == "two.ts"
+        for i in 0..2 {
+            let page = g.search_nodes("load", .Some(bloodcodegraph.search.SearchOptions { limit: .Some(1), offset: i }))
+            assert page.len() == 1 && page[0].node.id == hits[i].node.id
+        }
+        let caller = g.get_nodes_by_name("run")[0].id.clone()
+        assert g.get_callees(caller, 1)[0].node.id == hits[0].node.id
+        std.sys.write_text("$root/bar.ts", "export { load as fetchData } from './two';")?
+        let changed = g.try_sync()?
+        assert changed.files_modified == 1 && changed.nodes_updated == 5
+        assert !g.is_index_stale()? && g.status()?.extraction_version == .Some(29)
+        g.close()
+        let reopened = bloodcodegraph.api.CodeGraph.open_sync(root, "")?
+        defer reopened.destroy()
+        let callees = reopened.get_callees(caller, 1)
+        assert callees.len() == 1 && callees[0].node.id == hits[1].node.id
+        assert reopened.get_callers(hits[0].node.id, 1).is_empty()
+        assert reopened.try_sync()?.nodes_updated == 0
+        reopened.connection()?.exec("DELETE FROM project_metadata WHERE key='indexed_with_extraction_version'")?
+        assert reopened.is_index_stale()?
+    }
+}

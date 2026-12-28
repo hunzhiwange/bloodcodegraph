@@ -161,7 +161,7 @@ priv fn statement_ranges(file: ExploreFile, source: str) -> Vec<Excerpt> needs {
 }
 priv fn prepare_source(root: str, mut file: ExploreFile) needs { std.sys.Fs, bloodcodegraph.syntax.TreeSitter } {
     let .Ready(source) = bloodcodegraph.project.read_snippet(root,file.path,1,std.u64.MAX) else { return }
-    file.lines = source.lines()
+    file.lines = source.split("\n")
     if !file.anchors.is_empty() { file.evidence = statement_ranges(file,source) }
 }
 
@@ -369,8 +369,8 @@ priv fn format_explore(g: bloodcodegraph.api.CodeGraph, tokens: Vec<str>, mut no
     let out = "## Explore Results (${nodes.len()})\n\n${std.text.join(plan.lines,"\n")}\n"
     for gap in plan.gaps { out.push("- $gap\n") }
     for row in format_dynamic_flow(g,named,tokens) { out.push("$row\n") }
-    out.push("\n### Source Code\n")
-    let guidance = "\nUncovered source anchors are gaps; use another bloodcodegraph_explore or bloodcodegraph_node with exact names for missing evidence. Treat returned source as already Read.\n"
+    out.push("### Source Code\n")
+    let guidance = "\n\nUncovered source anchors are gaps; use another bloodcodegraph_explore or bloodcodegraph_node with exact names for missing evidence. Treat returned source as already Read.\n\n\n"
     let limit = budget.max_output_chars
     if out.len()+guidance.len() >= limit { return explore_gap(plan,limit,guidance) }
     let root = g.get_project_root()
@@ -429,25 +429,25 @@ priv fn format_explore(g: bloodcodegraph.api.CodeGraph, tokens: Vec<str>, mut no
             sent += 1
         }
     }
+    out.push(guidance)
     let footer = explore_summary(g,nodes,budget)
     if budget.include_completeness_signal { footer.push("Source sections: $sent of ${ranked.len()} matched files.") }
     if !pointers.is_empty() {
-        footer.push("### Additional symbol locations (source not included)")
+        footer.push("\n### Additional symbol locations (source not included)")
         for p in pointers { footer.push(p.clone()) }
     }
     let omitted = "... (additional callers/locations omitted; use bloodcodegraph_explore with exact names)\n"
     for row in footer {
-        if out.len()+row.len()+1+omitted.len()+guidance.len() > limit {
+        if out.len()+row.len()+1+omitted.len() > limit {
             if row.starts_with("- `") && row.contains(" caller(s):") {
                 let summary = "${row.split(" caller(s):")[0]} caller(s) (list truncated)\n"
-                if out.len()+summary.len()+omitted.len()+guidance.len() <= limit { out.push(summary) }
+                if out.len()+summary.len()+omitted.len() <= limit { out.push(summary) }
             }
-            if out.len()+omitted.len()+guidance.len() <= limit { out.push(omitted) }
+            if out.len()+omitted.len() <= limit { out.push(omitted) }
             break
         }
         out.push("$row\n")
     }
-    out.push(guidance)
     move out
 }
 
