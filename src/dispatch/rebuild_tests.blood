@@ -1,0 +1,150 @@
+namespace bloodcodegraph.dispatch
+
+test "dispatch reports source order and removes a deleted third-file registration only" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        event_fixture(db, root, "bus.ts", "export function send(bus:any){ bus.emit('ping'); }")?
+        event_fixture(db, root, "handler.ts", "export function pong(){}")?
+        event_fixture(db, root, "wire.ts", "import { pong } from './handler';\nbus.on('ping', pong);")?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root,
+            bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let src = ctx.get_nodes_by_name("send")?[0].id.clone()
+        let dst = ctx.get_nodes_by_name("pong")?[0].id.clone()
+        db.insert_edge(static_edge(src, dst, .Calls, .Some(1)))?
+        let steps: Vec<str> = []
+        let count = rebuild_dispatch(db, mut ctx) { label, done, total => steps.push("$label/$done/$total") }?
+        assert count == 1
+        let expected: Vec<str> = ["Normalizing routes/0/0", "Go methods/0/0", "Go implementations/0/0"]
+        let passes = ["ArkTS state", "Erlang behaviours", "Terraform state", "Field callbacks", "Closures",
+            "Sockets", "Event emitters", "Redux thunks", "RTK Query", "Vue stores", "Celery", "Sidekiq",
+            "MediatR", "Spring events", "Laravel events", "HTTP routes", "Message queues", "Tauri commands",
+            "Tauri events", "React render", "JSX children", "Vue templates", "SvelteKit loads", "Pascal forms",
+            "Go interfaces", "Flutter builds", "C++ overrides", "Interface overrides", "Kotlin actuals",
+            "React Native events", "Fabric bindings", "Expo modules", "React Native bindings", "MyBatis",
+            "Go gRPC", "Gin middleware"]
+        for i in 0..passes.len() { expected.push("${passes[i]}/$i/36") }
+        for tail in ["Dynamic dispatch/36/36", "Merging dynamic edges/0/1", "Merging dynamic edges/1/1",
+            "Clearing old registrations/0/0", "Saving dynamic edges/0/1", "Saving dynamic edges/1/1"] {
+            expected.push(tail.clone())
+        }
+        assert steps == expected
+        let links = db.get_outgoing_edges(src, .Some([.Calls]), .Some("heuristic"))?
+        assert links.len() == 1 && links[0].target == dst
+        assert links[0].metadata_key() == .Some(r#"{"event":"ping","registeredAt":"wire.ts:2","synthesizedBy":"event-emitter"}"#)
+        let meta: Map<str, std.json.Value> = Map.new()
+        meta.insert("channel", .Str("other"))
+        meta.insert("synthesizedBy", .Str("event-bus"))
+        db.insert_edge(bloodcodegraph.model.Edge { source: dst.clone(), target: src.clone(),
+            kind: .Calls, provenance: .Some(.Heuristic), metadata: .Some(move meta) })?
+        db.delete_file("wire.ts")?
+        let remaining = rebuild_dispatch(db, mut ctx) { _, _, _ => }?
+        assert remaining == 0
+        let retained = db.get_outgoing_edges(dst, .Some([.Calls]), .Some("heuristic"))?
+        assert retained.len() == 1 && retained[0].target == src
+        let direct = db.get_outgoing_edges(src, .Some([.Calls]), .None)?
+        assert direct.len() == 1 && direct[0].target == dst && direct[0].metadata.is_none()
+    }
+}
+
+test "socket evidence wins over an independent emitter with matching endpoints" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        socket_fixture(db, root, "client.js", SOCKET_CLIENT.replace("socket.emit", "bus.emit('local'); socket.emit"))?
+        socket_fixture(db, root, "server.ts", SOCKET_SERVER)?
+        socket_fixture(db, root, "handler.ts", "export function receive() {}\nbus.on('local', receive);\nbus.on('request', wrong);\nfunction wrong(){}")?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root,
+            bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let merging: Vec<u64> = []
+        let count = rebuild_dispatch(db, mut ctx) { step, done, total =>
+            if step == "Merging dynamic edges" { merging.push(done) }
+        }?
+        assert count == 2 && merging == [0, 3]
+        let send = ctx.get_nodes_by_name("send")?[0].id.clone()
+        let calls = db.get_outgoing_edges(send, .Some([.Calls]), .None)?
+        assert calls.len() == 1 && calls[0].target == ctx.get_nodes_by_name("receive")?[0].id
+        assert calls[0].metadata_key() == .Some(r#"{"callee":"socket.emit","channel":"socket","event":"request","registeredAt":"server.ts:5","synthesizedBy":"event-bus","tier":"client→server"}"#)
+    }
+}
+
+test "second batch failure rolls back registration sweep, normalized route and Go repairs before retry" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, bloodcodegraph.framework.ServerHooks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let code = "function pong(){}\n"
+        let wire = ""
+        for i in 0..513 {
+            code.push("function send$i(){ bus.emit('topic$i'); }\n")
+            wire.push("bus.on('topic$i', pong);\n")
+        }
+        event_fixture(db, root, "bus.ts", code)?
+        event_fixture(db, root, "wire.ts", "bus.on('topic0', pong);")?
+        let ctx = bloodcodegraph.resolve.ResolutionContext.new(root,
+            bloodcodegraph.db.open_sqlite("$root/.bloodcodegraph/bloodcodegraph.db", true)?)
+        defer ctx.close()
+        let first = rebuild_dispatch(db, mut ctx) { _, _, _ => }?
+        assert first == 1
+        let pong = ctx.get_nodes_by_name("pong")?[0].id.clone()
+        let old = db.get_incoming_edges(pong, .Some([.Calls]))?[0].metadata_key()
+        event_fixture(db, root, "wire.ts", "\n$wire")?
+        http_file(db, root, "app.ts", "import routes from './routes'; app.use('/api', routes);")?
+        http_file(db, root, "routes.ts", "function list() {}\nrouter.get('/', list);")?
+        http_file(db, root, "client.ts", "function mounted(){ return fetch('/api'); }")?
+        go_fixture(db, root, "types.go", "package app\ntype Reader interface { Read() }\ntype Store struct{}")?
+        go_fixture(db, root, "methods.go", "package app\nfunc (*Store) Read() {}")?
+        let owner = ctx.get_nodes_by_name("Store")?[0].id.clone()
+        let route = "route:routes.ts:2:GET:/"
+        db.exec(r#"CREATE TRIGGER fail_dispatch BEFORE INSERT ON edges
+            WHEN NEW.provenance='heuristic' AND
+              (SELECT count(*) FROM edges WHERE json_extract(metadata,'$.synthesizedBy')='event-emitter')=512
+            BEGIN SELECT RAISE(ABORT,'dispatch failed'); END"#)?
+        let saved: Vec<u64> = []
+        let failed = rebuild_dispatch(db, mut ctx) { step, done, total =>
+            if step == "Saving dynamic edges" { saved.push(done) }
+        } catch {
+            bloodcodegraph.db.SqlError { message, .. } => {
+                assert message.contains("dispatch failed")
+                0
+            },
+            regex.Refused { .. } => { assert false; return }
+        }
+        assert failed == 0
+        assert saved == [0, 512]
+        let prior = db.get_incoming_edges(pong, .Some([.Calls]))?
+        assert prior.len() == 1 && prior[0].metadata_key() == old
+        assert db.get_node_by_id(route)? is .Some(n) && n.name == "GET /"
+        assert db.get_outgoing_edges(owner, .Some([.Contains, .Implements]), .None)?.is_empty()
+        std.sys.write_text("$root/wire.ts", "\n\n$wire")?
+        assert ctx.read_file("wire.ts") == .Some("\n\n$wire")
+        db.exec("DROP TRIGGER fail_dispatch")?
+        let merged: Vec<u64> = []
+        let count = rebuild_dispatch(db, mut ctx) { step, done, total =>
+            if step == "Merging dynamic edges" { merged.push(done) }
+        }?
+        assert merged == [0, 256, 512, 515] && count == 517
+        assert db.get_incoming_edges(pong, .Some([.Calls]))?.len() == 513
+        let send = ctx.get_nodes_by_name("send0")?[0].id.clone()
+        let retry = db.get_outgoing_edges(send, .Some([.Calls]), .None)?
+        assert retry.len() == 1 && retry[0].metadata_key() == .Some(r#"{"event":"topic0","registeredAt":"wire.ts:3","synthesizedBy":"event-emitter"}"#)
+        assert db.get_node_by_id(route)? is .Some(n) && n.name == "GET /api"
+        assert db.get_incoming_edges(route, .Some([.Calls]))?.len() == 1
+        let children = db.get_outgoing_edges(owner, .Some([.Contains]), .None)?
+        assert children.len() == 1
+        let overrides = db.get_incoming_edges(children[0].target, .Some([.Calls]))?
+        assert overrides.len() == 1
+        assert overrides[0].metadata_key() == .Some(r#"{"registeredAt":"methods.go:2","synthesizedBy":"interface-impl","via":"Read"}"#)
+        assert db.get_outgoing_edges(owner, .Some([.Implements]), .None)?.len() == 1
+    }
+}

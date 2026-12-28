@@ -257,8 +257,13 @@ priv fn go_at(node: bloodcodegraph.model.Node) -> Registration {
     Registration { file: node.file_path.clone(), line: node.start_line }
 }
 
-priv fn go_structure(db: bloodcodegraph.db.Connection, index: GoIndex, mut result: GoDispatch)
-    needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+priv struct GoMethods {
+    sets: Map<str, Set<str>>
+    invalid: Set<str>
+}
+
+priv fn go_methods(db: bloodcodegraph.db.Connection, index: GoIndex, mut result: GoDispatch)
+    -> GoMethods needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
     let sets: Map<str, Set<str>> = Map.new()
     let invalid: Set<str> = Set.new()
     for m in index.methods {
@@ -285,16 +290,20 @@ priv fn go_structure(db: bloodcodegraph.db.Connection, index: GoIndex, mut resul
         } else { invalid.insert(parent.clone()) }
     }
 
+    GoMethods { sets: move sets, invalid: move invalid }
+}
+
+priv fn go_implementations(index: GoIndex, methods: GoMethods, mut result: GoDispatch) -> Set<str> {
     let pairs: Set<str> = Set.new()
     for iface in index.interfaces {
-        let want = sets.get(iface.id) ?? continue
-        if invalid.contains(iface.id) || want.is_empty() { continue }
+        let want = methods.sets.get(iface.id) ?? continue
+        if methods.invalid.contains(iface.id) || want.is_empty() { continue }
         let pkg = index.packages.get(iface.file_path) ?? continue
         let count: u64 = 0
         for owner in index.structs {
             if count >= MAX_CALLBACKS_PER_CHANNEL { break }
-            if (index.packages.get(owner.file_path) ?? "") != pkg || invalid.contains(owner.id) { continue }
-            let have = sets.get(owner.id) ?? continue
+            if (index.packages.get(owner.file_path) ?? "") != pkg || methods.invalid.contains(owner.id) { continue }
+            let have = methods.sets.get(owner.id) ?? continue
             let covers = true
             for key in want.items_view() {
                 if !have.contains(key) {
@@ -308,6 +317,10 @@ priv fn go_structure(db: bloodcodegraph.db.Connection, index: GoIndex, mut resul
             go_register(mut result.implements, owner, iface, .Implements, "go-implements", iface.name, go_at(owner))
         }
     }
+    move pairs
+}
+
+priv fn go_assignments(index: GoIndex, move pairs: Set<str>, mut result: GoDispatch) {
     for assignment in index.assignments {
         let pkg = index.packages.get(assignment.at.file) ?? continue
         let binding = index.variables.get(assignment.name) ?? continue
@@ -373,12 +386,11 @@ priv fn go_gin(mut ctx: bloodcodegraph.resolve.ResolutionContext, index: GoIndex
     }
 }
 
-pub fn go_dispatch_edges(db: bloodcodegraph.db.Connection, mut ctx: bloodcodegraph.resolve.ResolutionContext)
-    -> GoDispatch needs { bloodcodegraph.db.Sqlite, std.sys.Fs, bloodcodegraph.syntax.TreeSitter }
+priv fn go_index(mut ctx: bloodcodegraph.resolve.ResolutionContext)
+    -> GoIndex needs { bloodcodegraph.db.Sqlite, std.sys.Fs, bloodcodegraph.syntax.TreeSitter }
     fails { bloodcodegraph.db.SqlError } {
     let index = GoIndex {}
-    let result = GoDispatch {}
-    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return result }
+    let parser = bloodcodegraph.syntax.new_parser() catch { _ => return index }
     defer parser.close()
     let lines = SourceLines.new()
     for file in ctx.get_all_files()? {
@@ -387,7 +399,17 @@ pub fn go_dispatch_edges(db: bloodcodegraph.db.Connection, mut ctx: bloodcodegra
         defer tree.close()
         go_scan(tree, lines, ctx.get_nodes_in_file(file)?, mut index)
     }
-    go_structure(db, index, mut result)?
+    move index
+}
+
+pub fn go_dispatch_edges(db: bloodcodegraph.db.Connection, mut ctx: bloodcodegraph.resolve.ResolutionContext)
+    -> GoDispatch needs { bloodcodegraph.db.Sqlite, std.sys.Fs, bloodcodegraph.syntax.TreeSitter }
+    fails { bloodcodegraph.db.SqlError } {
+    let index = go_index(mut ctx)?
+    let result = GoDispatch {}
+    let methods = go_methods(db, index, mut result)?
+    let pairs = go_implementations(index, methods, mut result)
+    go_assignments(index, move pairs, mut result)
     go_grpc(index, mut result)
     go_gin(mut ctx, index, mut result)?
     move result

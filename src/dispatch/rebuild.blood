@@ -1,0 +1,156 @@
+namespace bloodcodegraph.dispatch
+
+// Only these registrations can change independently of both endpoints.
+// Other heuristic edges (including non-socket event buses) survive this sweep.
+priv const CLEAR_REGISTRATIONS: str = r#"
+    DELETE FROM edges WHERE provenance = 'heuristic' AND json_valid(metadata) AND (
+        json_extract(metadata, '$.synthesizedBy') IN (
+            'http-client', 'queue-job', 'tauri-command', 'tauri-event',
+            'pinia-store', 'vuex-dispatch', 'laravel-event', 'event-emitter',
+            'callback', 'rn-event-channel', 'gin-middleware-chain'
+        ) OR (json_extract(metadata, '$.synthesizedBy') = 'event-bus'
+              AND json_extract(metadata, '$.channel') = 'socket')
+    )
+"#
+
+/// The caller owns the writer and the independent project reader. A deferred
+/// savepoint lets a scan without structural repairs wait to acquire the writer.
+pub fn rebuild_dispatch(db: bloodcodegraph.db.Connection, mut ctx: bloodcodegraph.resolve.ResolutionContext,
+    report: |str, u64, u64| -> () from { report }) -> u64
+    needs { bloodcodegraph.db.Sqlite, std.sys.Fs, std.sys.Clock, bloodcodegraph.syntax.TreeSitter }
+    fails { bloodcodegraph.db.SqlError, regex.Refused } {
+    ctx.clear_caches()
+    defer ctx.clear_caches()
+    db.exec("SAVEPOINT bcg_dispatch")?
+    errdefer { let _ = try db.exec("ROLLBACK TO bcg_dispatch; RELEASE bcg_dispatch") }
+    report("Normalizing routes", 0, 0)
+    let routes = normalize_routes(mut ctx)?
+    for route in routes { db.update_node(route)? }
+    report("Go methods", 0, 0)
+    let index = go_index(mut ctx)?
+    let go = GoDispatch {}
+    let methods = go_methods(db, index, mut go)?
+    db.insert_edges(go.contains)?
+    report("Go implementations", 0, 0)
+    let pairs = go_implementations(index, methods, mut go)
+    db.insert_edges(go.implements)?
+    let structural = go.contains.len() + go.implements.len()
+
+    let stages: Vec<Vec<bloodcodegraph.model.Edge>> = []
+    let total: u64 = 36
+    report("ArkTS state", stages.len(), total)
+    stages.push(state_build_edges(db, mut ctx)?)
+    report("Erlang behaviours", stages.len(), total)
+    stages.push(behaviour_edges(db, mut ctx)?)
+    report("Terraform state", stages.len(), total)
+    stages.push(terraform_remote_state_edges(mut ctx)?)
+    report("Field callbacks", stages.len(), total)
+    let files = db.get_callable_file_paths()?
+    stages.push(field_channel_edges(db, mut ctx, files)?)
+    report("Closures", stages.len(), total)
+    stages.push(closure_collection_edges(mut ctx, files)?)
+    report("Sockets", stages.len(), total)
+    let sites: Map<str, Set<u64>> = Map.new()
+    stages.push(socket_dispatch_edges(mut ctx, mut sites)?)
+    report("Event emitters", stages.len(), total)
+    stages.push(event_emitter_edges(mut ctx, sites)?)
+    report("Redux thunks", stages.len(), total)
+    stages.push(redux_thunk_edges(mut ctx)?)
+    report("RTK Query", stages.len(), total)
+    stages.push(rtk_query_edges(mut ctx)?)
+    report("Vue stores", stages.len(), total)
+    stages.push(vue_store_edges(mut ctx)?)
+    report("Celery", stages.len(), total)
+    stages.push(celery_dispatch_edges(mut ctx)?)
+    report("Sidekiq", stages.len(), total)
+    stages.push(sidekiq_dispatch_edges(mut ctx)?)
+    report("MediatR", stages.len(), total)
+    stages.push(mediatr_edges(mut ctx)?)
+    report("Spring events", stages.len(), total)
+    stages.push(spring_event_edges(mut ctx)?)
+    report("Laravel events", stages.len(), total)
+    stages.push(laravel_event_edges(mut ctx)?)
+    report("HTTP routes", stages.len(), total)
+    stages.push(http_dispatch_edges(mut ctx, routes)?)
+    report("Message queues", stages.len(), total)
+    stages.push(queue_dispatch_edges(mut ctx)?)
+    report("Tauri commands", stages.len(), total)
+    stages.push(tauri_command_edges(mut ctx)?)
+    report("Tauri events", stages.len(), total)
+    stages.push(tauri_event_edges(mut ctx)?)
+    report("React render", stages.len(), total)
+    stages.push(react_render_edges(db, mut ctx)?)
+    report("JSX children", stages.len(), total)
+    stages.push(react_jsx_child_edges(mut ctx)?)
+    report("Vue templates", stages.len(), total)
+    stages.push(vue_template_edges(mut ctx)?)
+    report("SvelteKit loads", stages.len(), total)
+    stages.push(svelte_kit_load_edges(mut ctx)?)
+    report("Pascal forms", stages.len(), total)
+    stages.push(pascal_form_edges(mut ctx)?)
+    report("Go interfaces", stages.len(), total)
+    go_assignments(index, move pairs, mut go)
+    stages.push(go.assignments.clone())
+    report("Flutter builds", stages.len(), total)
+    stages.push(flutter_build_edges(db, mut ctx)?)
+    report("C++ overrides", stages.len(), total)
+    stages.push(cpp_override_edges(db, mut ctx)?)
+    report("Interface overrides", stages.len(), total)
+    stages.push(interface_override_edges(db, mut ctx)?)
+    report("Kotlin actuals", stages.len(), total)
+    stages.push(kotlin_expect_actual_edges(db)?)
+    report("React Native events", stages.len(), total)
+    stages.push(rn_event_edges(mut ctx)?)
+    report("Fabric bindings", stages.len(), total)
+    stages.push(fabric_native_impl_edges(mut ctx)?)
+    report("Expo modules", stages.len(), total)
+    stages.push(expo_cross_platform_edges(db)?)
+    report("React Native bindings", stages.len(), total)
+    stages.push(rn_cross_platform_edges(db, mut ctx)?)
+    report("MyBatis", stages.len(), total)
+    stages.push(mybatis_java_xml_edges(mut ctx)?)
+    report("Go gRPC", stages.len(), total)
+    go_grpc(index, mut go)
+    stages.push(go.grpc.clone())
+    report("Gin middleware", stages.len(), total)
+    go_gin(mut ctx, index, mut go)?
+    stages.push(go.gin.clone())
+    report("Dynamic dispatch", stages.len(), total)
+
+    let candidates: u64 = 0
+    for stage in stages { candidates += stage.len() }
+    let seen: Set<str> = Set.new()
+    let batches: Vec<Vec<bloodcodegraph.model.Edge>> = []
+    let batch: Vec<bloodcodegraph.model.Edge> = []
+    let done: u64 = 0
+    // Consume in source order without retaining a second copy of every edge.
+    stages.reverse()
+    while !stages.is_empty() {
+        let stage = stages.pop() ?? break
+        stage.reverse()
+        while !stage.is_empty() {
+            let e = stage.pop() ?? break
+            if done % 256 == 0 { report("Merging dynamic edges", done, candidates) }
+            done += 1
+            if !seen.insert("${e.source.len()}:${e.source}${e.target}") { continue }
+            batch.push(move e)
+            if batch.len() == 512 {
+                batches.push(move batch)
+                batch = []
+            }
+        }
+    }
+    if !batch.is_empty() { batches.push(move batch) }
+    if candidates > 0 { report("Merging dynamic edges", done, candidates) }
+    report("Clearing old registrations", 0, 0)
+    db.exec(CLEAR_REGISTRATIONS)?
+    let saved: u64 = 0
+    if !batches.is_empty() { report("Saving dynamic edges", 0, seen.len()) }
+    for chunk in batches {
+        db.insert_edges(chunk)?
+        saved += chunk.len()
+        report("Saving dynamic edges", saved, seen.len())
+    }
+    db.exec("RELEASE bcg_dispatch")?
+    structural + saved
+}
