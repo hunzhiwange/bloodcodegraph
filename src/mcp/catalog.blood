@@ -1,0 +1,308 @@
+namespace bloodcodegraph.mcp
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ToolDefinition {
+    pub name: str
+    pub description: str
+    pub input_schema: InputSchema
+}
+
+@derive(std.Json)
+pub struct InputSchema {
+    @std.Json(rename: "type") pub schema_type: str = "object"
+    pub properties: std.json.Value
+    @std.Json(omit_empty) pub required: Option<Vec<str>> = .None
+}
+
+priv fn property(kind: str, description: str, fallback: std.json.Value, choices: Vec<str>) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("type", .Str(kind.clone()))
+    obj.push("description", .Str(description.clone()))
+    if !fallback.is_null() { obj.push("default", fallback.clone()) }
+    if !choices.is_empty() {
+        let items = std.buf.new<std.json.Value>()
+        for choice in choices { items.push(.Str(choice.clone())) }
+        obj.push("enum", .List { items })
+    }
+    obj.finish()
+}
+
+priv fn project_property() -> std.json.Value {
+    property("string", "Path to a different project with .bloodcodegraph/ initialized. If omitted, uses current project. Use this to query other codebases.", .Null, [])
+}
+
+priv fn search_tool() -> ToolDefinition {
+    let props = std.json.object()
+    props.push("kind", property("string", "Filter by node kind", .Null, ["file", "module", "class", "struct", "interface", "trait", "protocol", "function", "method", "property", "field", "variable", "constant", "enum", "enum_member", "type", "type_alias", "namespace", "parameter", "import", "export", "route", "component"]))
+    props.push("limit", property("number", "Maximum results (default: 10)", std.json.Value.from_u64(10), []))
+    props.push("projectPath", project_property())
+    props.push("query", property("string", "Symbol name or partial name (e.g., \"auth\", \"signIn\", \"UserService\")", .Null, []))
+    ToolDefinition {
+        name: "bloodcodegraph_search",
+        description: "Quick symbol search by name. Returns locations only (no code). Use bloodcodegraph_explore instead to get the actual source / understand an area in one call.",
+        input_schema: InputSchema { properties: props.finish(), required: .Some(["query"]) },
+    }
+}
+
+priv fn callers_tool() -> ToolDefinition {
+    let props = std.json.object()
+    props.push("file", property("string", "Narrow to the definition in this file (path or suffix) when several same-named symbols exist", .Null, []))
+    props.push("limit", property("number", "Maximum number of callers to return (default: 20)", std.json.Value.from_u64(20), []))
+    props.push("projectPath", project_property())
+    props.push("symbol", property("string", "Name of the function, method, or class to find callers for", .Null, []))
+    ToolDefinition {
+        name: "bloodcodegraph_callers",
+        description: "List functions that call <symbol>. For the full flow, use bloodcodegraph_explore.",
+        input_schema: InputSchema { properties: props.finish(), required: .Some(["symbol"]) },
+    }
+}
+
+priv fn callees_tool() -> ToolDefinition {
+    let props = std.json.object()
+    props.push("file", property("string", "Narrow to the definition in this file (path or suffix) when several same-named symbols exist", .Null, []))
+    props.push("limit", property("number", "Maximum number of callees to return (default: 20)", std.json.Value.from_u64(20), []))
+    props.push("projectPath", project_property())
+    props.push("symbol", property("string", "Name of the function, method, or class to find callees for", .Null, []))
+    ToolDefinition {
+        name: "bloodcodegraph_callees",
+        description: "List functions that <symbol> calls. For the full flow, use bloodcodegraph_explore.",
+        input_schema: InputSchema { properties: props.finish(), required: .Some(["symbol"]) },
+    }
+}
+
+priv fn impact_tool() -> ToolDefinition {
+    let props = std.json.object()
+    props.push("depth", property("number", "How many levels of dependencies to traverse (default: 2)", std.json.Value.from_u64(2), []))
+    props.push("file", property("string", "Narrow to the definition in this file (path or suffix) when several same-named symbols exist", .Null, []))
+    props.push("limit", property("number", "Maximum dependents shown per definition", std.json.Value.from_u64(20), []))
+    props.push("projectPath", project_property())
+    props.push("symbol", property("string", "Name of the symbol to analyze impact for", .Null, []))
+    ToolDefinition {
+        name: "bloodcodegraph_impact",
+        description: "List symbols affected by changing <symbol>. Use before a refactor.",
+        input_schema: InputSchema { properties: props.finish(), required: .Some(["symbol"]) },
+    }
+}
+
+priv fn node_tool() -> ToolDefinition {
+    let props = std.json.object()
+    props.push("file", property("string", "A file path or basename. Alone, reads the file; with symbol, disambiguates an overloaded name.", .Null, []))
+    props.push("includeCode", property("boolean", "Symbol mode: include the symbol's full body (default: false).", .Bool(false), []))
+    props.push("limit", property("number", "File mode: maximum number of lines to return, exactly like Read's limit.", .Null, []))
+    props.push("line", property("number", "Symbol mode only: disambiguate to the definition at/around this line.", .Null, []))
+    props.push("offset", property("number", "File mode: 1-based line to start reading from, exactly like Read's offset.", .Null, []))
+    props.push("projectPath", project_property())
+    props.push("symbol", property("string", "Name of the symbol to read. Omit and pass file alone to read a whole file.", .Null, []))
+    props.push("symbolsOnly", property("boolean", "File mode: return a compact symbol map with every indexed line location; repeated names share an entry.", .Bool(false), []))
+    ToolDefinition {
+        name: "bloodcodegraph_node",
+        description: "Two modes. (1) READ A FILE: pass file with no symbol and it returns current source with line numbers, narrowable with offset/limit like Read, plus dependents. (2) ONE SYMBOL: location, signature, optional source, and caller/callee trail. For ambiguous names it returns every matching definition body in one call.",
+        input_schema: InputSchema { properties: props.finish() },
+    }
+}
+
+priv fn explore_tool() -> ToolDefinition {
+    let props = std.json.object()
+    props.push("maxFiles", property("number", "Maximum number of files to include source code from (default: 12)", std.json.Value.from_u64(12), []))
+    props.push("projectPath", project_property())
+    props.push("query", property("string", "Symbol names, file names, or short code terms to explore. For a flow question, name the symbols spanning the flow.", .Null, []))
+    ToolDefinition {
+        name: "bloodcodegraph_explore",
+        description: "PRIMARY TOOL - call FIRST for almost any question OR before an edit. Returns relevant verbatim source grouped by file in one capped call, plus the call path among named symbols.",
+        input_schema: InputSchema { properties: props.finish(), required: .Some(["query"]) },
+    }
+}
+
+priv fn status_tool() -> ToolDefinition {
+    let props = std.json.object()
+    props.push("projectPath", project_property())
+    ToolDefinition {
+        name: "bloodcodegraph_status",
+        description: "Index health check (files / nodes / edges). Skip unless debugging.",
+        input_schema: InputSchema { properties: props.finish() },
+    }
+}
+
+priv fn files_tool() -> ToolDefinition {
+    let props = std.json.object()
+    props.push("format", property("string", "Output format", .Null, ["tree", "flat", "grouped"]))
+    props.push("includeMetadata", property("boolean", "Include file metadata like language and symbol count (default: true)", .Bool(true), []))
+    props.push("maxDepth", property("number", "Maximum directory depth to show (default: unlimited)", .Null, []))
+    props.push("path", property("string", "Filter to files under this directory path. Returns all files if not specified.", .Null, []))
+    props.push("pattern", property("string", "Filter files matching this glob pattern.", .Null, []))
+    props.push("projectPath", project_property())
+    ToolDefinition {
+        name: "bloodcodegraph_files",
+        description: "Indexed file tree with language + symbol counts. Faster than Glob for project layout.",
+        input_schema: InputSchema { properties: props.finish() },
+    }
+}
+
+pub fn tools() -> Vec<ToolDefinition> {
+    [search_tool(), callers_tool(), callees_tool(), impact_tool(), node_tool(), explore_tool(), status_tool(), files_tool()]
+}
+
+pub fn short_tool_name(name: str) -> str {
+    let prefix = "bloodcodegraph_"
+    let short = if name.starts_with(prefix) { name[prefix.len()..name.len()].clone() } else { name.clone() }
+    if short == "query" { "search" } else { short }
+}
+
+/// Snapshot the client's configuration once. An empty allowlist limits discovery only.
+pub struct ToolCatalog {
+    priv allow: Map<str, bool>
+    priv list_all: bool
+    priv transport: bool
+}
+
+priv fn catalog(raw: str, transport: bool) -> ToolCatalog {
+    let allow = Map.new<str, bool>()
+    for item in raw.split(",") {
+        let key = short_tool_name(item.trim())
+        if !key.is_empty() { allow.insert(key, true) }
+    }
+    ToolCatalog { allow, list_all: transport && raw.trim().is_empty(), transport }
+}
+
+pub fn ToolCatalog.library(raw: str) -> ToolCatalog { catalog(raw, false) }
+pub fn ToolCatalog.direct(raw: str) -> ToolCatalog { catalog(raw, true) }
+
+pub fn ToolCatalog.from_env(transport: bool) -> ToolCatalog needs { std.sys.Env } {
+    catalog(std.sys.Env.var("BLOODCODEGRAPH_MCP_TOOLS") ?? "", transport)
+}
+
+pub fn ToolCatalog.is_tool_allowed(c: ToolCatalog, name: str) -> bool {
+    c.allow.len() == 0 || c.allow.contains(short_tool_name(name))
+}
+
+pub fn ToolCatalog.list(c: ToolCatalog, file_count: Option<u64>) -> Vec<ToolDefinition> {
+    let result: Vec<ToolDefinition> = []
+    for tool in tools() {
+        let key = short_tool_name(tool.name)
+        if !c.is_tool_allowed(key) { continue }
+        if !c.list_all && c.allow.len() == 0 && key != "search" && key != "callers" && key != "node" && key != "explore" { continue }
+        let entry = tool.clone()
+        if key == "explore" && file_count is .Some(n) {
+            entry.description.push(" Budget: make at most ${get_explore_budget(n)} calls for this project ($n files indexed).")
+        }
+        result.push(entry)
+    }
+    result
+}
+
+pub fn server_instructions(indexed: bool) -> str {
+    if indexed { SERVER_INSTRUCTIONS } else { SERVER_INSTRUCTIONS_UNINDEXED }
+}
+
+pub const SERVER_INSTRUCTIONS: str = r##"# BloodCodeGraph — code intelligence over an indexed knowledge graph
+
+BloodCodeGraph is a local SQLite knowledge graph
+of every symbol, edge, and file in the workspace — pre-computed structure you would otherwise re-derive by
+reading files (cached intelligence: thousands of parse/trace decisions you
+don't pay to re-reason each run). Reads are sub-millisecond; the index lags
+writes by ~1s through the file watcher. Reach for it BEFORE *and* while
+writing or editing code — not just for questions: one call returns the
+verbatim source PLUS who calls it and what it affects, so you edit with the
+blast radius in view. More accurate context, in far fewer tokens and
+round-trips than reading files yourself.
+
+Flow prioritizes paths connecting the most queried symbols; heuristic links include their mechanism and wiring location.
+Tauri flows connect registered commands and literal global emit/listen events within the same app; unproven receivers, dynamic events and ambiguous handlers are omitted.
+Socket.IO flows connect literal emit events to registered listeners in the opposite direction within the same package, including explicit named handler imports; dynamic events, missing registrations and ambiguous bindings are omitted.
+Queue flows connect literal add jobs on import-backed named Bull/BullMQ queues to unambiguous registered consumers within the same package; dynamic names and missing registrations are omitted.
+Vue store flows use registered Pinia action bindings and literal Vuex dispatch/commit keys with explicit store/module registration; dynamic keys and ambiguous bindings are omitted.
+
+Spring event flows connect literal publishEvent constructions to annotated listeners using package/import types within an application; dynamic arguments and unresolved wildcard imports are omitted.
+Laravel event flows connect literal event(new Type) calls to typed handles or explicit listener maps within a Composer application, resolving namespaces and imports; dynamic event values and ambiguous listeners are omitted.
+MediatR flows connect literal Send/Publish requests to registered Handle methods within the same solution/project; ambiguous Send requests and dynamic arguments are omitted.
+Sidekiq flows connect literal perform_async/perform_in/perform_at receivers to registered instance perform methods in the same app tree; ambiguous and dynamic receivers are omitted.
+Celery flows connect statically bound delay/apply_async calls to decorated task functions; missing registrations and ambiguous or dynamic receivers are omitted.
+
+File symbol maps use names relative to the file header and group repeated names while retaining their indexed line locations.
+
+Explore and node return indexed source and graph context in both CLI and MCP sessions.
+Use the tools listed for this session. Tool selection is per client and applies to direct calls and legacy aliases too.
+Use `file` to narrow a symbol to an indexed path or complete path suffix. Use `projectPath` to select a project. In `bloodcodegraph_files`, `path` filters the directory inside that project.
+Impact lists dependents within the requested depth, excluding the starting symbol. Caller results use indexed relationships and identify the relationship on each row.
+File watching starts in the background. If automatic sync fails, results may be stale. The next eligible tool call retries the sync.
+
+Unchanged source previously sent in this session may be replaced by explicit file and line pointers; treat it as already Read. Short ranges and changed files are resent. Freed source budget is used for subsequent files; an all-repeat response still includes a useful source block.
+Named flow paths reserve endpoint, call and wiring evidence before related source and caller summaries, within both file and response byte limits. Explicit uncovered anchors need another bloodcodegraph_explore or bloodcodegraph_node with exact names.
+Polymorphic sibling files retain compact signatures when adaptive source rendering applies.
+Large files may show selected symbol ranges and flow-anchored statement excerpts with original source coordinates; omitted ranges are not complete file contents. Excerpts identify their owner and selection reason; uncovered anchors are explicit gaps, not complete methods.
+
+## Use bloodcodegraph instead of reading files — for questions AND edits
+
+Whether you're answering "how does X work" or implementing a change (fixing
+a bug, adding a feature), reach for bloodcodegraph before you Read. For
+understanding, answer DIRECTLY — usually with ONE `bloodcodegraph_explore` call.
+`bloodcodegraph_explore` takes either a natural-language question or a bag of
+symbol/file names and returns the verbatim source of the relevant symbols
+grouped by file, so it is Read-equivalent and most often the ONLY
+bloodcodegraph call you need. BloodCodeGraph IS the pre-built search index — so
+delegating the lookup to a separate file-reading sub-task/agent, or
+running your own grep + read loop, repeats work bloodcodegraph already did and
+costs more for the same answer. Reach for raw Read/Grep only to confirm a
+specific detail bloodcodegraph didn't cover. A direct bloodcodegraph answer is
+typically one to a few calls; a grep/read exploration is dozens.
+
+## Tool selection by intent
+
+- **Almost any question — "how does X work", architecture, a bug, "what/where is X", or surveying an area** → `bloodcodegraph_explore` (PRIMARY — call FIRST; ONE capped call returns the verbatim source of the relevant symbols grouped by file; most often the ONLY call you need)
+- **"How does X reach/become Y? / the flow / the path from X to Y"** → `bloodcodegraph_explore`, naming the symbols that span the flow (e.g. `mutateElement renderScene`) — it surfaces the call path among them, including dynamic-dispatch hops (callbacks, React re-render, JSX children) grep can't follow
+- **"What is the symbol named X?" (just its location)** → `bloodcodegraph_search`
+- **"What calls this?" / "What would changing this break?"** → `bloodcodegraph_callers` — EVERY call site with file:line, including where a function is **registered as a callback** (passed as an argument, assigned to a function pointer/field, listed in a handler table) — labeled "via callback registration" — so a function with no direct calls is NOT dead if it's wired up somewhere. When several UNRELATED symbols share a name (one `UserService` per monorepo app), it reports **one section per definition** (never a merged list) — pass `file` to focus the definition you mean. The wider blast radius arrives automatically on `bloodcodegraph_explore` (its "Blast radius" section) and `bloodcodegraph_node` (the dependents note)
+- **"What does this call?"** → `bloodcodegraph_node` with that symbol and `includeCode: true` — the body IS the callee list, and the caller/callee trail comes with it
+- **Reading a source FILE (any time you'd use the `Read` tool)** → `bloodcodegraph_node` with a `file` path and no `symbol`. It returns the file's **current source with line numbers — the same `<n>\t<line>` shape `Read` gives you, safe to `Edit` from** — narrowable with `offset`/`limit` exactly like `Read`, PLUS a one-line note of which files depend on it. Same bytes as `Read`, faster (served from the index), with the blast radius attached. Use it **instead of `Read`** for indexed source files; fall back to `Read` only for what bloodcodegraph doesn't index (configs, docs). Pass `symbolsOnly: true` for just the file's structure.
+- **About to read or edit a symbol you can name** → `bloodcodegraph_node` with that `symbol` (SECONDARY — the after-explore depth tool): the verbatim source (`includeCode: true`) PLUS its caller/callee trail, so before changing it you see what calls it and what your edit would break. For an OVERLOADED name it returns EVERY matching definition's body in one call, so you never Read a file to find the right overload
+
+## Explore output and follow-up
+
+Low-relevance matches may appear as path:line and symbol pointers; these do not
+consume source-file slots. Use another bloodcodegraph_explore with those symbols
+when their source is needed.
+Explore works within an output budget; returned source is already Read. If
+space is allocated unevenly across files, use the source actually returned
+rather than assuming every matching file has been shown in full. If a response
+points to previously returned source instead of repeating it, use that earlier
+source at the indicated location; a pointer is not a new source body. If the
+referenced source is unavailable in your context, request it again.
+
+For missing detail, call `bloodcodegraph_explore` again with more specific symbol or file names.
+Suggested call counts are advisory, not a quota. Keep the existing query input
+style; no special budget or pointer syntax is needed.
+
+## Common chains
+
+- **Flow / "how does X reach Y"**: ONE `bloodcodegraph_explore` with the symbol names spanning the flow — it surfaces the call path among them (riding dynamic-dispatch hops) AND returns their source. No need to reconstruct the path with `bloodcodegraph_search` + `bloodcodegraph_callers`.
+- **Onboarding / understanding any area**: ONE `bloodcodegraph_explore` is usually the whole answer. Only follow up — `bloodcodegraph_node` for a specific symbol — if something is still unclear.
+- **Refactor planning**: `bloodcodegraph_callers` for the complete call-site list to update; the wider blast radius is already attached to `bloodcodegraph_explore` / `bloodcodegraph_node` output.
+- **Debugging a regression**: `bloodcodegraph_callers` of the suspected symbol; `bloodcodegraph_node` on anything unexpected that appears.
+
+## Anti-patterns
+
+- **Trust bloodcodegraph's results — don't re-verify them with grep.** They come from a full AST parse; re-checking with grep is slower, less accurate, and wastes context.
+- **Don't grep first** when looking up a symbol by name — `bloodcodegraph_search` is faster and returns kind + location + signature.
+- **Don't chain `bloodcodegraph_search` + `bloodcodegraph_node`** to understand an area — ONE `bloodcodegraph_explore` returns the relevant symbols' source together in a single round-trip.
+- **Don't loop `bloodcodegraph_node` over many symbols** — one `bloodcodegraph_explore` call returns them all grouped by file, while each separate call re-reads the whole context and costs far more. Use `bloodcodegraph_node` for a single symbol.
+- **Don't reach for the `Read` tool on an indexed source file** — `bloodcodegraph_node` with a `file` reads it for you (same `<n>\t<line>` source, `offset`/`limit` like Read, faster, with its blast radius), and with a `symbol` it returns the source plus the caller/callee trail. Reach for raw `Read` only for what bloodcodegraph doesn't index (configs, docs).
+- **After editing, check the staleness banner.** When a tool response starts with "⚠️ Some files referenced below were edited since the last index sync…", the listed files are waiting for the next batch sync. Treat only those entries as possibly stale until the watcher catches up; every file NOT in that banner is fresh, so still trust bloodcodegraph and do not switch to raw Read/Grep because of pending sync. A different, rarer banner — "⚠️ BloodCodeGraph auto-sync is DISABLED…" — means live watching stopped entirely (the whole index is frozen, not just a few files); until it's resolved, Read files directly to confirm anything that may have changed.
+
+## Limitations
+
+- If a tool reports a project isn't indexed (no `.bloodcodegraph/`), stop calling bloodcodegraph tools for that project for the rest of the session and use your built-in tools there instead. Indexing is the user's decision — mention they can run `bloodcodegraph init -i` if it comes up, but don't run it yourself.
+- Index lags file writes by ~1 second.
+- Cross-file resolution is best-effort name matching; ambiguous calls may return multiple candidates.
+- No live correctness validation — that's still the TypeScript compiler / test suite / linter's job. BloodCodeGraph supplements those with structural context they don't have.
+"##
+
+pub const SERVER_INSTRUCTIONS_UNINDEXED: str = r##"# BloodCodeGraph — workspace not indexed
+
+BloodCodeGraph tools are listed on connection. To use them, pass an indexed
+project's path as `projectPath` or build an index for the current workspace.
+Use your built-in tools for projects without an index.
+
+Indexing is the user's decision — do not run it yourself. If the user asks
+about BloodCodeGraph, they can run `bloodcodegraph init -i` in the project root.
+"##

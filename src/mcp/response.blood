@@ -1,0 +1,105 @@
+namespace bloodcodegraph.mcp
+
+pub const MAX_OUTPUT_LENGTH: u64 = 15000
+
+@derive(std.Json, std.Eq)
+pub struct ToolContent {
+    @std.Json(rename: "type") pub content_type: str = "text"
+    pub text: str
+}
+
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct ToolResult {
+    pub content: Vec<ToolContent>
+    @std.Json(omit_empty) pub is_error: Option<bool> = .None
+}
+
+pub fn text_result(text: str) -> ToolResult {
+    ToolResult { content: [ToolContent { text: text.clone() }] }
+}
+
+pub fn error_result(message: str) -> ToolResult {
+    ToolResult { content: [ToolContent { text: "Error: $message" }], is_error: .Some(true) }
+}
+
+/// Direct replies (before library dispatch) explicitly carry even a false isError.
+pub fn transport_result(text: str, is_error: bool) -> ToolResult {
+    ToolResult { content: [ToolContent { text: text.clone() }], is_error: .Some(is_error) }
+}
+
+pub fn no_results(query: str) -> ToolResult {
+    text_result("No results found for `$query`")
+}
+
+pub fn ToolResult.prepend_text_notice(mut result: ToolResult, notice: str) {
+    if !result.content.is_empty() && result.content[0].content_type == "text" {
+        result.content[0].text = "$notice\n\n${result.content[0].text}"
+    }
+}
+
+pub fn ToolResult.append_text_notice(mut result: ToolResult, notice: str) {
+    if !result.content.is_empty() && result.content[0].content_type == "text" {
+        result.content[0].text.push("\n\n$notice")
+    }
+}
+
+pub fn char_boundary_before(text: str, index: u64) -> u64 {
+    let end = if index > text.len() { text.len() } else { index }
+    while end > 0 && !text.is_char_boundary(end) { end -= 1 }
+    end
+}
+
+pub fn truncate_output_to_limit(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    if limit == 0 { return "" }
+    let end = char_boundary_before(text, limit)
+    let newline = std.text.rfind(text[0..end], "\n") ?? end
+    let cut = if newline > end * 8 / 10 { newline } else { end }
+    "${text[0..cut]}\n\n... (output truncated)\nUse another bloodcodegraph_explore or bloodcodegraph_node with exact names for the missing source; do NOT Read."
+}
+
+pub fn truncate_output(text: str) -> str {
+    truncate_output_to_limit(text, MAX_OUTPUT_LENGTH)
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct PendingFile {
+    pub path: str
+    pub last_seen_ms: i64
+    pub indexing: bool
+}
+
+priv fn age_ms(file: PendingFile, now: i64) -> i64 {
+    if now > file.last_seen_ms { now - file.last_seen_ms } else { 0 }
+}
+
+pub fn format_stale_banner(stale: Vec<PendingFile>, now_ms: i64) -> str {
+    let lines: Vec<str> = []
+    for file in stale {
+        let label = if file.indexing { "indexing in progress" } else { "waiting for next batch sync" }
+        lines.push("  - ${file.path} (edited ${age_ms(file, now_ms)}ms ago, $label)")
+    }
+    let body = std.text.join(lines, "\n")
+    "⚠️ Some files referenced below were edited since the last index sync - their bloodcodegraph entries may be waiting for the next batch sync:\n$body\nThe watcher is batching changes and will refresh the graph automatically. Treat only these entries as possibly stale until that batch sync completes; the rest of this response is fresh."
+}
+
+pub fn format_stale_footer(stale: Vec<PendingFile>, now_ms: i64) -> str {
+    let lines: Vec<str> = []
+    for file in stale {
+        if lines.len() == 5 {
+            lines.push("  - ...and ${stale.len() - 5} more")
+            break
+        }
+        lines.push("  - ${file.path} (edited ${age_ms(file, now_ms)}ms ago)")
+    }
+    let body = std.text.join(lines, "\n")
+    "(Note: ${stale.len()} file(s) elsewhere in this project are waiting for the next batch sync and were not referenced above:\n$body\nThe current response can still be used while the watcher batches those changes.)"
+}
+
+pub fn format_degraded_banner(reason: Option<str>) -> str {
+    let out = "⚠️ BloodCodeGraph auto-sync is DISABLED - live file watching stopped, so the index is frozen and any file edited since then is stale here. Read files directly to confirm current content before relying on it."
+    if reason is .Some(message) { out.push("\n  Reason: $message") }
+    out
+}

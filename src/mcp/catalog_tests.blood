@@ -1,0 +1,150 @@
+namespace bloodcodegraph.mcp
+
+// Captured from 2.9.13 tools/list with daemon disabled, product name normalized.
+priv fn reference_tools() -> Vec<str> {
+    [
+        r#"{"description":"Quick symbol search by name. Returns locations only (no code). Use bloodcodegraph_explore instead to get the actual source / understand an area in one call.","inputSchema":{"properties":{"kind":{"description":"Filter by node kind","enum":["file","module","class","struct","interface","trait","protocol","function","method","property","field","variable","constant","enum","enum_member","type","type_alias","namespace","parameter","import","export","route","component"],"type":"string"},"limit":{"default":10,"description":"Maximum results (default: 10)","type":"number"},"projectPath":{"description":"Path to a different project with .bloodcodegraph/ initialized. If omitted, uses current project. Use this to query other codebases.","type":"string"},"query":{"description":"Symbol name or partial name (e.g., \"auth\", \"signIn\", \"UserService\")","type":"string"}},"required":["query"],"type":"object"},"name":"bloodcodegraph_search"}"#,
+        r#"{"description":"List functions that call <symbol>. For the full flow, use bloodcodegraph_explore.","inputSchema":{"properties":{"file":{"description":"Narrow to the definition in this file (path or suffix) when several same-named symbols exist","type":"string"},"limit":{"default":20,"description":"Maximum number of callers to return (default: 20)","type":"number"},"projectPath":{"description":"Path to a different project with .bloodcodegraph/ initialized. If omitted, uses current project. Use this to query other codebases.","type":"string"},"symbol":{"description":"Name of the function, method, or class to find callers for","type":"string"}},"required":["symbol"],"type":"object"},"name":"bloodcodegraph_callers"}"#,
+        r#"{"description":"List functions that <symbol> calls. For the full flow, use bloodcodegraph_explore.","inputSchema":{"properties":{"file":{"description":"Narrow to the definition in this file (path or suffix) when several same-named symbols exist","type":"string"},"limit":{"default":20,"description":"Maximum number of callees to return (default: 20)","type":"number"},"projectPath":{"description":"Path to a different project with .bloodcodegraph/ initialized. If omitted, uses current project. Use this to query other codebases.","type":"string"},"symbol":{"description":"Name of the function, method, or class to find callees for","type":"string"}},"required":["symbol"],"type":"object"},"name":"bloodcodegraph_callees"}"#,
+        r#"{"description":"List symbols affected by changing <symbol>. Use before a refactor.","inputSchema":{"properties":{"depth":{"default":2,"description":"How many levels of dependencies to traverse (default: 2)","type":"number"},"file":{"description":"Narrow to the definition in this file (path or suffix) when several same-named symbols exist","type":"string"},"limit":{"default":20,"description":"Maximum dependents shown per definition","type":"number"},"projectPath":{"description":"Path to a different project with .bloodcodegraph/ initialized. If omitted, uses current project. Use this to query other codebases.","type":"string"},"symbol":{"description":"Name of the symbol to analyze impact for","type":"string"}},"required":["symbol"],"type":"object"},"name":"bloodcodegraph_impact"}"#,
+        r#"{"description":"Two modes. (1) READ A FILE: pass file with no symbol and it returns current source with line numbers, narrowable with offset/limit like Read, plus dependents. (2) ONE SYMBOL: location, signature, optional source, and caller/callee trail. For ambiguous names it returns every matching definition body in one call.","inputSchema":{"properties":{"file":{"description":"A file path or basename. Alone, reads the file; with symbol, disambiguates an overloaded name.","type":"string"},"includeCode":{"default":false,"description":"Symbol mode: include the symbol's full body (default: false).","type":"boolean"},"limit":{"description":"File mode: maximum number of lines to return, exactly like Read's limit.","type":"number"},"line":{"description":"Symbol mode only: disambiguate to the definition at/around this line.","type":"number"},"offset":{"description":"File mode: 1-based line to start reading from, exactly like Read's offset.","type":"number"},"projectPath":{"description":"Path to a different project with .bloodcodegraph/ initialized. If omitted, uses current project. Use this to query other codebases.","type":"string"},"symbol":{"description":"Name of the symbol to read. Omit and pass file alone to read a whole file.","type":"string"},"symbolsOnly":{"default":false,"description":"File mode: return a compact symbol map with every indexed line location; repeated names share an entry.","type":"boolean"}},"type":"object"},"name":"bloodcodegraph_node"}"#,
+        r#"{"description":"PRIMARY TOOL - call FIRST for almost any question OR before an edit. Returns relevant verbatim source grouped by file in one capped call, plus the call path among named symbols.","inputSchema":{"properties":{"maxFiles":{"default":12,"description":"Maximum number of files to include source code from (default: 12)","type":"number"},"projectPath":{"description":"Path to a different project with .bloodcodegraph/ initialized. If omitted, uses current project. Use this to query other codebases.","type":"string"},"query":{"description":"Symbol names, file names, or short code terms to explore. For a flow question, name the symbols spanning the flow.","type":"string"}},"required":["query"],"type":"object"},"name":"bloodcodegraph_explore"}"#,
+        r#"{"description":"Index health check (files / nodes / edges). Skip unless debugging.","inputSchema":{"properties":{"projectPath":{"description":"Path to a different project with .bloodcodegraph/ initialized. If omitted, uses current project. Use this to query other codebases.","type":"string"}},"type":"object"},"name":"bloodcodegraph_status"}"#,
+        r#"{"description":"Indexed file tree with language + symbol counts. Faster than Glob for project layout.","inputSchema":{"properties":{"format":{"description":"Output format","enum":["tree","flat","grouped"],"type":"string"},"includeMetadata":{"default":true,"description":"Include file metadata like language and symbol count (default: true)","type":"boolean"},"maxDepth":{"description":"Maximum directory depth to show (default: unlimited)","type":"number"},"path":{"description":"Filter to files under this directory path. Returns all files if not specified.","type":"string"},"pattern":{"description":"Filter files matching this glob pattern.","type":"string"},"projectPath":{"description":"Path to a different project with .bloodcodegraph/ initialized. If omitted, uses current project. Use this to query other codebases.","type":"string"}},"type":"object"},"name":"bloodcodegraph_files"}"#,
+    ]
+}
+
+priv fn same_fields(actual: std.json.Value, expected: std.json.Value) -> bool {
+    if expected is .Object { keys, values } {
+        if !actual.is_object() || actual.len() != keys.len() { return false }
+        for i in 0..keys.len() {
+            let field = actual.get(keys.get(i)) ?? return false
+            if !same_fields(field, values.get(i)) { return false }
+        }
+        return true
+    }
+    actual == expected
+}
+
+priv fn matches_catalog(list: Vec<ToolDefinition>, indices: Vec<u64>) -> bool fails { std.json.Bad } {
+    let reference = reference_tools()
+    if list.len() != indices.len() { return false }
+    for i in 0..indices.len() {
+        let actual = std.json.Value.parse(std.json.encode(list[i]))?
+        if !same_fields(actual, std.json.Value.parse(reference[indices[i]])?) { return false }
+    }
+    true
+}
+
+test "each client lists complete schemas in registry order independent of call permissions" {
+    let library = ToolCatalog.library("")
+    let direct = ToolCatalog.direct("  ")
+    let selected = ToolCatalog.direct(" impact, bloodcodegraph_query, search, unknown, ")
+    assert matches_catalog(library.list(.None), [0, 1, 4, 5])?
+    assert matches_catalog(direct.list(.None), [0, 1, 2, 3, 4, 5, 6, 7])?
+    assert matches_catalog(selected.list(.None), [0, 3])?
+    assert matches_catalog(ToolCatalog.direct(" , , ").list(.None), [0, 1, 4, 5])?
+    assert matches_catalog(ToolCatalog.library("bloodcodegraph_files, node").list(.None), [4, 7])?
+    assert library.is_tool_allowed("status")
+    assert selected.is_tool_allowed("bloodcodegraph_search")
+    assert selected.is_tool_allowed("query")
+    assert !selected.is_tool_allowed("node")
+    assert ToolCatalog.library("missing").list(.None).is_empty()
+    assert library.list(.Some(500))[3].description.ends_with(" Budget: make at most 2 calls for this project (500 files indexed).")
+    assert server_instructions(true).contains("bloodcodegraph_explore")
+    assert server_instructions(false).contains("workspace not indexed")
+}
+
+test "disabled status and legacy query are rejected by the pure guard before any filesystem capability" {
+    let c = ToolCatalog.direct("node")
+    for name in ["status", "bloodcodegraph_status", "query", "bloodcodegraph_query"] {
+        let .Some(err) = c.disabled_result(name) else { assert false; continue }
+        assert err.is_error == .Some(true)
+        assert err.content[0].text == "Tool $name is disabled via BLOODCODEGRAPH_MCP_TOOLS"
+    }
+    assert c.disabled_result("node").is_none()
+    let .Some(err) = ToolCatalog.library("node").disabled_result("status") else { assert false; return }
+    assert err.content[0].text == "Error: Tool status is disabled via BLOODCODEGRAPH_MCP_TOOLS"
+    assert std.json.encode(transport_result("hint", false)) == r#"{"content":[{"type":"text","text":"hint"}],"isError":false}"#
+}
+
+test "parameter guards use byte counts and preserve node file mode" {
+    provide { std.sys.Host } {
+        let c = ToolCatalog.library("")
+        let args = std.json.Value.parse(r#"{"file":"main.rs","projectPath":null}"#)?
+        assert c.validate("node", args, "").is_none()
+        assert c.validate("query", args, "").is_some()
+        assert c.validate("unknown", args, "").is_some()
+        let big = std.text.repeat("图", 3334)
+        let query = std.json.Value.parse("{\"query\":\"$big\",\"symbol\":\"$big\"}")?
+        for tool in ["search", "query", "explore", "callers", "callees", "impact"] {
+            let .Some(err) = c.validate(tool, query, "") else { assert false; continue }
+            assert err.content[0].text.contains("10000 characters (got 10002)")
+        }
+        assert validate_required_string(.Str(std.text.repeat("q", 10000)), "query").is_none()
+        for key in ["projectPath", "path", "pattern"] {
+            let path = std.text.repeat("a", 4096)
+            assert validate_optional_path(.Str(path.clone()), key).is_none()
+            let invalid = std.json.Value.parse("{\"$key\":\"$path!\"}")?
+            assert c.validate("files", invalid, "").is_some()
+        }
+        assert c.validate("status", std.json.Value.parse(r#"{"projectPath":123}"#)?, "").is_some()
+    }
+}
+
+test "path refusal and real faults are errors while missing indexes and searches are recoverable" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let sensitive = std.json.Value.parse("{\"projectPath\":\"$root/.ssh\"}")?
+        let .Some(err) = ToolCatalog.library("").validate("status", sensitive, root) else { assert false; return }
+        assert err.is_error == .Some(true)
+        assert err.content[0].text.contains("sensitive")
+        let outside = bloodcodegraph.project.within_root(root, "../escape")
+        let .Some(refusal) = path_result(outside, root) else { assert false; return }
+        assert refusal.is_error == .Some(true)
+        let .Some(failure) = path_result(.ReadFailed, root) else { assert false; return }
+        assert failure.is_error == .Some(true)
+        assert failure.content[0].text != refusal.content[0].text
+        let missing = bloodcodegraph.project.select_project(root, .Some("."), "")
+        let .Some(hint) = path_result(missing, root) else { assert false; return }
+        assert hint.content[0].text.contains("bloodcodegraph init -i")
+        assert !std.json.encode(hint).contains("isError")
+        assert !std.sys.Fs.exists("$root/.bloodcodegraph")?
+        assert not_indexed_message(.None).contains("projectPath")
+        assert std.json.encode(no_results("x")) == r#"{"content":[{"type":"text","text":"No results found for `x`"}]}"#
+        assert std.json.encode(error_result("io")) == r#"{"content":[{"type":"text","text":"Error: io"}],"isError":true}"#
+    }
+}
+
+test "UTF-8 output cutoff prefers late line boundaries and preserves notice severity" {
+    assert truncate_output_to_limit("abc", 0) == ""
+    assert truncate_output_to_limit("图图", 4).starts_with("图\n\n...")
+    assert truncate_output_to_limit("123456789\nabcdef", 11).starts_with("123456789\n\n...")
+    assert truncate_output(std.text.repeat("x", 15001)).contains("output truncated")
+    let pending: Vec<PendingFile> = []
+    for i in 0..6 { pending.push(PendingFile { path: "p$i", last_seen_ms: 10, indexing: i == 0 }) }
+    let banner = format_stale_banner(pending, 9)
+    assert banner.contains("p0 (edited 0ms ago, indexing in progress)")
+    assert banner.contains("p1 (edited 0ms ago, waiting for next batch sync)")
+    let footer = format_stale_footer(pending, 12)
+    assert footer.contains("p4 (edited 2ms ago)")
+    assert !footer.contains("p5")
+    assert footer.contains("...and 1 more")
+    let result = text_result("data")
+    result.prepend_text_notice(format_degraded_banner(.Some("offline")))
+    result.append_text_notice(footer)
+    assert result.content[0].text.contains("Reason: offline\n\ndata\n\n(Note:")
+    assert result.is_error.is_none()
+}
+
+test "environment configuration is captured per entry point" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Env.var("BLOODCODEGRAPH_MCP_TOOLS") ?? ""
+        let library = ToolCatalog.from_env(false)
+        let direct = ToolCatalog.from_env(true)
+        assert std.json.encode(library.list(.None)) == std.json.encode(ToolCatalog.library(raw).list(.None))
+        assert std.json.encode(direct.list(.None)) == std.json.encode(ToolCatalog.direct(raw).list(.None))
+    }
+}

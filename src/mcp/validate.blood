@@ -1,0 +1,80 @@
+namespace bloodcodegraph.mcp
+
+pub const MAX_INPUT_LENGTH: u64 = 10000
+pub const MAX_PATH_LENGTH: u64 = 4096
+
+priv fn check_length(value: str, name: str, limit: u64) -> Option<ToolResult> {
+    if value.len() <= limit { return .None }
+    .Some(error_result("$name exceeds maximum length of $limit characters (got ${value.len()})"))
+}
+
+pub fn validate_required_string(value: std.json.Value, name: str) -> Option<ToolResult> {
+    let text = value.as_str() ?? ""
+    if text.is_empty() { return .Some(error_result("$name must be a non-empty string")) }
+    check_length(text, name, MAX_INPUT_LENGTH)
+}
+
+pub fn validate_optional_path(value: std.json.Value, name: str) -> Option<ToolResult> {
+    if value.is_null() { return .None }
+    let .Some(text) = value.as_str() else { return .Some(error_result("$name must be a string")) }
+    check_length(text, name, MAX_PATH_LENGTH)
+}
+
+pub fn not_indexed_message(searched: Option<str>) -> str {
+    let start = searched ?? "."
+    "No BloodCodeGraph project is loaded for this session.\nSearched for a .bloodcodegraph/ directory starting from: $start\nIf this project is indexed, pass projectPath to the tool call or add --path to the MCP server config. If the project has no index, continue with built-in tools; indexing is the user's decision."
+}
+
+pub fn unindexed_project_path_message(path: str) -> str {
+    "Project path $path isn't indexed.\nRun `bloodcodegraph init -i` in that project to enable BloodCodeGraph, or continue with built-in tools; indexing is the user's decision."
+}
+
+pub fn path_result(result: bloodcodegraph.project.PathResult, path: str) -> Option<ToolResult> {
+    match result {
+        .Ready(_) => .None,
+        .Unindexed => .Some(text_result(unindexed_project_path_message(path))),
+        .Sensitive => .Some(error_result("Refusing to operate on sensitive directory: $path")),
+        .Outside => .Some(error_result("Path outside project root: $path")),
+        .ReadFailed => .Some(error_result("Failed to read path: $path")),
+    }
+}
+
+/// Run before roots discovery, database access or watcher catch-up.
+pub fn ToolCatalog.disabled_result(c: ToolCatalog, name: str) -> Option<ToolResult> {
+    if c.is_tool_allowed(name) { return .None }
+    let message = "Tool $name is disabled via BLOODCODEGRAPH_MCP_TOOLS"
+    if c.transport { return .Some(transport_result(message, true)) }
+    .Some(error_result(message))
+}
+
+priv fn non_blank(args: std.json.Value, key: str) -> bool {
+    !((args.get(key) ?? std.json.Value.Null).as_str() ?? "").trim().is_empty()
+}
+
+/// Validate canonical arguments; only sensitivity is decisive before index discovery.
+pub fn ToolCatalog.validate(c: ToolCatalog, name: str, args: std.json.Value, home: str) -> Option<ToolResult> needs { std.sys.Fs } {
+    if c.disabled_result(name) is .Some(err) { return .Some(err) }
+    for key in ["projectPath", "path", "pattern"] {
+        if validate_optional_path(args.get(key) ?? std.json.Value.Null, key) is .Some(err) { return .Some(err) }
+    }
+    if (args.get("projectPath") ?? std.json.Value.Null).as_str() is .Some(path) {
+        if bloodcodegraph.project.validate_project_path(path, home) is .Sensitive {
+            return path_result(.Sensitive, path)
+        }
+    }
+    let tool = short_tool_name(name)
+    if tool == "search" || tool == "explore" {
+        return validate_required_string(args.get("query") ?? std.json.Value.Null, "query")
+    }
+    if tool == "callers" || tool == "callees" || tool == "impact" {
+        return validate_required_string(args.get("symbol") ?? std.json.Value.Null, "symbol")
+    }
+    if tool == "node" {
+        if !non_blank(args, "symbol") && !non_blank(args, "file") {
+            return .Some(error_result("symbol must be a non-empty string"))
+        }
+        return .None
+    }
+    if tool == "status" || tool == "files" { return .None }
+    .Some(error_result("Unknown tool: $name"))
+}
