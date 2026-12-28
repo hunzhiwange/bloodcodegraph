@@ -1,0 +1,121 @@
+namespace bloodcodegraph.api
+
+priv fn seed_graph(g: CodeGraph) needs { bloodcodegraph.db.Sqlite } fails { ProjectError, bloodcodegraph.db.SqlError } {
+    g.connection()?.exec(r#"
+        INSERT INTO files VALUES('a','a','rust',1,10,NULL,42,1,NULL),('b','b','rust',1,10,NULL,42,1,NULL);
+        WITH ids(n,k,f) AS (VALUES ('file','file','a'),('a','function','a'),('b','function','b'),
+            ('base','interface','b'),('mid','class','a'),('sub','class','a'),('sib','class','b'),
+            ('dead','method','a'),('export','method','a'))
+        INSERT INTO nodes(id,kind,name,qualified_name,file_path,language,start_line,end_line,start_column,end_column,updated_at,is_exported)
+        SELECT n,k,n,n,f,'rust',1,2,0,1,1,n='export' FROM ids;
+        INSERT INTO edges(source,target,kind,line) VALUES
+            ('file','a','contains',1),('file','b','imports',2),('a','b','calls',3),('a','b','calls',4),
+            ('b','mid','instantiates',5),('mid','base','implements',6),('sub','mid','extends',7),
+            ('sib','base','extends',8),('mid','dead','contains',9),('a','mid','type_of',10),('a','mid','returns',11);
+    "#)?
+}
+
+test "call directions preserve sites and stop at the requested depth" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let g = CodeGraph.init_sync(tmp.path(), "")?
+        defer g.destroy()
+        seed_graph(g)?
+        let out = g.get_callees("a", 1)
+        let incoming = g.get_callers("b", 1)
+        assert out.len() == 1 && out[0].node.id == "b" && out[0].edge.line == .Some(3)
+        assert incoming.len() == 2 && incoming[0].node.id == "a" && incoming[0].edge.line == out[0].edge.line
+        assert g.get_callees("a", 2)[1].node.id == "mid"
+        assert g.get_callers("mid", 1)[0].node.id == "b"
+        assert g.find_usages("b").len() == 3
+        let calls = g.get_call_graph("b", 1)
+        assert calls.nodes.len() == 4 && calls.edges.len() == 3 && calls.roots[0] == "b"
+        assert g.get_impact_radius("b", 1).nodes.contains("a")
+        assert (g.find_path("a", "mid", [.Calls, .Instantiates]) ?? []).len() == 3
+        assert g.traverse("a", bloodcodegraph.graph.TraversalOptions { edge_kinds: [.Calls] }).nodes.len() == 2
+        assert g.get_call_graph("missing", 2).roots.is_empty()
+    }
+}
+
+test "hierarchy excludes siblings and context includes imports on the file itself" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let g = CodeGraph.init_sync(tmp.path(), "")?
+        defer g.destroy()
+        seed_graph(g)?
+        let h = g.get_type_hierarchy("mid")
+        assert h.nodes.len() == 3 && h.nodes.contains("base") && h.nodes.contains("sub") && !h.nodes.contains("sib")
+        assert g.get_context("file")?.imports[0].id == "b"
+        let ctx = g.get_context("a")?
+        assert ctx.imports[0].id == "b" && ctx.types.len() == 1 && ctx.types[0].id == "mid"
+        assert ctx.incoming_refs.is_empty() && ctx.outgoing_refs.len() == 4
+        let missing: Option<bloodcodegraph.graph.Context> = try g.get_context("missing")
+        assert missing.is_none()
+        assert g.get_children("mid")[0].id == "dead"
+        let dead = g.find_dead_code(.Some([.Method]))
+        assert dead.len() == 1 && dead[0].id == "dead"
+        let metrics = g.get_node_metrics("a")
+        assert metrics.depth == 1 && metrics.call_count == 2 && metrics.outgoing_edge_count == 4
+        assert g.get_node_metrics("b").caller_count == 2
+        g.connection()?.exec("INSERT INTO edges(source,target,kind) VALUES('a','file','contains')")?
+        let parents = g.get_ancestors("a")
+        assert parents.len() == 1 && parents[0].id == "file"
+    }
+}
+
+test "file dependencies cross symbols in both directions and ignore containment" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let g = CodeGraph.init_sync(tmp.path(), "")?
+        defer g.destroy()
+        seed_graph(g)?
+        g.connection()?.exec("DELETE FROM edges WHERE kind != 'implements'; INSERT INTO edges(source,target,kind) VALUES('base','a','contains'),('a','mid','calls')")?
+        assert g.get_file_dependencies("a") == ["b"]
+        assert g.get_file_dependents("b") == ["a"]
+        assert g.get_file_dependencies("b").is_empty() && g.find_circular_dependencies().is_empty()
+    }
+}
+
+test "deep cycle uses a heap stack and reports only the active suffix" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let g = CodeGraph.init_sync(tmp.path(), "")?
+        defer g.destroy()
+        g.connection()?.exec(r#"
+            WITH RECURSIVE seq(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM seq WHERE i<5000)
+            INSERT INTO files SELECT printf('%05d',i),'a','rust',1,10,NULL,42,1,NULL FROM seq;
+            INSERT INTO nodes(id,kind,name,qualified_name,file_path,language,start_line,end_line,start_column,end_column,updated_at)
+            SELECT path,'function',path,path,path,'rust',1,2,0,1,1 FROM files;
+            INSERT INTO edges(source,target,kind)
+            SELECT path,printf('%05d',CASE WHEN path='05000' THEN 1 ELSE path+1 END),'references' FROM files;
+        "#)?
+        let cycles = g.find_circular_dependencies()
+        assert cycles.len() == 1 && cycles[0].len() == 5000
+        assert cycles[0][0] == "00001" && cycles[0][4999] == "05000"
+    }
+}
+
+test "metrics distinguish sites from duplicate edges and closed queries return empty results" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let g = CodeGraph.init_sync(tmp.path(), "")?
+        defer g.destroy()
+        seed_graph(g)?
+        g.connection()?.exec("INSERT INTO edges(source,target,kind,line,col) VALUES('a','b','calls',3,NULL),('a','b','calls',3,0)")?
+        let m = g.get_node_metrics("b")
+        assert m.caller_count == 3 && m.incoming_edge_count == 5
+        assert g.get_node_metrics("a").call_count == 3
+        assert g.get_node_metrics("mid").child_count == 1
+        assert g.find_dead_code(.Some([])).is_empty()
+        assert g.find_dead_code(.None).len() == 4
+        g.close()
+        assert g.get_callers("b", 1).is_empty()
+        assert g.find_path("a", "b", []).is_none()
+        assert g.get_node_metrics("b").incoming_edge_count == 0
+    }
+}

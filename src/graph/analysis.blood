@@ -1,0 +1,275 @@
+namespace bloodcodegraph.graph
+
+pub struct Context {
+    pub focal: bloodcodegraph.model.Node
+    pub ancestors: Vec<bloodcodegraph.model.Node>
+    pub children: Vec<bloodcodegraph.model.Node>
+    pub incoming_refs: Vec<bloodcodegraph.model.NodeEdgeRef>
+    pub outgoing_refs: Vec<bloodcodegraph.model.NodeEdgeRef>
+    pub types: Vec<bloodcodegraph.model.Node> = []
+    pub imports: Vec<bloodcodegraph.model.Node> = []
+}
+
+pub struct NodeMetrics {
+    pub incoming_edge_count: u64 = 0
+    pub outgoing_edge_count: u64 = 0
+    pub call_count: u64 = 0
+    pub caller_count: u64 = 0
+    pub child_count: u64 = 0
+    pub depth: u64 = 0
+}
+
+priv fn call_pass(db: bloodcodegraph.db.Connection, id: str, depth: u64, direction: TraversalDirection)
+    -> Subgraph needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    traverse_bfs(db, id, TraversalOptions {
+        edge_kinds: [.Calls, .References, .Imports, .Instantiates], direction: direction,
+        max_depth: depth, limit: std.u64.MAX
+    })?
+}
+
+priv fn call_neighbors(db: bloodcodegraph.db.Connection, id: str, depth: u64, direction: TraversalDirection)
+    -> Vec<bloodcodegraph.model.NodeEdgeRef> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let pass = call_pass(db, id, depth, direction)?
+    let out: Vec<bloodcodegraph.model.NodeEdgeRef> = []
+    for edge in pass.edges {
+        let key = if direction == .Incoming { edge.source.clone() } else { edge.target.clone() }
+        if pass.nodes.remove(key) is .Some(node) {
+            out.push(bloodcodegraph.model.NodeEdgeRef { node: node.clone(), edge: edge.clone() })
+        }
+    }
+    move out
+}
+
+pub fn get_callers(db: bloodcodegraph.db.Connection, id: str, depth: u64)
+    -> Vec<bloodcodegraph.model.NodeEdgeRef> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    call_neighbors(db, id, depth, .Incoming)?
+}
+
+pub fn get_callees(db: bloodcodegraph.db.Connection, id: str, depth: u64)
+    -> Vec<bloodcodegraph.model.NodeEdgeRef> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    call_neighbors(db, id, depth, .Outgoing)?
+}
+
+// Keep the two searches independent. Changing direction at a parent would include siblings.
+priv fn merge_passes(move first: Subgraph, second: Subgraph) -> Subgraph {
+    for key in second.nodes.keys() {
+        if second.depths.lookup(key) is .Some(d) && d < (first.depths.lookup(key) ?? std.u64.MAX) {
+            first.depths.insert(key.clone(), d)
+            if second.nodes.get_view(key) is .Some(n) { first.nodes.insert(key.clone(), n.to_owned()) }
+        }
+    }
+    first.edges.append_cloned(second.edges)
+    move first
+}
+
+pub fn get_call_graph(db: bloodcodegraph.db.Connection, id: str, depth: u64)
+    -> Subgraph needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let incoming = call_pass(db, id, depth, .Incoming)?
+    merge_passes(move incoming, call_pass(db, id, depth, .Outgoing)?)
+}
+
+pub fn get_type_hierarchy(db: bloodcodegraph.db.Connection, id: str)
+    -> Subgraph needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let opts = TraversalOptions { edge_kinds: [.Extends, .Implements], limit: std.u64.MAX }
+    let parents = traverse_bfs(db, id, opts)?
+    opts.direction = .Incoming
+    merge_passes(move parents, traverse_bfs(db, id, opts)?)
+}
+
+pub fn get_ancestors(db: bloodcodegraph.db.Connection, id: str)
+    -> Vec<bloodcodegraph.model.Node> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let out: Vec<bloodcodegraph.model.Node> = []
+    let current = id.clone()
+    let seen = Map.new<str, bool>()
+    seen.insert(id.clone(), true)
+    loop {
+        let edges = db.get_incoming_edges(current, .Some([.Contains]))?
+        if edges.is_empty() || seen.contains(edges[0].source) { break }
+        current = edges[0].source.clone()
+        seen.insert(current.clone(), true)
+        let .Some(parent) = db.get_node_by_id(current)? else { break }
+        out.push(parent.clone())
+    }
+    move out
+}
+
+// Batch node reads but retain edge order and repeated sites.
+priv fn references(db: bloodcodegraph.db.Connection, edges: Vec<bloodcodegraph.model.Edge>, incoming: bool)
+    -> Vec<bloodcodegraph.model.NodeEdgeRef> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let ids: Vec<str> = []
+    for e in edges { ids.push(if incoming { e.source.clone() } else { e.target.clone() }) }
+    let nodes = db.get_nodes_by_ids(ids)?
+    let out: Vec<bloodcodegraph.model.NodeEdgeRef> = []
+    for i in 0..ids.len() {
+        if nodes.get_view(ids[i]) is .Some(n) {
+            out.push(bloodcodegraph.model.NodeEdgeRef { node: n.to_owned(), edge: edges[i].clone() })
+        }
+    }
+    move out
+}
+
+pub fn find_usages(db: bloodcodegraph.db.Connection, id: str)
+    -> Vec<bloodcodegraph.model.NodeEdgeRef> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    references(db, db.get_incoming_edges(id, .None)?, true)?
+}
+
+priv fn targets(db: bloodcodegraph.db.Connection, id: str, kind: bloodcodegraph.model.EdgeKind)
+    -> Vec<bloodcodegraph.model.Node> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let edges = db.get_outgoing_edges(id, .Some([kind]), .None)?
+    let out: Vec<bloodcodegraph.model.Node> = []
+    for r in references(db, edges, false)? { out.push(r.node.clone()) }
+    move out
+}
+
+pub fn get_children(db: bloodcodegraph.db.Connection, id: str)
+    -> Vec<bloodcodegraph.model.Node> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    targets(db, id, .Contains)?
+}
+
+pub fn get_context(db: bloodcodegraph.db.Connection, id: str)
+    -> Context needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let .Some(focal) = db.get_node_by_id(id)? else {
+        fail bloodcodegraph.db.SqlError { code: 12, message: "Node not found: $id" }
+    }
+    let ctx = Context {
+        focal: focal.clone(), ancestors: get_ancestors(db, id)?, children: get_children(db, id)?,
+        incoming_refs: [], outgoing_refs: []
+    }
+    for r in find_usages(db, id)? {
+        if r.edge.kind != .Contains { ctx.incoming_refs.push(r.clone()) }
+    }
+    for r in references(db, db.get_outgoing_edges(id, .None, .None)?, false)? {
+        if r.edge.kind != .Contains { ctx.outgoing_refs.push(r.clone()) }
+    }
+    let seen = Map.new<str, bool>()
+    let kinds: Vec<bloodcodegraph.model.EdgeKind> = [.TypeOf, .Returns]
+    for kind in kinds {
+        for r in ctx.outgoing_refs {
+            if r.edge.kind == kind && !seen.contains(r.node.id) {
+                seen.insert(r.node.id.clone(), true)
+                ctx.types.push(r.node.clone())
+            }
+        }
+    }
+    if focal.kind == .File {
+        ctx.imports = targets(db, id, .Imports)?
+    } else {
+        for parent in ctx.ancestors {
+            if parent.kind == .File {
+                ctx.imports = targets(db, parent.id, .Imports)?
+                break
+            }
+        }
+    }
+    move ctx
+}
+
+priv fn related_files(db: bloodcodegraph.db.Connection, path: str, reverse: bool)
+    -> Vec<str> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let from_col = if reverse { "t.file_path" } else { "s.file_path" }
+    let to_col = if reverse { "s.file_path" } else { "t.file_path" }
+    let stmt = db.prepare("SELECT DISTINCT $to_col FROM edges e JOIN nodes s ON s.id=e.source JOIN nodes t ON t.id=e.target WHERE $from_col=? AND e.kind!='contains' AND s.file_path!=t.file_path ORDER BY 1")?
+    defer stmt.finalize()
+    stmt.bind(1, .Text(path.clone()))?
+    let paths: Vec<str> = []
+    while stmt.step()? {
+        if stmt.column(0)? is .Text(p) { paths.push(p.clone()) }
+    }
+    move paths
+}
+
+pub fn get_file_dependencies(db: bloodcodegraph.db.Connection, path: str)
+    -> Vec<str> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    related_files(db, path, false)?
+}
+
+pub fn get_file_dependents(db: bloodcodegraph.db.Connection, path: str)
+    -> Vec<str> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    related_files(db, path, true)?
+}
+
+priv struct Frame {
+    priv path: str
+    priv deps: Vec<str>
+    priv next: u64 = 0
+}
+
+pub fn find_circular_dependencies(db: bloodcodegraph.db.Connection)
+    -> Vec<Vec<str>> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let cycles: Vec<Vec<str>> = []
+    let visited = Map.new<str, bool>()
+    let active = Map.new<str, u64>()
+    let stack: Vec<Frame> = []
+    for root in db.get_all_file_paths()? {
+        if visited.contains(root) { continue }
+        visited.insert(root.clone(), true)
+        active.insert(root.clone(), 0)
+        stack.push(Frame { path: root.clone(), deps: get_file_dependencies(db, root)? })
+        while !stack.is_empty() {
+            let top = stack.len() - 1
+            let i = stack[top].next
+            if i == stack[top].deps.len() {
+                let _ = active.remove(stack[top].path)
+                let _ = stack.pop() ?? break
+                continue
+            }
+            let child = stack[top].deps[i].clone()
+            stack[top].next += 1
+            if active.lookup(child) is .Some(start) {
+                let cycle: Vec<str> = []
+                for j in start..stack.len() { cycle.push(stack[j].path.clone()) }
+                cycles.push(move cycle)
+            } else if !visited.contains(child) {
+                visited.insert(child.clone(), true)
+                active.insert(child.clone(), stack.len())
+                stack.push(Frame { path: child.clone(), deps: get_file_dependencies(db, child)? })
+            }
+        }
+    }
+    move cycles
+}
+
+pub fn find_dead_code(db: bloodcodegraph.db.Connection, kinds: Option<Vec<bloodcodegraph.model.NodeKind>>)
+    -> Vec<bloodcodegraph.model.Node> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let out: Vec<bloodcodegraph.model.Node> = []
+    let selected = kinds ?? [.Function, .Method, .Class]
+    for kind in selected {
+        for n in db.get_nodes_by_kind(kind)? {
+            if n.is_exported ?? false { continue }
+            let used = false
+            for e in db.get_incoming_edges(n.id, .None)? {
+                if e.kind != .Contains {
+                    used = true
+                    break
+                }
+            }
+            if !used { out.push(n.clone()) }
+        }
+    }
+    move out
+}
+
+priv fn count_sites(edges: Vec<bloodcodegraph.model.Edge>, incoming: bool) -> u64 {
+    let sites = Map.new<str, bool>()
+    for e in edges {
+        if e.kind != .Calls { continue }
+        let peer = if incoming { e.source.clone() } else { e.target.clone() }
+        let line = if e.line is .Some(l) { "$l" } else { "" }
+        let col = if e.column is .Some(c) { "$c" } else { "" }
+        sites.insert("$line:$col:$peer", true)
+    }
+    sites.len()
+}
+
+pub fn get_node_metrics(db: bloodcodegraph.db.Connection, id: str)
+    -> NodeMetrics needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let incoming = db.get_incoming_edges(id, .None)?
+    let outgoing = db.get_outgoing_edges(id, .None, .None)?
+    let children: u64 = 0
+    for e in outgoing { if e.kind == .Contains { children += 1 } }
+    NodeMetrics {
+        incoming_edge_count: incoming.len(), outgoing_edge_count: outgoing.len(),
+        call_count: count_sites(outgoing, false), caller_count: count_sites(incoming, true),
+        child_count: children, depth: get_ancestors(db, id)?.len()
+    }
+}
