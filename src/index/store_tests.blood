@@ -1,0 +1,151 @@
+namespace bloodcodegraph.index
+
+priv fn seed_buffer(root: str, source: str)
+    needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
+    fails { std.sys.IoError, bloodcodegraph.db.SqlError } {
+    let db = bloodcodegraph.db.open_graph(root, "")?
+    defer db.close()
+    let _ = store_content(db, "a.py", "def alpha():\n    before()")?
+    for _ in 0..2 {
+        let result = store_content(db, "a.py", source)?
+        assert result.errors.is_empty() && result.nodes.len() == 2
+    }
+}
+
+test "buffer without disk file replaces graph and persists exact metadata after reopen" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let source = "def beta():\n    next_call() # 中文\n"
+        seed_buffer(root, source)?
+        assert !std.sys.Fs.exists("$root/a.py")?
+        let reopened = bloodcodegraph.db.open_graph(root, "")?
+        defer reopened.close()
+        let .Some(file) = reopened.get_file_by_path("a.py")? else { assert false; return }
+        assert file.content_hash == hash_content(source) && file.size == source.len()
+        assert file.modified_at == 0 && file.language == .Python && file.indexed_at > 0
+        assert file.node_count == 2 && file.node_count == reopened.get_nodes_by_file("a.py")?.len()
+        assert reopened.get_nodes_by_name("alpha")?.is_empty()
+        assert reopened.get_nodes_by_name("beta")?.len() == 1
+        assert reopened.graph_strings("SELECT kind FROM edges")? == ["contains"]
+        let expected = bloodcodegraph.extract.extract_content("a.py", source)
+        let sites = expected.unresolved_references.clone()
+        for i in 0..sites.len() {
+            sites[i].file_path = .Some("a.py")
+            sites[i].language = .Some(.Python)
+        }
+        assert std.json.encode(reopened.get_unresolved_references()?) == std.json.encode(sites)
+        let refs = reopened.get_unresolved_by_name("next_call")?
+        let calls: Vec<u64> = []
+        for site in refs { if site.reference_kind == .Calls { calls.push(site.line) } }
+        assert calls == [2]
+    }
+}
+
+test "selected disk batch skips invalid bytes and missing paths while replacing empty files" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let _ = store_content(db, "keep.py", "def keep(): pass")?
+        let before = std.json.encode(db.get_nodes_by_file("keep.py")?)
+        let keep_refs = std.json.encode(db.get_unresolved_references()?)
+        std.sys.Fs.write("$root/bad.py", [255])?
+        std.sys.write_text("$root/a.py", "def run():\n    work()")?
+        let events: Vec<bloodcodegraph.model.IndexProgress> = []
+        let batch = store_files(db, root, ["bad.py", "a.py", "missing.py"]) { p => events.push(p.clone()) }?
+        assert batch.success && batch.files_skipped == 2 && batch.files_indexed == 1
+        assert batch.nodes_created == 2 && batch.edges_created == 1 && batch.files_errored == 0
+        assert events.len() == 4 && events[0].current == 0
+        let second = events[2].clone()
+        assert second.current_file == .Some("a.py")
+        assert events[3].current == 3 && events[3].total == 3
+        assert db.get_all_file_paths()? == ["a.py","keep.py"]
+        assert db.get_modified_sub_ms("a.py")? is .Some(_)
+        std.sys.write_text("$root/a.py", "")?
+        let empty = store_files(db, root, ["a.py"]) { _ => }?
+        assert empty.files_indexed == 1 && empty.nodes_created == 1 && empty.edges_created == 0
+        assert db.get_nodes_by_name("run")?.is_empty()
+        assert std.json.encode(db.get_unresolved_references()?) == keep_refs
+        assert before == std.json.encode(db.get_nodes_by_file("keep.py")?)
+    }
+}
+
+test "each failing write restores old graph and outer transaction can still roll back" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let db = bloodcodegraph.db.open_graph(tmp.path(), "")?
+        defer db.close()
+        let old = "def first():\n    old_call()"
+        let new_source = "def second():\n    new_call()"
+        let _ = store_content(db, "a.py", old)?
+        let old_refs = std.json.encode(db.get_unresolved_references()?)
+        db.exec("BEGIN")?
+        for table in ["nodes", "files", "edges", "unresolved_refs"] {
+            db.exec("CREATE TEMP TRIGGER reject BEFORE INSERT ON $table BEGIN SELECT RAISE(ABORT,'reject'); END")?
+            assert (try store_content(db, "a.py", new_source)) is .Err(bloodcodegraph.db.SqlError { code: 19, .. })
+            db.exec("DROP TRIGGER reject")?
+            assert db.graph_strings("SELECT content_hash FROM files")? == [hash_content(old)]
+            assert db.get_nodes_by_name("first")?.len() == 1 && db.get_nodes_by_name("second")?.is_empty()
+            assert db.graph_strings("SELECT kind FROM edges")? == ["contains"]
+            assert std.json.encode(db.get_unresolved_references()?) == old_refs
+        }
+        let _ = store_content(db, "a.py", new_source)?
+        assert db.get_nodes_by_name("second")?.len() == 1
+        db.exec("ROLLBACK")?
+        assert db.get_nodes_by_name("first")?.len() == 1
+    }
+}
+
+test "warnings persist with deduplicated counts and fatal diagnostics keep the last good graph" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        std.sys.write_text("$root/a.py", "def stable(): pass")?
+        let .Ready(s) = read_snapshot(root, "a.py") else { assert false; return }
+        let result = bloodcodegraph.extract.extract_content(s.path, s.content)
+        let duplicate = result.edges[0].clone()
+        result.edges.push(duplicate)
+        result.errors.push(bloodcodegraph.model.ExtractionError { severity: .Warning, message: "partial" })
+        let .Some(counts) = store_extraction(db, s, result, 100)? else { assert false; return }
+        assert counts.edges == 1 && counts.nodes == 2
+        let broken = bloodcodegraph.extract.extract_content(s.path, "")
+        broken.errors.push(bloodcodegraph.model.ExtractionError { severity: .Error, message: "parse failed" })
+        assert store_extraction(db, s, broken, 101)? is .None
+        let .Some(file) = db.get_file_by_path(s.path)? else { assert false; return }
+        let .Some(errors) = file.errors else { assert false; return }
+        assert errors.len() == 1 && errors[0].message == "partial" && file.indexed_at == 100
+        assert db.get_nodes_by_name("stable")?.len() == 1
+    }
+}
+
+test "direct disk extraction preserves the previous snapshot on bad bytes and oversize input" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let db = bloodcodegraph.db.open_graph(root, "")?
+        defer db.close()
+        let source = "def original(): pass"
+        std.sys.write_text("$root/a.py", source)?
+        let result = store_file(db, root, "a.py")?
+        assert result.nodes.len() == 2 && result.errors.is_empty()
+        let .Ready(s) = read_snapshot(root, "a.py") else { assert false; return }
+        assert db.get_modified_sub_ms("a.py")? == s.modified_sub_ms
+        std.sys.Fs.write("$root/a.py", [255])?
+        let invalid = store_file(db, root, "a.py")?
+        assert invalid.errors[0].code == .Some("file_error")
+        std.sys.write_text("$root/a.py", std.text.repeat(" ", bloodcodegraph.extract.MAX_FILE_SIZE + 1))?
+        let large = store_file(db, root, "a.py")?
+        assert large.errors[0].code == .Some("file_too_large")
+        assert db.graph_strings("SELECT content_hash FROM files")? == [hash_content(source)]
+        assert db.get_nodes_by_name("original")?.len() == 1
+    }
+}

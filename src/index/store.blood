@@ -1,0 +1,126 @@
+namespace bloodcodegraph.index
+
+pub struct StoredCounts {
+    pub nodes: u64
+    pub edges: u64
+}
+
+/// A fatal diagnostic leaves the previous extraction intact. The caller can
+/// wrap several replacements in Connection.transaction for a larger commit.
+pub fn store_extraction(db: bloodcodegraph.db.Connection, snapshot: FileSnapshot,
+    result: bloodcodegraph.model.ExtractionResult, indexed_at: i64) -> Option<StoredCounts>
+    needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    for error in result.errors { if error.severity == .Error { return .None } }
+    let file = bloodcodegraph.model.FileRecord {
+        path: snapshot.path.clone(), size: snapshot.size, content_hash: snapshot.content_hash.clone(),
+        language: bloodcodegraph.extract.detect_language(snapshot.path, .Some(snapshot.content.clone())),
+        modified_at: snapshot.modified_at, indexed_at, node_count: result.nodes.len()
+    }
+    if !result.errors.is_empty() { file.errors = .Some(result.errors.clone()) }
+    let counts = StoredCounts { nodes: 0, edges: 0 }
+    db.transaction { tx =>
+        tx.replace_extraction_precise(file, snapshot.modified_sub_ms, result)?
+        // Node IDs can repeat and direct edges are deduplicated by SQLite.
+        let stmt = tx.prepare(r#"
+            SELECT node_count, (SELECT count(*) FROM nodes n JOIN edges e ON e.source=n.id
+                WHERE n.file_path=?1) FROM files WHERE path=?1
+        "#)?
+        defer stmt.finalize()
+        stmt.bind(1, .Text(file.path.clone()))?
+        if !stmt.step()? { fail bloodcodegraph.db.SqlError { code: 11, message: "Missing stored file" } }
+        counts.nodes = stmt.graph_uint(0)?
+        counts.edges = stmt.graph_uint(1)?
+    }?
+    .Some(counts)
+}
+
+pub fn store_content(db: bloodcodegraph.db.Connection, path: str, content: str)
+    -> bloodcodegraph.model.ExtractionResult
+    needs { bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, std.sys.Clock }
+    fails { bloodcodegraph.db.SqlError } {
+    let snapshot = FileSnapshot { path: path.clone(), content: content.clone(), size: content.len(),
+        content_hash: hash_content(content), modified_at: 0, modified_sub_ms: .None }
+    let result = bloodcodegraph.extract.extract_content(path, content)
+    let _ = store_extraction(db, snapshot, result, std.sys.Clock.wall().ns / 1000000)?
+    result
+}
+
+/// Only requested files are replaced. Deletions belong to the change scan.
+/// Progress tracks processed inputs including skips, not outer transaction commits.
+pub fn store_files(db: bloodcodegraph.db.Connection, root: str, paths: Vec<str>,
+    progress: |bloodcodegraph.model.IndexProgress| -> () from { progress }) -> bloodcodegraph.model.IndexResult
+    needs { bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, std.sys.Clock, std.sys.Fs }
+    fails { bloodcodegraph.db.SqlError } {
+    let start = std.sys.Clock.now()
+    let batch = bloodcodegraph.model.IndexResult { success: true, files_indexed: 0, files_skipped: 0,
+        files_errored: 0, nodes_created: 0, edges_created: 0, errors: [], duration_ms: 0 }
+    let event = bloodcodegraph.model.IndexProgress { phase: "parsing", current: 0, total: paths.len() }
+    progress(event)
+    for path in paths {
+        match read_snapshot(root, path) {
+            .Missing | .Invalid => batch.files_skipped += 1
+            .Uncertain => record_read_error(mut batch, path, "Unable to read stable file snapshot")
+            .Ready(snapshot) => {
+                let now = std.sys.Clock.wall().ns / 1000000
+                let result = bloodcodegraph.extract.extract_facade(path, snapshot.content, now)
+                if !snapshot_current(root, snapshot) {
+                    record_read_error(mut batch, path, "File changed during extraction")
+                } else {
+                    for e in result.errors { batch.errors.push(e.clone()) }
+                    if store_extraction(db, snapshot, result, now)? is .Some(saved) {
+                        batch.files_indexed += 1
+                        batch.nodes_created += saved.nodes
+                        batch.edges_created += saved.edges
+                    } else {
+                        batch.files_errored += 1
+                    }
+                }
+            }
+        }
+        event.current += 1
+        event.current_file = .Some(path.clone())
+        progress(event)
+    }
+    batch.success = batch.files_errored == 0
+    batch.duration_ms = (std.sys.Clock.now() - start) / 1000000
+    batch
+}
+
+priv fn record_read_error(mut batch: bloodcodegraph.model.IndexResult, path: str, message: str) {
+    batch.files_errored += 1
+    batch.errors.push(bloodcodegraph.model.ExtractionError { message: message.clone(), file_path: .Some(path.clone()),
+        severity: .Error, code: .Some("file_error") })
+}
+
+priv fn disk_failure(path: str, code: str, message: str) -> bloodcodegraph.model.ExtractionResult {
+    let error = bloodcodegraph.model.ExtractionError { severity: .Error, file_path: .Some(path.clone()),
+        code: .Some(code.clone()), message: message.clone() }
+    bloodcodegraph.model.ExtractionResult {
+        nodes: [], edges: [], unresolved_references: [], errors: [error], duration_ms: 0
+    }
+}
+
+/// Direct extraction uses the same parser as a buffer, without facade fallback.
+pub fn store_file(db: bloodcodegraph.db.Connection, root: str, path: str)
+    -> bloodcodegraph.model.ExtractionResult
+    needs { bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter, std.sys.Clock, std.sys.Fs }
+    fails { bloodcodegraph.db.SqlError } {
+    let .Ready(target) = bloodcodegraph.project.within_root(root, path) else {
+        return disk_failure(path, "file_error", "Unable to resolve file within project")
+    }
+    let info = std.sys.Fs.stat(target) catch {
+        _ => return disk_failure(path, "file_error", "Unable to stat file")
+    }
+    if info.len > bloodcodegraph.extract.MAX_FILE_SIZE {
+        return disk_failure(path, "file_too_large", "File exceeds maximum indexable size")
+    }
+    let .Ready(snapshot) = read_snapshot(root, path) else {
+        return disk_failure(path, "file_error", "Unable to read stable file snapshot")
+    }
+    let result = bloodcodegraph.extract.extract_content(path, snapshot.content)
+    if !snapshot_current(root, snapshot) {
+        return disk_failure(path, "file_error", "File changed during extraction")
+    }
+    let _ = store_extraction(db, snapshot, result, std.sys.Clock.wall().ns / 1000000)?
+    result
+}
