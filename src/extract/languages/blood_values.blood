@@ -1,7 +1,7 @@
 namespace bloodcodegraph.extract
 
 // Bounds keep a local from hiding a constant before the initializer or after a block.
-priv struct BloodBinding { name: str, start: u64, end: u64, ty: str = "" }
+priv struct BloodBinding { name: str, start: u64, end: u64, ty: str = "", producer: str = "" }
 
 priv fn blood_bind_pattern(tree: bloodcodegraph.syntax.Tree, pattern: bloodcodegraph.syntax.Node,
     start: u64, end: u64, mut locals: Vec<BloodBinding>) needs { bloodcodegraph.syntax.TreeSitter } {
@@ -140,10 +140,11 @@ priv fn blood_values(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree
                     if kind == "let_statement" && locals.len() == before + 1 &&
                         locals[before].name == tree.text(pattern) {
                         if tree.field(node, "type") is .Some(ty) {
-                            locals[before].ty = blood_type_path(ctx, tree, ty)
-                        } else if tree.field(node, "value") is .Some(v) && tree.kind(v) == "primary" &&
-                            tree.named_child(v, 0) is .Some(lit) && tree.kind(lit) == "string" {
-                            locals[before].ty = "str"
+                            locals[before].ty = tree.text(ty)
+                        } else if tree.field(node, "value") is .Some(v) {
+                            let (ty, producer) = blood_initializer(tree, v)
+                            locals[before].ty = move ty
+                            locals[before].producer = move producer
                         }
                     }
                     skip = span.start_byte.to_u64()

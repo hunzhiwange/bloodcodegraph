@@ -25,13 +25,18 @@ priv fn match_blood_reference(r: UnresolvedRef, mut ctx: ResolutionContext, scop
             query = paths[0].clone()
             let dot = std.text.rfind(query, ".") ?? return .None
             let owner = query[0..dot]
-            let enclosing = blood_target(r, mut ctx, scope, paths[1], false)? ?? return .None
+            let outer = r.clone()
+            outer.candidates = .None
+            let enclosing = blood_target(outer, mut ctx, scope, paths[1], false)? ?? return .None
             let node = ctx.get_node_by_id(enclosing.target_node_id)? ?? return .None
             let sig = node.signature ?? return .None
             let prefix = node.qualified_name.split("::")[0].clone()
             prefix.push(".")
             if !blood_mut_callback(sig, owner) && !(owner.starts_with(prefix) &&
                 blood_mut_callback(sig, owner[prefix.len()..owner.len()])) { return .None }
+        }
+        else if !value && paths.len() == 3 {
+            query = blood_inferred_method(r, mut ctx, scope, paths)? ?? return .None
         }
         else { return .None }
     }
@@ -47,6 +52,7 @@ priv fn blood_target(r: UnresolvedRef, mut ctx: ResolutionContext, scope: NameSe
     // Byte slices prefer the specialised bytes companion, then the generic slice.
     let bytes = !value && r.candidates.is_some() && receiver == "[u8]"
     if bytes { receiver = "std.slice" }
+    else if !value && r.candidates.is_some() { receiver = blood_method_owner(receiver) }
     if receiver.contains("r#") { receiver = receiver.replace("r#", "") }
     let name = if dot < query.len() { query[dot+1..query.len()].clone() } else { query.clone() }
 
@@ -155,4 +161,83 @@ priv fn blood_prelude_receiver(name: str) -> str {
 priv fn blood_mut_callback(sig: str, ty: str) -> bool {
     sig.contains("|mut $ty<") || sig.contains("|mut $ty|") ||
         sig.contains(": (mut $ty<") || sig.contains(": (mut $ty)")
+}
+
+// Built-in receiver types have standard library companions with different names.
+priv fn blood_method_owner(ty: str) -> str {
+    match ty {
+        "str" => "std.text",
+        "[u8]" => "[u8]",
+        "bool" | "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" |
+        "f16" | "f32" | "f64" | "buf" => "std.$ty",
+        _ => if ty.starts_with("[") && ty.ends_with("]") && !ty.contains(";") {
+            "std.slice"
+        } else { ty.clone() }
+    }
+}
+
+// Field signatures contain one AST field per line. Follow declared types
+// from the defining namespace, never from a global member-name match.
+priv fn blood_inferred_method(r: UnresolvedRef, mut ctx: ResolutionContext, scope: NameSearch,
+    paths: Vec<str>) -> Option<str> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let ty = paths[1].clone()
+    let ns = ctx.blood_namespace.clone()
+    let parts = paths[2].split(".")
+    if parts.is_empty() { return .None }
+    let member = parts[parts.len()-1]
+    if paths[0] == "return" || paths[0] == "method" {
+        let call = r.clone()
+        if paths[0] == "return" { call.candidates = .None }
+        let byte_element = false
+        if paths[0] == "method" {
+            let dot = std.text.rfind(ty, ".") ?? return .None
+            let owner = ty[0..dot].clone()
+            byte_element = owner == "Vec<u8>" || owner == "std.Vec<u8>" || owner == "buf<u8>" || owner == "std.buf<u8>"
+            let name = ty[dot+1..ty.len()].clone()
+            ty = "${owner.split("<")[0]}.$name"
+        }
+        let hit = blood_target(call, mut ctx, scope, ty, false)? ?? return .None
+        let node = ctx.get_node_by_id(hit.target_node_id)? ?? return .None
+        ty = node.return_type ?? return .None
+        // A [T] view of a byte vector uses std.bytes before std.slice.
+        if byte_element && ty == "[T]" { ty = "[u8]" }
+        ns = node.qualified_name.split("::")[0].clone()
+    } else if paths[0] == "field" {
+        for i in 0..(parts.len()-1) {
+            let name = ty.clone()
+            let dot = std.text.rfind(ty, ".") ?? ty.len()
+            if dot < ty.len() {
+                ns = ty[0..dot].clone()
+                name = ty[dot+1..ty.len()].clone()
+            }
+            let qualified = "${ns}::$name"
+            let prefix = "    ${parts[i]}: "
+            let found = false
+            let field_type = ""
+            for d in ctx.get_nodes_by_qualified_name(qualified)? {
+                if d.language != .Blood || d.kind != .Struct || d.qualified_name != qualified { continue }
+                if ns != ctx.blood_namespace && d.visibility == .Some(.Private) { continue }
+                if found { return .None }
+                found = true
+                let sig = d.signature ?? return .None
+                for line in sig.split("\n") {
+                    if line.starts_with(prefix) {
+                        let suffix = line[prefix.len()..line.len()].clone()
+                        field_type = suffix.split("<")[0].clone()
+                        break
+                    }
+                }
+            }
+            if field_type.is_empty() { return .None }
+            ty = move field_type
+        }
+    } else { return .None }
+    let head = ty.split("<")[0].clone()
+    if head.is_empty() || head.contains("(") { return .None }
+    let owner = blood_method_owner(head)
+    if ns != ctx.blood_namespace && owner == head && !head.contains(".") &&
+        blood_prelude_receiver(head).is_empty() && head != "[u8]" {
+        return .Some("$ns.$head.$member")
+    }
+    .Some("$owner.$member")
 }
