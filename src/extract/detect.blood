@@ -70,6 +70,7 @@ priv fn extension_language(ext: str) -> bloodcodegraph.model.Language {
         ".sol" => .Solidity,
         ".vb" => .Vbnet,
         ".ets" => .Arkts,
+        ".blood" => .Blood,
         ".cfm" | ".cfc" | ".cfml" => .Cfml,
         ".cbl" | ".cob" | ".cpy" => .Cobol,
         ".erl" | ".hrl" | ".escript" => .Erlang,
@@ -107,14 +108,17 @@ pub fn detect_language(path: str, source: Option<str>) -> bloodcodegraph.model.L
     extension_language(ext)
 }
 
-pub const NATIVE_LANGUAGES: [bloodcodegraph.model.Language; 30] = [
+pub const NATIVE_LANGUAGES: [bloodcodegraph.model.Language; 31] = [
     .TypeScript, .Tsx, .JavaScript, .Jsx, .Python, .Go, .Rust, .Java, .C, .Cpp,
     .CSharp, .Php, .Ruby, .Swift, .Kotlin, .Dart, .Pascal, .Scala, .Lua, .R,
     .Luau, .ObjC, .Nix, .Terraform, .Solidity, .Erlang, .Vbnet, .Cobol, .Cfml, .Arkts,
+    .Blood,
 ]
 
 /// Registry membership does not guarantee a successful runtime load.
 pub fn native_grammar_id(language: bloodcodegraph.model.Language) -> Option<str> {
+    // Blood uses a native extractor without a linked Tree-sitter grammar.
+    if language is .Blood { return .None }
     if language is .Jsx { return .Some("javascript") }
     for lang in NATIVE_LANGUAGES {
         if lang == language { return .Some(language.key()) }

@@ -5,6 +5,7 @@ namespace bloodcodegraph.extract
 pub fn extract_native(path: str, source: str, language: bloodcodegraph.model.Language)
     -> bloodcodegraph.model.ExtractionResult needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
     match language {
+        .Blood => extract_blood(path, source),
         .TypeScript | .Tsx => extract_ts(path, source, language),
         .JavaScript | .Jsx => extract_js(path, source, language),
         .Python => extract_python(path, source),

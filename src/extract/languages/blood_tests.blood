@@ -1,0 +1,44 @@
+namespace bloodcodegraph.extract
+
+test "Blood receiver methods keep effect sets and nested calls in the right scope" {
+    let source = r##"namespace demo.core
+pub linear struct Reader { priv raw: u64 }
+pub fn Reader.load(r: Reader) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    // ghost()
+    let fixture = r#"fn fake() { hidden() }"#
+    if ready() { return lib.decode<str>(fetch()) }
+    "ignored()"
+}
+priv fn ready() -> bool { true }
+"##
+    let r = provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        extract_content("reader.blood", source)
+    }
+    assert r.errors.is_empty() && r.nodes.len() == 4 && r.nodes[0].language == .Blood
+    assert r.nodes[1].kind == .Struct && r.nodes[2].kind == .Method
+    assert r.nodes[2].qualified_name == "demo.core::Reader::load"
+    assert r.nodes[2].start_line == 3 && r.nodes[2].end_line == 9
+    assert r.nodes[2].is_exported == .Some(true) && r.nodes[3].visibility == .Some(.Private)
+    assert r.edges[1].source == r.nodes[1].id && r.edges[1].target == r.nodes[2].id
+    assert r.unresolved_references.len() == 3
+    assert r.unresolved_references[0].reference_name == "ready"
+    assert r.unresolved_references[1].reference_name == "lib.decode"
+    assert r.unresolved_references[2].from_node_id == r.nodes[2].id
+}
+
+test "Blood facade indexes traits implementations constants and tests" {
+    let source = r#"pub const MAX: u64 = 1
+enum Color { Red, Blue }
+pub trait Show { fn show(c: Self) -> str }
+impl Show for Color { fn show(c: Color) -> str { format(c) } }
+test "display" { check() }
+"#
+    let r = provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        extract_facade("sample.blood", source, 0)
+    }
+    assert r.nodes.len() == 7 && r.nodes[1].kind == .Constant && r.nodes[2].kind == .Enum
+    assert r.nodes[3].kind == .Trait && r.nodes[4].kind == .Method
+    assert r.edges[4].source == r.nodes[2].id && r.nodes[6].name == "display"
+    assert r.unresolved_references.len() == 2 && r.unresolved_references[1].reference_name == "check"
+}

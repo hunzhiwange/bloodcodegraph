@@ -8,10 +8,10 @@ test "plain text and Unicode whitespace" {
 }
 
 test "repeat filters preserve OR order and language aliases" {
-    let q = parse_query("KIND:function kind:method lang:TypeScript language:rust auth")
+    let q = parse_query("KIND:function kind:method lang:TypeScript language:rust lang:Blood auth")
     assert q.text == "auth"
     assert q.kinds == [bloodcodegraph.model.NodeKind.Function, .Method]
-    assert q.languages == [bloodcodegraph.model.Language.TypeScript, .Rust]
+    assert q.languages == [bloodcodegraph.model.Language.TypeScript, .Rust, .Blood]
 }
 
 test "filtered listing keeps literal values" {

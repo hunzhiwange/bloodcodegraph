@@ -100,10 +100,11 @@ pub enum Language {
     Cobol,
     Cfml,
     Arkts,
+    Blood,
     Unknown,
 }
 
-pub const LANGUAGES: [Language; 40] = [
+pub const LANGUAGES: [Language; 41] = [
     .TypeScript, .JavaScript, .Tsx, .Jsx, .Python,
     .Go, .Rust, .Java, .C, .Cpp,
     .CSharp, .Razor, .Php, .Ruby, .Swift,
@@ -111,7 +112,7 @@ pub const LANGUAGES: [Language; 40] = [
     .Liquid, .Pascal, .Scala, .Lua, .Luau,
     .ObjC, .R, .Yaml, .Twig, .Xml,
     .Properties, .Nix, .Terraform, .Solidity, .Erlang,
-    .Vbnet, .Cobol, .Cfml, .Arkts, .Unknown,
+    .Vbnet, .Cobol, .Cfml, .Arkts, .Blood, .Unknown,
 ]
 
 @derive(Copy, std.Eq, std.Hash, std.Json)

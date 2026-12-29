@@ -21,7 +21,7 @@ test "all reference extensions are source files with the expected language" {
         ".cfc:cfml", ".cfml:cfml", ".cbl:cobol", ".cob:cobol",
         ".cpy:cobol", ".erl:erlang", ".hrl:erlang", ".escript:erlang",
         ".tf:terraform", ".tfvars:terraform", ".tofu:terraform", ".xml:xml",
-        ".properties:properties",
+        ".properties:properties", ".blood:blood",
     ] {
         let fields = entry.split(":")
         let path = "src/a.b${fields[0]}"
@@ -107,7 +107,7 @@ test "file level and dedicated formats do not require native grammar registratio
     assert !is_pascal_form("a.pas")
     assert native_grammar_id(.Jsx) == .Some("javascript")
     assert native_grammar_id(.Tsx) == .Some("tsx")
-    assert get_supported_languages().len() == 34
+    assert get_supported_languages().len() == 35
     assert is_language_supported(.Xml)
     assert !is_language_supported(.Unknown)
 }
@@ -123,6 +123,7 @@ test "disk size cap includes exactly one MiB and generated code remains indexabl
     assert index_action("a.json", 1048577, .None) == FileAction.FileTooLarge
     assert index_action("form.FMX", 1, .None) == FileAction.Specialized
     assert index_action("a.pas", 1, .None) == FileAction.Native
+    assert index_action("main.Blood", 1, .None) == FileAction.Native
 }
 
 test "registered keys and advertised languages preserve reference order" {
@@ -130,17 +131,21 @@ test "registered keys and advertised languages preserve reference order" {
         "typescript", "tsx", "javascript", "jsx", "python", "go", "rust", "java", "c", "cpp",
         "csharp", "php", "ruby", "swift", "kotlin", "dart", "pascal", "scala", "lua", "r",
         "luau", "objc", "nix", "terraform", "solidity", "erlang", "vbnet", "cobol", "cfml", "arkts",
-        "svelte", "vue", "astro", "liquid",
+        "blood", "svelte", "vue", "astro", "liquid",
     ]
     let advertised = get_supported_languages()
     assert advertised.len() == expected.len()
     for i in 0..expected.len() {
         let lang = advertised[i]
         assert lang.key() == expected[i]
-        if i < 30 {
+        if i < NATIVE_LANGUAGES.len() {
+            assert extraction_action(lang) == FileAction.Native
+            if lang == .Blood {
+                assert native_grammar_id(lang) is .None
+                continue
+            }
             let id = if i == 3 { "javascript" } else { expected[i].clone() }
             assert native_grammar_id(lang) == .Some(id)
-            assert extraction_action(lang) == FileAction.Native
         } else {
             assert native_grammar_id(lang) is .None
         }

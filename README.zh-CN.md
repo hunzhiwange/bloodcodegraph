@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文**
 
-用 Blood 实现的本地代码图谱，提供库、命令行和 MCP stdio 服务。索引写入项目的 `.bloodcodegraph/bloodcodegraph.db`，与 RustCodeGraph 分开。当前不迁移旧库，也不索引 Blood 源文件。
+用 Blood 实现的本地代码图谱，提供库、命令行和 MCP stdio 服务。索引写入项目的 `.bloodcodegraph/bloodcodegraph.db`，与 RustCodeGraph 分开。内置轻量解析器可索引 `.blood` 文件中的声明和调用，无需安装 Blood 编译器。当前不迁移旧库。
 
 ## 安装本机制品
 

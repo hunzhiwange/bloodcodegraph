@@ -54,7 +54,7 @@ test "Language preserves ordered storage keys and JSON" {
         "liquid", "pascal", "scala", "lua", "luau",
         "objc", "r", "yaml", "twig", "xml",
         "properties", "nix", "terraform", "solidity", "erlang",
-        "vbnet", "cobol", "cfml", "arkts", "unknown",
+        "vbnet", "cobol", "cfml", "arkts", "blood", "unknown",
     ]
     assert LANGUAGES.len() == expected.len()
     for i in 0..expected.len() {

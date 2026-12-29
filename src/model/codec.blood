@@ -110,6 +110,7 @@ pub fn Language.key(value: Language) -> str {
         .Cobol => "cobol",
         .Cfml => "cfml",
         .Arkts => "arkts",
+        .Blood => "blood",
         .Unknown => "unknown",
     }
 }

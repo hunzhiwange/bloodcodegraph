@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-BloodCodeGraph builds a local graph of your codebase. Written in Blood, it provides a library, a CLI, and an MCP server over stdio. Each project stores its index in `.bloodcodegraph/bloodcodegraph.db`, separate from RustCodeGraph. BloodCodeGraph does not currently migrate existing databases or index Blood source files.
+BloodCodeGraph builds a local graph of your codebase. Written in Blood, it provides a library, a CLI, and an MCP server over stdio. Each project stores its index in `.bloodcodegraph/bloodcodegraph.db`, separate from RustCodeGraph. A built-in lightweight parser indexes declarations and calls in `.blood` files without a Blood compiler. Existing databases are not migrated.
 
 ## Install the native bundle
 

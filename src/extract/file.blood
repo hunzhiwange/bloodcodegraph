@@ -52,7 +52,7 @@ pub fn extract_file(root: str, path: str) -> bloodcodegraph.model.ExtractionResu
 priv fn facade_native(lang: bloodcodegraph.model.Language, source: str) -> bool {
     match lang {
         // R function names come from assignment targets, which the fallback cannot recover.
-        .TypeScript | .Tsx | .JavaScript | .Jsx | .R => true,
+        .TypeScript | .Tsx | .JavaScript | .Jsx | .R | .Blood => true,
         .Pascal | .Unknown | .Yaml | .Twig | .Properties => false,
         _ => source.len() <= 128 * 1024 && bloodcodegraph.model.LineIndex.new(source).file_line_count() <= 5000,
     }
@@ -72,7 +72,7 @@ pub fn extract_facade(path: str, source: str, indexed_at: i64) -> bloodcodegraph
         node.end_line = bloodcodegraph.model.LineIndex.new(source).file_line_count()
         r.nodes.insert(0, node) catch { std.NotFound {} => return r }
     }
-    supplement_fallback(mut r, path, source, lang, indexed_at)
+    if lang != .Blood { supplement_fallback(mut r, path, source, lang, indexed_at) }
     for i in 0..r.unresolved_references.len() {
         if r.unresolved_references[i].file_path is .None {
             r.unresolved_references[i].file_path = .Some(path.clone())
