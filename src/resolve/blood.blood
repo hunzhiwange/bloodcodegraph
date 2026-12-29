@@ -20,6 +20,19 @@ priv fn match_blood_reference(r: UnresolvedRef, mut ctx: ResolutionContext, scop
     if r.candidates is .Some(paths) {
         if value && paths.is_empty() { constant_only = true }
         else if paths.len() == 1 { query = paths[0].clone() }
+        // The second path is evidence for a mutable callback, not another target.
+        else if !value && paths.len() == 2 {
+            query = paths[0].clone()
+            let dot = std.text.rfind(query, ".") ?? return .None
+            let owner = query[0..dot]
+            let enclosing = blood_target(r, mut ctx, scope, paths[1], false)? ?? return .None
+            let node = ctx.get_node_by_id(enclosing.target_node_id)? ?? return .None
+            let sig = node.signature ?? return .None
+            let prefix = node.qualified_name.split("::")[0].clone()
+            prefix.push(".")
+            if !blood_mut_callback(sig, owner) && !(owner.starts_with(prefix) &&
+                blood_mut_callback(sig, owner[prefix.len()..owner.len()])) { return .None }
+        }
         else { return .None }
     }
     if query.is_empty() || query.starts_with(".") || query.ends_with(".") { return .None }
@@ -31,7 +44,10 @@ priv fn blood_target(r: UnresolvedRef, mut ctx: ResolutionContext, scope: NameSe
     let value = r.reference_kind == .References
     let dot = std.text.rfind(query, ".") ?? query.len()
     let receiver = if dot < query.len() { query[0..dot].clone() } else { "" }
-    if value && receiver.contains("r#") { receiver = receiver.replace("r#", "") }
+    // Byte slices prefer the specialised bytes companion, then the generic slice.
+    let bytes = !value && r.candidates.is_some() && receiver == "[u8]"
+    if bytes { receiver = "std.slice" }
+    if receiver.contains("r#") { receiver = receiver.replace("r#", "") }
     let name = if dot < query.len() { query[dot+1..query.len()].clone() } else { query.clone() }
 
     // Borrow the cached bucket: common names such as len can have hundreds of declarations.
@@ -39,6 +55,7 @@ priv fn blood_target(r: UnresolvedRef, mut ctx: ResolutionContext, scope: NameSe
     let slot = cache_lookup_slot(mut ctx.names, name) ?? return .None
     let best: u64 = 0
     let target = ""
+    let test_message = false
     for n in ctx.names.slots[slot].value {
         if n.language != .Blood || !allows_id(scope, n.id) { continue }
         if n.kind != .Function && n.kind != .Method && !(value && n.kind == .Constant) { continue }
@@ -53,24 +70,89 @@ priv fn blood_target(r: UnresolvedRef, mut ctx: ResolutionContext, scope: NameSe
         if n.visibility == .Some(.Private) && ns != ctx.blood_namespace { continue }
         let owner = if parts.len() == 3 { parts[1].clone() } else { "" }
         let path = ns.clone()
-        if value && !receiver.is_empty() {
+        if !receiver.is_empty() {
             if path.contains("r#") { path = path.replace("r#", "") }
             if owner.contains("r#") { owner = owner.replace("r#", "") }
         }
-        let exact = !receiver.is_empty() && (if owner.is_empty() { receiver == path } else {
-            receiver == "$path.$owner" || (receiver == owner && (owner.starts_with("$path.") ||
-                (value && n.kind == .Constant && (owner == path || owner.contains(".")))))
+        // A declaration can repeat its namespace or use an absolute std path.
+        if owner == path { owner = "" }
+        let exact = !receiver.is_empty() && (if owner.is_empty() {
+            receiver == path || path == "${ctx.blood_namespace}.$receiver"
+        } else {
+            receiver == "$path.$owner" || (receiver == owner && (owner.starts_with("std.") || owner.starts_with("$path.") ||
+                (value && n.kind == .Constant && owner.contains("."))))
         })
-        let rank: u64 = if exact { 3 } else if ns == ctx.blood_namespace && receiver == owner {
+        let rank: u64 = if bytes && (owner == "std.bytes" || (owner.is_empty() && path == "std.bytes")) { 4 }
+        else if exact { 3 } else if ns == ctx.blood_namespace && receiver == owner {
             if n.file_path == r.file_path { 2 } else { 1 }
         } else { continue }
-        if rank > best { best = rank; target = n.id.clone() }
+        if rank > best {
+            best = rank
+            target = n.id.clone()
+            test_message = !value && (name == "assert_msg" || name == "fail_msg") &&
+                (owner == "std.test" || (owner.is_empty() && path == "std.test"))
+        }
         else if rank == best { target = "" }
     }
+    if best == 0 {
+        let full = blood_prelude_receiver(receiver)
+        if !full.is_empty() && blood_target(r, mut ctx, scope, "$full.$name", constant_only)? is .Some(hit) {
+            return .Some(move hit)
+        }
+    }
     // CONFIG.field reads CONFIG only if the full path does not resolve.
-    if value && best == 0 && !constant_only && !receiver.is_empty() {
-        return blood_target(r, mut ctx, scope, receiver, true)?
+    if value && best == 0 && !receiver.is_empty() {
+        let prefix = if constant_only { receiver.split(".")[0].clone() } else { receiver.clone() }
+        return blood_target(r, mut ctx, scope, prefix, true)?
     }
     if target.is_empty() { return .None }
+    // Mirror fail_msg_call_node only for the resolved std wrapper with a complete runtime.
+    if test_message {
+        for n in ctx.get_nodes_by_name("Asserts")? {
+            if n.language != .Blood || n.kind != .Interface { continue }
+            let q = n.qualified_name.replace("r#", "")
+            if q != "std::std.test::Asserts" && q != "std.test::Asserts" { continue }
+            if blood_target(r, mut ctx, scope, "std.test.${name}_tag", false)? is .Some(tag) {
+                return .Some(move tag)
+            }
+        }
+    }
     name_hit(r, target, 1.0, .QualifiedName)
+}
+
+// Blood resolve.PRELUDE_ITEMS. Only expand a bare receiver after normal lookup.
+priv fn blood_prelude_receiver(name: str) -> str {
+    match name {
+        "Box" => "std.Box",
+        "Show" => "std.Show",
+        "Map" => "std.Map",
+        "Set" => "std.Set",
+        "NotFound" => "std.NotFound",
+        "Malformed" => "std.Malformed",
+        "Eq" => "std.Eq",
+        "Ordering" => "std.Ordering",
+        "Ord" => "std.Ord",
+        "Hash" => "std.Hash",
+        "Default" => "std.Default",
+        "Option" => "std.Option",
+        "Result" => "std.Result",
+        "Vec" => "std.Vec",
+        "Portable" => "std.Portable",
+        "Shareable" => "std.Shareable",
+        "Copy" => "std.Copy",
+        "Clone" => "std.Clone",
+        "Discard" => "std.Discard",
+        "Storable" => "std.Storable",
+        "Arena" => "std.mem.Arena",
+        "Shared" => "std.sync.Shared",
+        "Mutex" => "std.sync.Mutex",
+        "Atomic" => "std.sync.Atomic",
+        "Gen" => "std.Gen",
+        _ => ""
+    }
+}
+
+priv fn blood_mut_callback(sig: str, ty: str) -> bool {
+    sig.contains("|mut $ty<") || sig.contains("|mut $ty|") ||
+        sig.contains(": (mut $ty<") || sig.contains(": (mut $ty)")
 }

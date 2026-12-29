@@ -107,7 +107,7 @@ priv fn blood_items(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
         } else if kind == .Constant {
             let value = tree.field(item, "value") ?? continue
             ctx.push_scope(index)
-            blood_values(mut ctx, tree, value, Map.new<str, str>())
+            blood_calls(mut ctx, tree, item, value)
         } else {
             types.insert(name.clone(), index)
             if kind == .Trait || kind == .Interface {
@@ -147,23 +147,36 @@ priv fn blood_calls(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
     if tree.field(item, "parameters") is .Some(list) {
         for i in 0..tree.named_child_count(list) {
             let param = tree.named_child(list, i) ?? continue
-            if tree.field(param, "default") is .Some(value) { blood_values(mut ctx, tree, value, params) }
+            if tree.field(param, "default") is .Some(value) { let _ = blood_values(mut ctx, tree, value, params) }
         }
     }
     for i in 0..tree.named_child_count(item) {
         let clause = tree.named_child(item, i) ?? continue
         let kind = tree.kind(clause)
         if kind == "requires_clause" || kind == "ensures_clause" {
-            blood_values(mut ctx, tree, clause, params)
+            let _ = blood_values(mut ctx, tree, clause, params)
         }
     }
-    blood_values(mut ctx, tree, body, params)
+    let locals = blood_values(mut ctx, tree, body, params)
+    let callbacks = Map.new<u64, str>()
     let stack: Vec<bloodcodegraph.syntax.Node> = [body]
     while !stack.is_empty() {
         let node = stack.pop() ?? break
         let kind = tree.kind(node)
+        if kind == "quote_expr" { continue }
+        // Blood expr_comp_node lowers [item for ...] to these two std calls.
+        if kind == "comprehension" {
+            for name in ["std.Vec.new", "std.Vec.push"] {
+                ctx.pending(tree, node, name, .Calls)
+                let last = ctx.result.unresolved_references.len() - 1
+                ctx.result.unresolved_references[last].language = .Some(.Blood)
+            }
+        }
         if kind == "call_expr" || kind == "generic_call_expr" || kind == "call_block_expr" {
-            if tree.field(node, "function") is .Some(callee) {
+            blood_record_callback(tree, node, mut callbacks)
+            if tree.field(node, "function") is .Some(head) {
+                let callee = head
+                if tree.kind(callee) == "applied_head" { callee = tree.named_child(callee, 0) ?? continue }
                 // A trailing closure can wrap an existing call. Visit that call once below.
                 let tag = tree.kind(callee)
                 if tag != "call_expr" && tag != "generic_call_expr" {
@@ -171,12 +184,32 @@ priv fn blood_calls(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
                     ctx.pending(tree, callee, raw, .Calls)
                     let last = ctx.result.unresolved_references.len() - 1
                     ctx.result.unresolved_references[last].language = .Some(.Blood)
-                    // A parameter shadows global paths. Empty candidates prohibit a
-                    // fallback when the bound value or a nested field is untyped.
+                    // The innermost live binding wins, including an untyped callback.
                     let parts = raw.split(".")
-                    if params.get_cloned(parts[0]) is .Some(ty) {
+                    let pos = tree.range(callee).start_byte.to_u64()
+                    let via = ""
+                    let bound = params.get_cloned(parts[0])
+                    let j = locals.len()
+                    while j > 0 {
+                        j -= 1
+                        let b = locals[j]
+                        if b.name == parts[0] && b.start <= pos && pos < b.end {
+                            via = callbacks.get_cloned(b.start) ?? ""
+                            if via.is_empty() || bound.is_none() { bound = .Some(b.ty.clone()) }
+                            break
+                        }
+                    }
+                    if tag == "member_expr" && tree.field(callee, "object") is .Some(obj) &&
+                        tree.kind(obj) == "primary" && tree.named_child(obj, 0) is .Some(lit) &&
+                        tree.kind(lit) == "string" && tree.field(callee, "property") is .Some(prop) {
+                        ctx.result.unresolved_references[last].candidates = .Some(["std.text.${tree.text(prop)}"])
+                    } else if bound is .Some(ty) {
                         let candidates: Vec<str> = []
-                        if parts.len() == 2 && !parts[1].is_empty() { candidates.push("${ty}.${parts[1]}") }
+                        if !ty.is_empty() && parts.len() == 2 && !parts[1].is_empty() {
+                            let owner = blood_method_owner(ty)
+                            candidates.push("${owner}.${parts[1]}")
+                            if !via.is_empty() { candidates.push("$ty.$via") }
+                        }
                         ctx.result.unresolved_references[last].candidates = .Some(move candidates)
                     }
                 }
@@ -187,5 +220,40 @@ priv fn blood_calls(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
             i -= 1
             if tree.named_child(node, i) is .Some(child) { stack.push(child) }
         }
+    }
+}
+
+// Built-in receiver types have standard library companions with different names.
+priv fn blood_method_owner(ty: str) -> str {
+    match ty {
+        "str" => "std.text",
+        "[u8]" => "[u8]",
+        "bool" | "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" |
+        "f16" | "f32" | "f64" | "buf" => "std.$ty",
+        _ => if ty.starts_with("[") && ty.ends_with("]") && !ty.contains(";") {
+            "std.slice"
+        } else { ty.clone() }
+    }
+}
+
+// Track the enclosing method of v.scope(...) { mut v => ... }. Only the
+// resolver can confirm that its callback really receives the same type.
+priv fn blood_record_callback(tree: bloodcodegraph.syntax.Tree, node: bloodcodegraph.syntax.Node,
+    mut callbacks: Map<u64, str>) needs { bloodcodegraph.syntax.TreeSitter } {
+    let block = tree.field(node, "body") ?? {
+        let count = tree.named_child_count(node)
+        if count == 0 { return }
+        let last = tree.named_child(node, count - 1) ?? return
+        let value = tree.field(last, "value") ?? return
+        if tree.kind(value) != "closure" { return }
+        value
+    }
+    let param = tree.named_child(block, 0) ?? return
+    if tree.kind(param) != "block_params" && tree.kind(param) != "closure_parameter" { return }
+    let head = tree.field(node, "function") ?? return
+    let callee = tree.field(head, "function") ?? head
+    let path = tree.text(callee).split(".")
+    if path.len() == 2 && (tree.text(param) == path[0] || tree.text(param) == "mut ${path[0]}") {
+        callbacks.insert(tree.range(param).end_byte.to_u64(), path[1].clone())
     }
 }

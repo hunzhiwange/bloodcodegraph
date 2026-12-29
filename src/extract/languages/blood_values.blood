@@ -1,13 +1,22 @@
 namespace bloodcodegraph.extract
 
 // Bounds keep a local from hiding a constant before the initializer or after a block.
-priv struct BloodBinding { name: str, start: u64, end: u64 }
+priv struct BloodBinding { name: str, start: u64, end: u64, ty: str = "" }
 
 priv fn blood_bind_pattern(tree: bloodcodegraph.syntax.Tree, pattern: bloodcodegraph.syntax.Node,
     start: u64, end: u64, mut locals: Vec<BloodBinding>) needs { bloodcodegraph.syntax.TreeSitter } {
     let stack: Vec<bloodcodegraph.syntax.Node> = [pattern]
     while !stack.is_empty() {
         let node = stack.pop() ?? break
+        // A constructor path is a type, not a binding of its first segment.
+        if tree.kind(node) == "construct_expr" {
+            for i in 0..tree.named_child_count(node) {
+                let field = tree.named_child(node, i) ?? continue
+                if tree.kind(field) == "field_initializer" { stack.push(field) }
+            }
+            continue
+        }
+        if tree.kind(node) == "member_expr" { continue }
         if tree.kind(node) == "field_initializer" && tree.field(node, "value").is_none() {
             let name = tree.field(node, "name") ?? continue
             locals.push(BloodBinding { name: tree.text(name), start, end })
@@ -38,7 +47,7 @@ priv fn blood_plain_path(tree: bloodcodegraph.syntax.Tree, obj: bloodcodegraph.s
 }
 
 priv fn blood_values(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
-    body: bloodcodegraph.syntax.Node, params: Map<str, str>) needs { bloodcodegraph.syntax.TreeSitter } {
+    body: bloodcodegraph.syntax.Node, params: Map<str, str>) -> Vec<BloodBinding> needs { bloodcodegraph.syntax.TreeSitter } {
     let locals: Vec<BloodBinding> = []
     let seen = Set.new<str>()
     let receivers = Set.new<str>()
@@ -48,6 +57,7 @@ priv fn blood_values(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree
         let (node, end, guard_end) = stack.pop() ?? break
         let positive_end: u64 = 0
         let kind = tree.kind(node)
+        if kind == "quote_expr" { continue }
         let skip = std.u64.MAX
         if kind == "block" || kind == "closure" || kind == "loop_expr" {
             end = tree.range(node).end_byte.to_u64()
@@ -125,7 +135,17 @@ priv fn blood_values(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree
                         start = block.start_byte.to_u64()
                         until = block.end_byte.to_u64()
                     }
+                    let before = locals.len()
                     blood_bind_pattern(tree, pattern, start, until, mut locals)
+                    if kind == "let_statement" && locals.len() == before + 1 &&
+                        locals[before].name == tree.text(pattern) {
+                        if tree.field(node, "type") is .Some(ty) {
+                            locals[before].ty = blood_type_path(ctx, tree, ty)
+                        } else if tree.field(node, "value") is .Some(v) && tree.kind(v) == "primary" &&
+                            tree.named_child(v, 0) is .Some(lit) && tree.kind(lit) == "string" {
+                            locals[before].ty = "str"
+                        }
+                    }
                     skip = span.start_byte.to_u64()
                 }
             },
@@ -145,6 +165,7 @@ priv fn blood_values(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree
                     }
                 }
             },
+            "applied_head" => continue,
             "member_expr" | "applied_member_expr" | "path" | "interpolation_name" => {
                 // In a call only the object can be a constant. In a condition
                 // or subscript the grammar may encode the entire value as a member.
@@ -196,4 +217,5 @@ priv fn blood_values(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree
             stack.push((child, end, guard))
         }
     }
+    move locals
 }

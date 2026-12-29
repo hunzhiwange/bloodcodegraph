@@ -378,3 +378,114 @@ fn render() {
         assert g.connection()?.graph_strings("SELECT kind FROM edges WHERE kind='calls'")? == ["calls"]
     }
 }
+
+test "Blood respects typed local receivers, callbacks and prelude method values" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.write_text("$root/app.blood", r#"namespace demo
+fn callback() {}
+fn Local.run(x: Local) {}
+fn Local.group(mut x: Local, body: (mut Local) -> ()) {}
+fn Local.other(mut x: Local, body: |mut Other| -> ()) {}
+fn Local.kept(x: Local) {}
+fn Local.hidden(x: Local) {}
+fn main(mut x: Local) {
+    x.group() { x => x.kept() }
+    x.other() { mut x => x.hidden() }
+    let callback = make()
+    callback()
+    let list: Vec<u8> = Vec.new<u8>()
+    list.push(1)
+    if true {
+        let list: Local = make()
+        list.run()
+    }
+    list.push(2)
+    let f = Vec.new
+}"#)?
+        std.sys.write_text("$root/vec.blood", r#"namespace std
+pub fn std.Vec.new<T>() -> Vec<T> {}
+pub fn std.Vec.push<T>(mut v: Vec<T>, item: T) {}"#)?
+        let g = bloodcodegraph.api.CodeGraph.init_sync(root, "")?
+        defer g.destroy()
+        assert g.index_all()?.success
+        let edges = g.connection()?.graph_strings("SELECT DISTINCT e.kind || ' ' || n.qualified_name FROM edges e JOIN nodes n ON n.id=e.target WHERE e.kind IN ('calls','references') ORDER BY 1")?
+        assert edges == [
+            "calls demo::Local::group", "calls demo::Local::kept", "calls demo::Local::other",
+            "calls demo::Local::run", "calls std::std.Vec::new", "calls std::std.Vec::push",
+            "references std::std.Vec::new"
+        ]
+    }
+}
+
+test "Blood separates generic block calls, quoted code and constant reads" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.write_text("$root/app.blood", r#"namespace demo
+fn emit() {}
+fn Pair.from_parts() {}
+fn seed() -> u64 { 1 }
+const K: u64 = seed()
+const OTHER: u64 = 0
+const demo.CONFIG: u64 = 1
+fn fail_msg() {}
+fn run(code: u32, bytes: [u8]) {
+    bytes.eq(bytes)
+    bytes.len()
+    fail_msg()
+    std.test.assert_msg(true, "ok")
+    std.test.fail_msg("no tag")
+    let out = ""
+    out.push("x")
+    "a.b".concat("c")
+    code.to_u64()
+    let Pair { n } = pair
+    Pair.from_parts()
+    let a = [v for v in xs]
+    let z = sub.LIMIT
+    let q = quote { emit(OTHER) }
+    std.rt.wrap<u64> { n => n }
+    std.test.help()
+    let x = CONFIG.field.n
+    match x {
+        .Err(std.os.Errno { code }) if code == std.os.EINTR => (),
+        _ => ()
+    }
+}"#)?
+        std.sys.write_text("$root/lib.blood", r#"namespace demo.sub
+pub const LIMIT: u64 = 9
+namespace std
+pub service std.r#test.Asserts {}
+pub fn std.r#test.assert_msg() {}
+pub fn std.r#test.assert_msg_tag() {}
+pub fn std.r#test.fail_msg() {}
+pub fn std.text.push() {}
+pub fn std.text.concat() {}
+pub fn std.slice.eq() {}
+pub fn std.bytes.eq() {}
+pub fn std.slice.len() {}
+pub fn std.u32.to_u64() {}
+pub fn std.Vec.new<T>() {}
+pub fn std.Vec.push<T>() {}
+namespace std.sync
+pub fn std.rt.wrap<T>() {}
+pub const std.os.EINTR: i32 = 1
+namespace std.r#test
+pub fn help() {}"#)?
+        let g = bloodcodegraph.api.CodeGraph.init_sync(root, "")?
+        defer g.destroy()
+        assert g.index_all()?.success
+        let eq = g.connection()?.graph_strings("SELECT n.qualified_name FROM edges e JOIN nodes n ON n.id=e.target WHERE e.kind='calls' AND n.name='eq'")?
+        assert eq == ["std::std.bytes::eq"]
+        let edges = g.connection()?.graph_strings("SELECT s.name || ' ' || e.kind || ' ' || n.name FROM edges e JOIN nodes s ON s.id=e.source JOIN nodes n ON n.id=e.target WHERE e.kind IN ('calls','references') ORDER BY 1")?
+        assert edges == [
+            "K calls seed", "run calls assert_msg_tag", "run calls concat", "run calls eq", "run calls fail_msg", "run calls fail_msg",
+            "run calls from_parts", "run calls help", "run calls len", "run calls new", "run calls push",
+            "run calls push", "run calls to_u64", "run calls wrap", "run references CONFIG", "run references EINTR", "run references LIMIT"
+        ]
+    }
+}
