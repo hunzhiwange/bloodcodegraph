@@ -11,7 +11,7 @@
     X(typescript) X(tsx) X(javascript) X(python) X(go) X(rust) X(java) \
     X(c) X(cpp) X(c_sharp) X(php) X(ruby) X(swift) X(kotlin) X(dart) \
     X(pascal) X(scala) X(lua) X(r) X(luau) X(objc) X(nix) X(terraform) \
-    X(solidity) X(erlang) X(vbnet) X(COBOL) X(cfml) X(arkts) X(cfscript)
+    X(solidity) X(erlang) X(vbnet) X(COBOL) X(cfml) X(arkts) X(blood) X(cfscript)
 #define DECLARE(id) extern const TSLanguage *tree_sitter_##id(void);
 GRAMMARS(DECLARE)
 

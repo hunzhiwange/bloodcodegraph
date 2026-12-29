@@ -42,3 +42,31 @@ test "display" { check() }
     assert r.edges[4].source == r.nodes[2].id && r.nodes[6].name == "display"
     assert r.unresolved_references.len() == 2 && r.unresolved_references[1].reference_name == "check"
 }
+
+test "Blood grammar handles extern services and expression bodies" {
+    let source = r#"namespace demo
+pub shareable extern service Store { priv fn get() -> str = "store_get"; }
+type Key = str
+pub fn run() = load<Key>(next())
+"#
+    let r = provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        extract_blood("store.blood", source)
+    }
+    assert r.errors.is_empty() && r.nodes.len() == 5
+    assert r.nodes[1].kind == .Interface && r.nodes[2].qualified_name == "demo::Store::get"
+    assert r.nodes[3].kind == .TypeAlias
+    assert r.edges[1].provenance == .Some(.TreeSitter)
+    assert r.unresolved_references.len() == 2
+    assert r.unresolved_references[0].reference_name == "load"
+    assert r.unresolved_references[1].reference_name == "next"
+}
+
+test "Blood generic impl methods belong to the declared type" {
+    let source = "namespace demo\nstruct Box<T> { value: T }\nimpl<T> Show for Box<T> { fn show(b: Box<T>) { render(b) } }"
+    let r = provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        extract_blood("box.blood", source)
+    }
+    assert r.nodes.len() == 3 && r.nodes[2].qualified_name == "demo::Box::show"
+    assert r.edges[1].source == r.nodes[1].id
+    assert r.unresolved_references[0].from_node_id == r.nodes[2].id
+}

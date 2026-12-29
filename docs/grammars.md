@@ -1,6 +1,7 @@
 # Tree-sitter 原生输入
 
 语法移植自 RustCodeGraph 2.9.13 的 `d27ec27940225d253312b2c6df5116aa622c4e27`，构建和测试无需检出该仓库。准备函数位于 `tools/grammars.blood`，从仓库根调用。它们返回空字符串表示成功，失败返回路径或诊断。
+Blood 使用 [blood-tree-sitter v0.1.1](https://github.com/hunzhiwange/blood-tree-sitter/tree/v0.1.1)，子模块固定到 `4f6b4503a19ea8a669be3b693d147652bb898893`。直接编译该版本的 `src/parser.c` 和 `src/scanner.c`，升级时同步更新子模块、语法锁定清单及其校验值。
 
 ## 首次检出
 
@@ -21,8 +22,8 @@ npx --yes --package=tree-sitter-cli@0.25.10 tree-sitter --version
 | 调用 | 输入与验证 |
 | --- | --- |
 | `bcgprep.stage_grammars(cache, out)` | 缓存路径为空时从本仓库 `vendor/` 生成。提供路径时只验证并复制缓存，校验失败直接报错。 |
-| `bcgprep.prepare_grammars(cache, out)` | 从预生成缓存读取 7 个指纹，逐项校验并复制锁定的 75 个文件。忽略缓存中的其它文件。 |
-| `bcgprep.generate_grammars(vendor, cli, out)` | 从 7 个直接检出的 `tree-sitter-*` 目录重建同一布局。需要 Git、Node.js 18+ 和 Tree-sitter CLI 0.25.10。传 CLI 绝对路径或空串，空串使用 npx 离线缓存。 |
+| `bcgprep.prepare_grammars(cache, out)` | 从预生成缓存读取 8 个指纹，逐项校验并复制锁定的 83 个文件。忽略缓存中的其它文件。 |
+| `bcgprep.generate_grammars(vendor, cli, out)` | 从 8 个直接检出的 `tree-sitter-*` 目录重建同一布局。需要 Git、Node.js 18+ 和 Tree-sitter CLI 0.25.10。传 CLI 绝对路径或空串，空串使用 npx 离线缓存。 |
 | `bcgprep.check_grammars(out)` | 校验补丁、配置、版权文本、指纹及全部锁定产物。 |
 | `bcgprep.prepare_grammar_packages(registry, nix, out)` | 从解包的注册表目录和独立 Nix 检出根复制 185 个锁定文件，输出按包名和版本分目录。 |
 | `bcgprep.check_grammar_packages(out)` | 核验运行时、注册表和 Git Nix 的全部锁定文件。 |
@@ -31,20 +32,20 @@ Git 在父仓库中固定每个子模块的提交，`.gitmodules` 记录上游�
 
 ## 独立恢复
 
-注册表包和 Nix 独立于这 7 个子模块。可直接使用已解包的离线输入，或按以下步骤准备。准备完成后即可断网运行，无需 Rust 程序或 Cargo。
+注册表包和 Nix 独立于这 8 个子模块。可直接使用已解包的离线输入，或按以下步骤准备。准备完成后即可断网运行，无需 Rust 程序或 Cargo。
 
 1. 按锁中每条 `crate` 的第 4 列下载归档，用 `shasum -a 256` 比对第 3 列后再解包到同一 registry 根，保留第 2 列所示子目录。将 `BLOODCODEGRAPH_GRAMMAR_REGISTRY` 指向该根目录。
 2. 从 `git` 行第 4 列的 Nix 仓库检出第 3 列的提交，禁用自动 CRLF 转换，核对 HEAD。将 `BLOODCODEGRAPH_GRAMMAR_NIX` 指向检出目录，不能替换为同版本注册表包。
 3. 仅在使用外部 vendor 目录时，按 `vendor` 行第 4 列检出第 3 列的提交，子目录按第 2 列命名。Terraform 目录名与上游 HCL 仓库名不同。
 
-生成路径只在临时副本中对 VB.NET 和 COBOL 的 grammar.js 及 COBOL scanner 统一 LF、应用补丁并生成 C。COBOL 补丁含 MSVC 固定长度数组改动。Terraform 取 `dialects/terraform/src`，ArkTS 保留 `common`，CFML 与 CFScript 各自保留 `src` 并共享 `cfml/common`。8 个编译单元中只有 Solidity 无 scanner。注册表侧保留 PHP 的 `php/src`、TypeScript 和 TSX 各自的目录及共享头文件。运行时用 `tree-sitter-0.26.10/src/lib.c` 和同包 include。tree-sitter-language 只记录来源与许可。
+生成路径只在临时副本中对 VB.NET 和 COBOL 的 grammar.js 及 COBOL scanner 统一 LF、应用补丁并生成 C。COBOL 补丁含 MSVC 固定长度数组改动。Terraform 取 `dialects/terraform/src`，ArkTS 保留 `common`，CFML 与 CFScript 各自保留 `src` 并共享 `cfml/common`。9 个编译单元中只有 Solidity 无 scanner。注册表侧保留 PHP 的 `php/src`、TypeScript 和 TSX 各自的目录及共享头文件。运行时用 `tree-sitter-0.26.10/src/lib.c` 和同包 include。tree-sitter-language 只记录来源与许可。
 
 ## 定向复核
 
 在[工作区](build.md)环境运行 `"$BLOOD" test --engine native tools/grammars_tests.blood tools/parsers_tests.blood`。默认从子模块生成临时测试数据，覆盖缓存复制、补丁及生成文件损坏等情况。即使设置缓存，重建测试仍需语法源码和 CLI。可用以下变量指定等价只读输入。
 
-- `BLOODCODEGRAPH_GRAMMAR_CACHE` 可选，指向带 7 个指纹及锁定文件的预生成目录。
-- `BLOODCODEGRAPH_GRAMMAR_VENDOR` 指向 7 个子目录的父目录。
+- `BLOODCODEGRAPH_GRAMMAR_CACHE` 可选，指向带 8 个指纹及锁定文件的预生成目录。
+- `BLOODCODEGRAPH_GRAMMAR_VENDOR` 指向 8 个子目录的父目录。
 - `BLOODCODEGRAPH_TREE_SITTER` 指向 0.25.10 可执行文件。
 - `BLOODCODEGRAPH_GRAMMAR_REGISTRY` 和 `BLOODCODEGRAPH_GRAMMAR_NIX` 分别指向解包根和固定提交的检出目录。
 

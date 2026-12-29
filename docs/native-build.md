@@ -2,7 +2,7 @@
 
 在[工作区](build.md)根目录使用 Blood 0.0.23、支持 C11 和 GNU11 的 `cc` 及 `ar`。探测程序需要在本机运行。当前已验证 Apple Silicon macOS。
 
-首次使用先按[语法输入](grammars.md)初始化 7 个子模块并准备 Tree-sitter CLI、注册表包和 Nix。默认从 `vendor/` 重建，在系统临时目录内应用补丁，不改动子模块。
+首次使用先按[语法输入](grammars.md)初始化 8 个子模块并准备 Tree-sitter CLI、注册表包和 Nix。默认从 `vendor/` 重建，在系统临时目录内应用补丁，不改动子模块。
 
 ```sh
 set -eu
@@ -26,7 +26,7 @@ export BLOODCODEGRAPH_GRAMMAR_NIX=/path/to/tree-sitter-nix
 "$BLOOD" run bcgprep.main -- grammars
 ```
 
-如需跳过生成，可将 `BLOODCODEGRAPH_GRAMMAR_CACHE` 设为 `generate_grammars` 生成的完整目录。此缓存仅替代 7 个子模块的生成步骤，仍需注册表和 Nix 输入。缓存缺失或损坏会使构建失败。取消设置或设为空串即可恢复源码构建。需要使用独立源码目录时设置 `BLOODCODEGRAPH_GRAMMAR_VENDOR`。
+如需跳过生成，可将 `BLOODCODEGRAPH_GRAMMAR_CACHE` 设为 `generate_grammars` 生成的完整目录。此缓存仅替代 8 个子模块的生成步骤，仍需注册表和 Nix 输入。缓存缺失或损坏会使构建失败。取消设置或设为空串即可恢复源码构建。需要使用独立源码目录时设置 `BLOODCODEGRAPH_GRAMMAR_VENDOR`。
 
 ## 链接与验收
 
@@ -34,4 +34,4 @@ export BLOODCODEGRAPH_GRAMMAR_NIX=/path/to/tree-sitter-nix
 
 仅在命令成功且 `$dir/.prepared` 存在时使用产物。失败后旧库可能仍在。C 调用方使用 `-I"$dir/include"` 和 `#include <tree_sitter/api.h>`，在调用方目标文件之后链接 `"$dir/libbcg_ts.a"`。库内已含运行时。语言入口签名为 `const TSLanguage *tree_sitter_<id>(void)`，其中 csharp 使用 `c_sharp`，cobol 使用 `COBOL`。
 
-[样例表](../tools/grammar_samples/native.tsv)按制表符依次保存语言键、语法 ID、根、命名后代和源码，源码中的 `\n` 表示换行。前 30 行对应 RustCodeGraph 的 NATIVE_GRAMMAR_REGISTRY，JSX 复用 JavaScript，TSX 独立。末行 CFScript 只验证辅助编译单元。探测程序链接刚生成的库，逐项检查 ABI 范围、语言设置、无错误语法树和预期节点，全部通过后才发布记录实际 ABI 的清单。
+[样例表](../tools/grammar_samples/native.tsv)按制表符依次保存语言键、语法 ID、根、命名后代和源码，源码中的 `\n` 表示换行。前 31 行对应 RustCodeGraph 的 NATIVE_GRAMMAR_REGISTRY，JSX 复用 JavaScript，TSX 独立。末行 CFScript 只验证辅助编译单元。探测程序链接刚生成的库，逐项检查 ABI 范围、语言设置、无错误语法树和预期节点，全部通过后才发布记录实际 ABI 的清单。

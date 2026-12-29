@@ -1,7 +1,7 @@
 namespace bcgprep
 
 // Authenticate the file inventory before using any of its paths, including on cache hits.
-priv const GRAMMAR_LOCK: str = "63bbf7bd335fc865843dd44f7fc46d314d751b80b9ed4053e5141235e8536d11"
+priv const GRAMMAR_LOCK: str = "801cc6ae08b8a0aa2104488ae0cc9f35cc5c987d095e3e9786740e4a6e9c6123"
 
 priv fn grammar_manifest() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
     let data = std.sys.Fs.read("tools/grammars.lock")?

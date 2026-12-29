@@ -12,9 +12,9 @@ pub fn file_node_id(file_path: str) -> str {
     return "file:$file_path"
 }
 
-/// Only an explicit Erlang function name carries the overload arity.
+/// Preserve Blood receiver paths and Erlang function arities in node identities.
 pub fn syntax_node_id(file_path: str, language: Language, kind: NodeKind, name: str, line: u64, qualified_name: Option<str>) -> str {
-    if language == .Erlang && kind == .Function {
+    if language == .Blood || (language == .Erlang && kind == .Function) {
         if qualified_name is .Some(full) {
             return generate_node_id(file_path, kind, full, line)
         }

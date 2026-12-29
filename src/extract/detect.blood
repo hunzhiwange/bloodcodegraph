@@ -118,7 +118,6 @@ pub const NATIVE_LANGUAGES: [bloodcodegraph.model.Language; 31] = [
 /// Registry membership does not guarantee a successful runtime load.
 pub fn native_grammar_id(language: bloodcodegraph.model.Language) -> Option<str> {
     // Blood uses a native extractor without a linked Tree-sitter grammar.
-    if language is .Blood { return .None }
     if language is .Jsx { return .Some("javascript") }
     for lang in NATIVE_LANGUAGES {
         if lang == language { return .Some(language.key()) }

@@ -10,7 +10,7 @@ pub fn parser_samples() -> Vec<Vec<str>> needs { std.sys.Fs } fails { std.sys.Io
         if row.len() != 5 { fail std.sys.io(.Invalid, line) }
         rows.push(row)
     }
-    if rows.len() != 31 { fail std.sys.io(.Invalid, "incomplete parser samples") }
+    if rows.len() != 32 { fail std.sys.io(.Invalid, "incomplete parser samples") }
     rows
 }
 
@@ -99,7 +99,7 @@ pub fn prepare_parsers() -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env
 }
 
 // The auxiliary grammar is linked and exercised but has no registry key.
-priv const PARSER_KEYS: str = "typescript tsx javascript jsx python go rust java c cpp csharp php ruby swift kotlin dart pascal scala lua r luau objc nix terraform solidity erlang vbnet cobol cfml arkts cfscript"
+priv const PARSER_KEYS: str = "typescript tsx javascript jsx python go rust java c cpp csharp php ruby swift kotlin dart pascal scala lua r luau objc nix terraform solidity erlang vbnet cobol cfml arkts blood cfscript"
 
 priv fn probe_parsers(stage: str, archive: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let rows = parser_samples()?

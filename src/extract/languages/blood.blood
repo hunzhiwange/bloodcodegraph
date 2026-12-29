@@ -1,197 +1,125 @@
 namespace bloodcodegraph.extract
 
-priv struct BloodToken {
-    text: str
-    start: u64
-    end: u64
-    close: u64 = 0
-}
-
-priv fn blood_letter(b: u8) -> bool { std.text.is_ascii_alpha(b) || b == '_' || b >= 128 }
-
-// Keep quoted test names, but never interpret embedded fixture code as declarations.
-priv fn blood_tokens(s: str) -> Vec<BloodToken> {
-    let tokens: Vec<BloodToken> = []
-    let braces: Vec<u64> = []
-    let i: u64 = 0
-    while i < s.len() {
-        let start = i
-        let b = s.byte(i)
-        if b <= 32 { i += 1; continue }
-        if scan_at(s, i, "//") { i = scan_line_end(s, i); continue }
-        if scan_at(s, i, "/*") { i = block_end(s, i, "/*", "*/", true); continue }
-        if b == 'r' {
-            let q = i + 1
-            while q < s.len() && s.byte(q) == '#' { q += 1 }
-            if q < s.len() && s.byte(q) == '"' {
-                let close = "\"${s[i + 1..q]}"
-                i = q + 1
-                while i < s.len() && !scan_at(s, i, close) { i += 1 }
-                if i < s.len() { i += close.len() }
-            }
+pub fn extract_blood(path: str, source: str) -> bloodcodegraph.model.ExtractionResult
+    needs { bloodcodegraph.syntax.TreeSitter, std.sys.Clock } {
+    extract_with_hook(path, source, .Blood, LanguageExtractor {}) { ctx, tree, node, kind =>
+        if kind == "source_file" {
+            let types: Map<str, u64> = Map.new()
+            blood_items(mut ctx, tree, node, path, "", mut types)
         }
-        if i == start {
-            if b == '"' || b == 39 { i = quote_end(s, i, 1, false, false) }
-            else if blood_letter(b) {
-                i += 1
-                while i < s.len() && (blood_letter(s.byte(i)) || std.text.is_ascii_digit(s.byte(i))) { i += 1 }
-            } else { i += 1 }
-        }
-        if b == '{' { braces.push(tokens.len()) }
-        if b == '}' && !braces.is_empty() {
-            let open = braces.pop() ?? break
-            tokens[open].close = tokens.len()
-        }
-        tokens.push(BloodToken { text: s[start..i].clone(), start, end: i })
-    }
-    tokens.push(BloodToken { text: "", start: s.len(), end: s.len() })
-    tokens
-}
-
-priv fn blood_path_end(t: Vec<BloodToken>, start: u64) -> u64 {
-    let i = start
-    while i + 2 < t.len() && t[i + 1].text == "." && !t[i + 2].text.is_empty() && blood_letter(t[i + 2].text.byte(0)) { i += 2 }
-    i
-}
-
-priv fn blood_calls(mut r: bloodcodegraph.model.ExtractionResult, t: Vec<BloodToken>,
-    lines: bloodcodegraph.model.LineIndex, owner: u64, begin: u64, end: u64) {
-    let i = begin
-    while i < end {
-        let first = i
-        i += 1
-        if !blood_letter(t[first].text.byte(0)) { continue }
-        match t[first].text {
-            "if" | "while" | "match" | "for" | "return" | "assert" | "let" | "fn" | "catch" => continue,
-            _ => {},
-        }
-        let last = blood_path_end(t, first)
-        i = last + 1
-        let next = i
-        if t[next].text == "<" && t[last].end == t[next].start {
-            let depth: u64 = 1
-            next += 1
-            while next < end && depth > 0 && next - i < 128 {
-                if t[next].text == "<" { depth += 1 }
-                if t[next].text == ">" { depth -= 1 }
-                next += 1
-            }
-            if depth != 0 { continue }
-        }
-        if next >= end || t[next].text != "(" { continue }
-        let name = t[first].text.clone()
-        for j in first + 1..i { name.push(t[j].text) }
-        let pos = lines.position(t[first].start)
-        r.unresolved_references.push(bloodcodegraph.model.UnresolvedReference {
-            from_node_id: r.nodes[owner].id.clone(), reference_name: name, reference_kind: .Calls,
-            line: pos.line, column: pos.column, file_path: .Some(r.nodes[0].file_path.clone()), language: .Some(.Blood)
-        })
+        .Skip
     }
 }
 
-// Effect sets and callback types may contain braces before the actual function body.
-priv fn blood_header_end(t: Vec<BloodToken>, start: u64, limit: u64) -> u64 {
-    let i = start
-    let depth: u64 = 0
-    while i < limit {
-        match t[i].text {
-            "(" => depth += 1,
-            ")" => if depth > 0 { depth -= 1 },
-            "{" => {
-                if depth == 0 && t[i - 1].text != "needs" && t[i - 1].text != "fails" && t[i - 1].text != "from" { break }
-                if t[i].close == 0 { break }
-                i = t[i].close
+priv fn blood_items(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    root: bloodcodegraph.syntax.Node, scope: str, receiver: str, mut types: Map<str, u64>)
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    let prefix = scope.clone()
+    let depth = ctx.depth()
+    for i in 0..tree.named_child_count(root) {
+        ctx.scopes.truncate(depth)
+        let .Some(item) = tree.named_child(root, i) else { continue }
+        let tag = tree.kind(item)
+        let kind: bloodcodegraph.model.NodeKind = match tag {
+            "namespace_item" => {
+                prefix = ""
+                for j in 0..tree.named_child_count(item) {
+                    let part = tree.named_child(item, j) ?? continue
+                    if tree.kind(part) != "identifier" && tree.kind(part) != "raw_identifier" { continue }
+                    if !prefix.is_empty() { prefix.push(".") }
+                    prefix.push(tree.text(part))
+                }
+                continue
             },
-            "fn" | "pub" | "priv" | "@" | "=" | ";" | "}" => if depth == 0 { break },
-            _ => {},
+            "impl_item" => {
+                let target = tree.field(item, "type") ?? continue
+                let name = tree.text(target)
+                if tree.kind(target) == "type_path" {
+                    for j in 0..tree.named_child_count(target) {
+                        let segment = tree.named_child(target, j) ?? continue
+                        if tree.kind(segment) != "type_segment" { continue }
+                        let ident = tree.named_child(segment, 0) ?? continue
+                        name = ctx.source[tree.range(target).start_byte.to_u64()..tree.range(ident).end_byte.to_u64()].clone()
+                    }
+                }
+                blood_items(mut ctx, tree, item, prefix, name, mut types)
+                continue
+            },
+            "fn_item" | "test_item" => .Function,
+            "struct_item" => .Struct, "enum_item" => .Enum, "trait_item" => .Trait,
+            "service_item" => .Interface, "const_item" => .Constant, "type_item" => .TypeAlias,
+            _ => continue
         }
-        i += 1
-    }
-    i
-}
-
-pub fn extract_blood(path: str, source: str) -> bloodcodegraph.model.ExtractionResult needs { std.sys.Clock } {
-    let started = std.sys.Clock.now()
-    let lines = bloodcodegraph.model.LineIndex.new(source)
-    let r = extract_fallback(path, "", .Blood, 0)
-    r.nodes[0].end_line = lines.file_line_count()
-    let t = blood_tokens(source)
-    let limit = t.len() - 1
-    let scope = path.clone()
-    let types: Map<str, u64> = Map.new()
-    let parent: u64 = 0
-    let receiver = ""
-    let i: u64 = 0
-    while i < t.len() - 1 {
-        if i >= limit { parent = 0; receiver = ""; limit = t.len() - 1; i += 1; continue }
-        let first = i
-        let exported = t[i].text == "pub"
-        let hidden = t[i].text == "priv"
-        if exported || hidden { i += 1 }
-        if t[i].text == "linear" || t[i].text == "extern" { i += 1 }
-        let keyword = t[i].text.clone()
-        if i >= limit { continue }
-        i += 1
-        if keyword == "namespace" && i < limit {
-            let last = blood_path_end(t, i)
-            scope = source[t[i].start..t[last].end].clone()
-            i = last + 1
-            continue
-        }
-        let kind: bloodcodegraph.model.NodeKind = match keyword {
-            "fn" | "test" => .Function, "struct" => .Struct, "enum" => .Enum,
-            "trait" => .Trait, "service" => .Interface, "const" => .Constant, "impl" => .Module,
-            _ => continue,
-        }
-        if i >= limit { continue }
-        let last = blood_path_end(t, i)
-        let name = t[last].text.clone()
+        let name = ""
         let container = receiver.clone()
-        if keyword == "test" && name.starts_with("\"") && name.len() >= 2 { name = name[1..name.len() - 1].clone() }
-        else if !blood_letter(name.byte(0)) { continue }
-        if last > i { container = source[t[i].start..t[last - 1].start].clone() }
-        if kind == .Function && !container.is_empty() { kind = .Method }
-        i = last + 1
-        let open = blood_header_end(t, i, limit)
-        let body = open < limit && t[open].text == "{" && t[open].close > open
-        if keyword == "impl" {
-            if body {
-                receiver = t[open - 1].text.clone()
-                parent = types.get(receiver) ?? 0
-                limit = t[open].close
-                i = open + 1
+        let visibility = ""
+        let span = tree.range(item)
+        let header = span.end_byte.to_u64()
+        // A dotted receiver produces multiple direct children with the name field.
+        for j in 0..tree.child_count(item) {
+            let child = tree.child(item, j) ?? continue
+            let key = tree.kind(child)
+            if key == "visibility" { visibility = tree.text(child) }
+            if key == "{" || key == "=" || key == ";" || tree.child_field(item, j) == "body" {
+                header = tree.range(child).start_byte.to_u64()
+                break
             }
-            continue
+            if tree.child_field(item, j) != "name" || !tree.is_named(child) { continue }
+            if !name.is_empty() {
+                if !container.is_empty() { container.push(".") }
+                container.push(name)
+            }
+            name = tree.text(child)
         }
-        let owner = if container.is_empty() { parent } else { types.get(container) ?? parent }
-        let full = bloodcodegraph.model.build_qualified_name([scope.clone(), container.clone()], name)
-        let start = lines.position(t[first].start)
-        let id = bloodcodegraph.model.generate_node_id(path, kind, full, start.line)
-        let header = t[open - 1].end
-        let end = lines.position(if body { t[t[open].close].end } else { header })
-        let index = r.nodes.len()
-        r.nodes.push(bloodcodegraph.model.Node {
-            id: id.clone(), name: name.clone(), qualified_name: full, kind, file_path: path.clone(), language: .Blood,
-            start_line: start.line, start_column: start.column, end_line: end.line, end_column: end.column,
-            signature: .Some(source[t[first].start..header].clone()), is_exported: .Some(exported),
-            visibility: .Some(if exported { .Public } else if hidden { .Private } else { .Internal }), updated_at: 0
-        })
-        r.edges.push(bloodcodegraph.model.Edge { source: r.nodes[owner].id.clone(), target: id, kind: .Contains, provenance: .Some(.Heuristic) })
-        i = open
-        if !body { continue }
-        i = t[open].close + 1
+        if tag == "test_item" && name.len() >= 2 { name = name[1..name.len() - 1].clone() }
+        if name.is_empty() { continue }
+        if !container.is_empty() {
+            if kind == .Function { kind = .Method }
+            let owner = types.get(container) ?? 0
+            if owner != 0 { ctx.push_scope(owner) }
+        }
+        let full = bloodcodegraph.model.build_qualified_name([prefix.clone(), container.clone()], name)
+        let extra = NodeExtra {
+            qualified_name: .Some(full), signature: .Some(ctx.source[span.start_byte.to_u64()..header].trim()),
+            exported: visibility == "pub",
+            visibility: .Some(match visibility { "pub" => .Public, "priv" => .Private, _ => .Internal })
+        }
+        let index = ctx.create_node(tree, item, kind, name, extra) ?? continue
         if kind == .Function || kind == .Method {
-            blood_calls(mut r, t, lines, index, open + 1, i - 1)
-        } else {
+            let body = tree.field(item, "body") ?? continue
+            ctx.push_scope(index)
+            blood_calls(mut ctx, tree, body)
+        } else if kind != .Constant {
             types.insert(name.clone(), index)
             if kind == .Trait || kind == .Interface {
-                parent = index
-                receiver = name.clone()
-                limit = i - 1
-                i = open + 1
+                blood_items(mut ctx, tree, item, prefix, name, mut types)
             }
         }
     }
-    r.duration_ms = (std.sys.Clock.now() - started) / 1000000
-    r
+    ctx.scopes.truncate(depth)
+}
+
+priv fn blood_calls(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree, body: bloodcodegraph.syntax.Node)
+    needs { bloodcodegraph.syntax.TreeSitter } {
+    let stack: Vec<bloodcodegraph.syntax.Node> = [body]
+    while !stack.is_empty() {
+        let node = stack.pop() ?? break
+        let kind = tree.kind(node)
+        if kind == "call_expr" || kind == "generic_call_expr" || kind == "call_block_expr" {
+            if tree.field(node, "function") is .Some(callee) {
+                // A trailing closure can wrap an existing call. Visit that call once below.
+                let tag = tree.kind(callee)
+                if tag != "call_expr" && tag != "generic_call_expr" {
+                    ctx.pending(tree, callee, tree.text(callee), .Calls)
+                    let last = ctx.result.unresolved_references.len() - 1
+                    ctx.result.unresolved_references[last].language = .Some(.Blood)
+                }
+            }
+        }
+        let i = tree.named_child_count(node)
+        while i > 0 {
+            i -= 1
+            if tree.named_child(node, i) is .Some(child) { stack.push(child) }
+        }
+    }
 }

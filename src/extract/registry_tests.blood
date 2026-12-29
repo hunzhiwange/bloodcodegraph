@@ -293,3 +293,11 @@ test "typed JSX needs TSX grammar even when the host extension is JS" {
         assert r.nodes[1].language == .Tsx && r.nodes[1].name == "view"
     }
 }
+
+test "native registry dispatches blood" {
+    provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        let path = "sample.blood"
+        let source = "pub fn run() { fetch() }"
+        check_native(path, source, "blood", "blood", "run", extract_blood(path, source))
+    }
+}

@@ -140,10 +140,6 @@ test "registered keys and advertised languages preserve reference order" {
         assert lang.key() == expected[i]
         if i < NATIVE_LANGUAGES.len() {
             assert extraction_action(lang) == FileAction.Native
-            if lang == .Blood {
-                assert native_grammar_id(lang) is .None
-                continue
-            }
             let id = if i == 3 { "javascript" } else { expected[i].clone() }
             assert native_grammar_id(lang) == .Some(id)
         } else {

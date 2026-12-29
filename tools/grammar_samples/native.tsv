@@ -28,4 +28,5 @@ vbnet	vbnet	source_file	module_declaration	Module Demo\nEnd Module\n
 cobol	cobol	start	program_definition	       IDENTIFICATION DIVISION.\n       PROGRAM-ID. DEMO.\n       PROCEDURE DIVISION.\n           STOP RUN.\n
 cfml	cfml	program	cf_output_tag	<cfoutput>Hello</cfoutput>
 arkts	arkts	program	function_declaration	function f(): number { return 1; }
+blood	blood	source_file	fn_item	pub fn run() { read() }
 cfscript	cfscript	program	function_declaration	function f() { return 1; }

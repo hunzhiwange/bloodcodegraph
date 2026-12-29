@@ -1,7 +1,7 @@
 namespace bcgprep.tests
 
 @timeout(ms: 180_000)
-test "stage eight build units and reject a missing scanner even with the original stamp" {
+test "stage nine build units and reject a missing scanner even with the original stamp" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("grammar-cache")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -12,7 +12,7 @@ test "stage eight build units and reject a missing scanner even with the origina
         assert bcgprep.stage_grammars(std.sys.Env.var("BLOODCODEGRAPH_GRAMMAR_CACHE") ?? "", cache) == ""
         assert bcgprep.stage_grammars(cache, out) == ""
         assert bcgprep.check_grammars(out) == ""
-        for unit in ["terraform", "solidity", "erlang", "vbnet", "cobol", "cfml/cfml", "cfml/cfscript", "arkts"] {
+        for unit in ["terraform", "solidity", "erlang", "vbnet", "cobol", "cfml/cfml", "cfml/cfscript", "arkts", "blood"] {
             assert std.sys.Fs.exists("$out/$unit/src/parser.c")?
             assert std.sys.Fs.exists("$out/$unit/src/tree_sitter/parser.h")?
             assert std.sys.Fs.exists("$out/$unit/src/scanner.c")? == (unit != "solidity")

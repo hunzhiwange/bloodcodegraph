@@ -54,7 +54,7 @@ bloodcodegraph serve --mcp --no-watch -p "$project"
 
 1. 按 [Blood 包恢复](docs/dependencies.md) 将锁定 tar 放入 target，执行其中的“空缓存自举”。缺少 pkg 时直接运行工作区命令会装载失败。
 2. 将 [SQLite 归档](docs/sqlite.md) libsqlite3-sys-0.35.0.crate 放入 target。缺省位置没有文件时会尝试联网，离线时可显式指定 BLOODCODEGRAPH_SQLITE_ARCHIVE。
-3. 联网时运行 `git -c core.autocrlf=false submodule update --init`，检出 `vendor/` 下的 7 个语法仓库。准备 Node.js 18+ 和 Tree-sitter CLI 0.25.10，按[语法输入](docs/grammars.md)准备注册表包及 Nix 源码。默认从本仓库子模块生成语法，无需 RustCodeGraph。已有校验过的预生成缓存时，可按[原生构建](docs/native-build.md)指定缓存路径。
+3. 联网时运行 `git -c core.autocrlf=false submodule update --init`，检出 `vendor/` 下的 8 个语法仓库。准备 Node.js 18+ 和 Tree-sitter CLI 0.25.10，按[语法输入](docs/grammars.md)准备注册表包及 Nix 源码。默认从本仓库子模块生成语法，无需 RustCodeGraph。已有校验过的预生成缓存时，可按[原生构建](docs/native-build.md)指定缓存路径。
 
 ```sh
 (

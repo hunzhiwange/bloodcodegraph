@@ -109,7 +109,7 @@ test "tree survives parser deletion and stale tokens cannot match new owners" {
     }
 }
 
-test "all 30 public grammar keys parse their native fixtures" {
+test "all 31 public grammar keys parse their native fixtures" {
     provide { std.sys.Host, TreeSitter } {
         let samples = std.sys.Fs.read_text("tools/grammar_samples/native.tsv")?
         let parser = new_parser()?
@@ -124,7 +124,7 @@ test "all 30 public grammar keys parse their native fixtures" {
             assert !tree.has_error(tree.root())
             count += 1
         }
-        assert count == 30
+        assert count == 31
     }
 }
 

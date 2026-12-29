@@ -64,7 +64,7 @@ Prepare the inputs before going offline. The linked build guides are in Chinese.
 
 1. Follow the [Blood package restoration guide](docs/dependencies.md) to place the pinned tar archive in `target/` and run the cold-cache bootstrap step (空缓存自举). Workspace commands fail to load if `pkg/` is missing.
 2. Place the [SQLite archive](docs/sqlite.md) `libsqlite3-sys-0.35.0.crate` in `target/`. If the file is missing from the default location, the preparation tool attempts a download. Set `BLOODCODEGRAPH_SQLITE_ARCHIVE` to an explicit local path for offline use.
-3. While online, run `git -c core.autocrlf=false submodule update --init` to check out the seven grammar repositories under `vendor/`. Install Node.js 18 or later and Tree-sitter CLI 0.25.10. Follow the [grammar input guide](docs/grammars.md) to prepare the registry packages and Nix sources. By default, the build generates grammars from this repository’s submodules without requiring RustCodeGraph. If you have a verified cache of generated grammars, see the [native build guide](docs/native-build.md) for how to specify its path.
+3. While online, run `git -c core.autocrlf=false submodule update --init` to check out the eight grammar repositories under `vendor/`. Install Node.js 18 or later and Tree-sitter CLI 0.25.10. Follow the [grammar input guide](docs/grammars.md) to prepare the registry packages and Nix sources. By default, the build generates grammars from this repository’s submodules without requiring RustCodeGraph. If you have a verified cache of generated grammars, see the [native build guide](docs/native-build.md) for how to specify its path.
 
 ```sh
 (

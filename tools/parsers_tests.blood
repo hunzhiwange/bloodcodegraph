@@ -1,8 +1,8 @@
 namespace bcgprep.tests
 
-test "native registry matches RustCodeGraph with one auxiliary CFScript grammar" {
+test "native registry includes Blood with one auxiliary CFScript grammar" {
     provide { std.sys.Host } {
-        let keys = "typescript tsx javascript jsx python go rust java c cpp csharp php ruby swift kotlin dart pascal scala lua r luau objc nix terraform solidity erlang vbnet cobol cfml arkts".split(" ")
+        let keys = "typescript tsx javascript jsx python go rust java c cpp csharp php ruby swift kotlin dart pascal scala lua r luau objc nix terraform solidity erlang vbnet cobol cfml arkts blood".split(" ")
         let rows = bcgprep.parser_samples()?
         assert rows.len() == keys.len() + 1
         for i in 0..keys.len() {

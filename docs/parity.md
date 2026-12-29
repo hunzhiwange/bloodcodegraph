@@ -61,7 +61,7 @@ export BCG_BIN="$PWD/target/bloodcodegraph"
 
 | 范围 | 键 | 定向测试 |
 | --- | --- | --- |
-| 30 个原生键 | typescript, tsx, javascript, jsx, python, go, rust, java, c, cpp, csharp, php, ruby, swift, kotlin, dart, pascal, scala, lua, r, luau, objc, nix, terraform, solidity, erlang, vbnet, cobol, cfml, arkts | extract/registry 逐键比较直接抽取和统一入口 |
+| 31 个原生键 | typescript, tsx, javascript, jsx, python, go, rust, java, c, cpp, csharp, php, ruby, swift, kotlin, dart, pascal, scala, lua, r, luau, objc, nix, terraform, solidity, erlang, vbnet, cobol, cfml, arkts, blood | extract/registry 逐键比较直接抽取和统一入口 |
 | 专用格式与回退 | razor, svelte, vue, astro, liquid, yaml, twig, xml, properties, unknown | extract/detect、components、resources、file、fallback，model/types |
 | 框架 1–8 | laravel, drupal, express, nestjs, react, svelte, vue, astro | framework/rails、server、client |
 | 框架 9–17 | django, flask, fastapi, rails, spring, play, go, rust, aspnet | framework/pyweb、rails、spring、backend |
