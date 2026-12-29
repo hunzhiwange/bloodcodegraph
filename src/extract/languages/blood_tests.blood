@@ -21,10 +21,13 @@ priv fn ready() -> bool { true }
     assert r.nodes[2].start_line == 3 && r.nodes[2].end_line == 9
     assert r.nodes[2].is_exported == .Some(true) && r.nodes[3].visibility == .Some(.Private)
     assert r.edges[1].source == r.nodes[1].id && r.edges[1].target == r.nodes[2].id
-    assert r.unresolved_references.len() == 3
-    assert r.unresolved_references[0].reference_name == "ready"
-    assert r.unresolved_references[1].reference_name == "lib.decode"
-    assert r.unresolved_references[2].from_node_id == r.nodes[2].id
+    let calls: Vec<str> = []
+    for site in r.unresolved_references {
+        assert site.from_node_id == r.nodes[2].id
+        if site.reference_kind == .Calls { calls.push(site.reference_name.clone()) }
+        else { assert site.reference_kind == .References && site.reference_name == "lib" }
+    }
+    assert calls == ["ready", "lib.decode", "fetch"]
 }
 
 test "Blood facade indexes traits implementations constants and tests" {

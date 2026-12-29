@@ -92,8 +92,8 @@ priv enum Outcome {
 priv fn primary(mut resolver: Resolver, r: UnresolvedRef, mut ctx: ResolutionContext) -> Outcome
     needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
     fails { bloodcodegraph.db.SqlError } {
-    if r.language == .Blood && r.reference_kind == .Calls {
-        return .Terminal(match_blood_call(r, mut ctx, .Open)?)
+    if r.language == .Blood && (r.reference_kind == .Calls || r.reference_kind == .References) {
+        return .Terminal(match_blood_reference(r, mut ctx, .Open)?)
     }
     let imp = resolver.imports.resolve_import(mut ctx, r)?
     // A missing export or shadowed binding cannot be repaired by a global name.
@@ -165,6 +165,10 @@ priv fn resolved_edge(h: ResolvedRef, ctx: ResolutionContext) -> bloodcodegraph.
     let meta = Map.new<str, std.json.Value>()
     meta.insert("confidence", .Number(std.json.Number { text: "${h.confidence}" }))
     meta.insert("resolvedBy", .Str(method_key(h.resolved_by)))
+    if r.language == .Blood && r.reference_kind == .References {
+        let tag = if h.target_node_id.starts_with("constant:") { "valueRef" } else { "fnRef" }
+        meta.insert(tag, .Bool(true))
+    }
     if r.reference_kind == .FunctionRef { meta.insert("fnRef", .Bool(true)) }
     bloodcodegraph.model.Edge { source: r.from_node_id.clone(), target: h.target_node_id.clone(),
         kind, line: .Some(r.line), column: .Some(r.column), metadata: .Some(move meta) }

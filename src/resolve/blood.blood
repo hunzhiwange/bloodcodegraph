@@ -1,26 +1,37 @@
 namespace bloodcodegraph.resolve
 
-// A dotted call must match the entire namespace or a declared receiver.
+// A dotted reference must match the entire namespace or a declared receiver.
 // No global leaf-name or fuzzy fallback, even for a unique method.
-priv fn match_blood_call(r: UnresolvedRef, mut ctx: ResolutionContext, scope: NameSearch)
+priv fn match_blood_reference(r: UnresolvedRef, mut ctx: ResolutionContext, scope: NameSearch)
     -> Option<ResolvedRef> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let value = r.reference_kind == .References
     if ctx.blood_caller != r.from_node_id || ctx.blood_caller.is_empty() {
         let caller = ctx.get_node_by_id(r.from_node_id)? ?? return .None
-        if caller.language != .Blood || (caller.kind != .Function && caller.kind != .Method) { return .None }
+        if caller.language != .Blood || (caller.kind != .Function && caller.kind != .Method && caller.kind != .Constant) { return .None }
         ctx.blood_caller = caller.id.clone()
         ctx.blood_namespace = caller.qualified_name.split("::")[0].clone()
     }
-    if r.reference_name == "self" && allows_id(scope, r.from_node_id) {
+    if !value && r.reference_name == "self" && allows_id(scope, r.from_node_id) {
         return name_hit(r, r.from_node_id, 1.0, .QualifiedName)
     }
     let query = r.reference_name.clone()
+    // Empty callable candidates allow only a constant read in receiver position.
+    let constant_only = false
     if r.candidates is .Some(paths) {
-        if paths.len() != 1 { return .None }
-        query = paths[0].clone()
+        if value && paths.is_empty() { constant_only = true }
+        else if paths.len() == 1 { query = paths[0].clone() }
+        else { return .None }
     }
     if query.is_empty() || query.starts_with(".") || query.ends_with(".") { return .None }
+    blood_target(r, mut ctx, scope, query, constant_only)?
+}
+
+priv fn blood_target(r: UnresolvedRef, mut ctx: ResolutionContext, scope: NameSearch, query: str,
+    constant_only: bool) -> Option<ResolvedRef> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
+    let value = r.reference_kind == .References
     let dot = std.text.rfind(query, ".") ?? query.len()
     let receiver = if dot < query.len() { query[0..dot].clone() } else { "" }
+    if value && receiver.contains("r#") { receiver = receiver.replace("r#", "") }
     let name = if dot < query.len() { query[dot+1..query.len()].clone() } else { query.clone() }
 
     // Borrow the cached bucket: common names such as len can have hundreds of declarations.
@@ -29,21 +40,36 @@ priv fn match_blood_call(r: UnresolvedRef, mut ctx: ResolutionContext, scope: Na
     let best: u64 = 0
     let target = ""
     for n in ctx.names.slots[slot].value {
-        if n.language != .Blood || (n.kind != .Function && n.kind != .Method) || !allows_id(scope, n.id) { continue }
-        if r.candidates.is_some() && n.kind != .Method { continue }
+        if n.language != .Blood || !allows_id(scope, n.id) { continue }
+        if n.kind != .Function && n.kind != .Method && !(value && n.kind == .Constant) { continue }
+        if value && n.id == r.from_node_id { continue }
+        if value && n.signature is .Some(sig) && (sig.starts_with("test ") || sig.starts_with("prop ")) { continue }
+        if constant_only {
+            if n.kind != .Constant { continue }
+        } else if r.candidates.is_some() && n.kind != .Method { continue }
         let parts = n.qualified_name.split("::")
         if parts.len() < 2 { continue }
         let ns = parts[0]
         if n.visibility == .Some(.Private) && ns != ctx.blood_namespace { continue }
         let owner = if parts.len() == 3 { parts[1].clone() } else { "" }
-        let exact = !receiver.is_empty() && (if owner.is_empty() { receiver == ns } else {
-            receiver == "$ns.$owner" || (receiver == owner && owner.starts_with("$ns."))
+        let path = ns.clone()
+        if value && !receiver.is_empty() {
+            if path.contains("r#") { path = path.replace("r#", "") }
+            if owner.contains("r#") { owner = owner.replace("r#", "") }
+        }
+        let exact = !receiver.is_empty() && (if owner.is_empty() { receiver == path } else {
+            receiver == "$path.$owner" || (receiver == owner && (owner.starts_with("$path.") ||
+                (value && n.kind == .Constant && (owner == path || owner.contains(".")))))
         })
         let rank: u64 = if exact { 3 } else if ns == ctx.blood_namespace && receiver == owner {
             if n.file_path == r.file_path { 2 } else { 1 }
         } else { continue }
         if rank > best { best = rank; target = n.id.clone() }
         else if rank == best { target = "" }
+    }
+    // CONFIG.field reads CONFIG only if the full path does not resolve.
+    if value && best == 0 && !constant_only && !receiver.is_empty() {
+        return blood_target(r, mut ctx, scope, receiver, true)?
     }
     if target.is_empty() { return .None }
     name_hit(r, target, 1.0, .QualifiedName)

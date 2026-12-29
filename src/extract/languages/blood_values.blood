@@ -1,0 +1,199 @@
+namespace bloodcodegraph.extract
+
+// Bounds keep a local from hiding a constant before the initializer or after a block.
+priv struct BloodBinding { name: str, start: u64, end: u64 }
+
+priv fn blood_bind_pattern(tree: bloodcodegraph.syntax.Tree, pattern: bloodcodegraph.syntax.Node,
+    start: u64, end: u64, mut locals: Vec<BloodBinding>) needs { bloodcodegraph.syntax.TreeSitter } {
+    let stack: Vec<bloodcodegraph.syntax.Node> = [pattern]
+    while !stack.is_empty() {
+        let node = stack.pop() ?? break
+        if tree.kind(node) == "field_initializer" && tree.field(node, "value").is_none() {
+            let name = tree.field(node, "name") ?? continue
+            locals.push(BloodBinding { name: tree.text(name), start, end })
+            continue
+        }
+        if tree.kind(node) == "path" && tree.named_child_count(node) == 1 {
+            locals.push(BloodBinding { name: tree.text(node), start, end })
+            continue
+        }
+        for i in 0..tree.named_child_count(node) {
+            if tree.named_child(node, i) is .Some(child) { stack.push(child) }
+        }
+    }
+}
+
+priv fn blood_bound(locals: Vec<BloodBinding>, base: str, pos: u64) -> bool {
+    for b in locals { if b.name == base && b.start <= pos && pos < b.end { return true } }
+    false
+}
+
+priv fn blood_plain_path(tree: bloodcodegraph.syntax.Tree, obj: bloodcodegraph.syntax.Node)
+    -> bool needs { bloodcodegraph.syntax.TreeSitter } {
+    let cursor = obj
+    while tree.kind(cursor) == "member_expr" { cursor = tree.field(cursor, "object") ?? return false }
+    if tree.kind(cursor) != "primary" { return false }
+    let part = tree.named_child(cursor, 0) ?? return false
+    tree.kind(part) == "path"
+}
+
+priv fn blood_values(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    body: bloodcodegraph.syntax.Node, params: Map<str, str>) needs { bloodcodegraph.syntax.TreeSitter } {
+    let locals: Vec<BloodBinding> = []
+    let seen = Set.new<str>()
+    let receivers = Set.new<str>()
+    let pattern_end = std.u64.MAX
+    let stack: Vec<(bloodcodegraph.syntax.Node, u64, u64)> = [(body, tree.range(body).end_byte.to_u64(), 0)]
+    while !stack.is_empty() {
+        let (node, end, guard_end) = stack.pop() ?? break
+        let positive_end: u64 = 0
+        let kind = tree.kind(node)
+        let skip = std.u64.MAX
+        if kind == "block" || kind == "closure" || kind == "loop_expr" {
+            end = tree.range(node).end_byte.to_u64()
+        }
+        match kind {
+            "if_expr" | "while_expr" => {
+                let field = if kind == "if_expr" { "then" } else { "body" }
+                if tree.field(node, field) is .Some(branch) {
+                    positive_end = std.num.max(guard_end, tree.range(branch).end_byte.to_u64())
+                }
+            },
+            "binary_expr" => {
+                // Carry is-bindings through && and its successful branch, excluding else.
+                let limit = if guard_end == 0 { tree.range(node).end_byte.to_u64() } else { guard_end }
+                for j in 0..tree.child_count(node) {
+                    let op = tree.child(node, j) ?? continue
+                    let token = tree.kind(op)
+                    if token == "&&" { positive_end = limit; break }
+                    if token != "is" { continue }
+                    let pattern = tree.field(node, "right") ?? break
+                    let span = tree.range(pattern)
+                    pattern_end = span.end_byte.to_u64()
+                    blood_bind_pattern(tree, pattern, pattern_end, limit, mut locals)
+                    skip = span.start_byte.to_u64()
+                    break
+                }
+            },
+            "block" if guard_end > end => {
+                // An assert pattern can be split into "x is T" and "{ field } && ...".
+                let pos = tree.range(node).start_byte.to_u64()
+                if tree.named_child_count(node) == 1 && pattern_end <= pos && ctx.source[pattern_end..pos].trim().is_empty() &&
+                    tree.named_child(node, 0) is .Some(stmt) && tree.named_child(stmt, 0) is .Some(expr) &&
+                    tree.kind(expr) == "primary" {
+                    blood_bind_pattern(tree, expr, pos, guard_end, mut locals)
+                }
+            },
+            "comprehension" => {
+                // Filter bindings are visible to the syntactically earlier item.
+                if tree.field(node, "filter") is .Some(filter) && tree.field(node, "item") is .Some(item) &&
+                    tree.field(filter, "right") is .Some(rhs) {
+                    for j in 0..tree.child_count(filter) {
+                        let op = tree.child(filter, j) ?? continue
+                        if tree.kind(op) != "is" { continue }
+                        let span = tree.range(item)
+                        blood_bind_pattern(tree, rhs, span.start_byte.to_u64(), span.end_byte.to_u64(), mut locals)
+                        break
+                    }
+                }
+                if tree.field(node, "pattern") is .Some(pattern) {
+                    for field in ["item", "filter"] {
+                        let part = tree.field(node, field) ?? continue
+                        let span = tree.range(part)
+                        blood_bind_pattern(tree, pattern, span.start_byte.to_u64(), span.end_byte.to_u64(), mut locals)
+                    }
+                    skip = tree.range(pattern).start_byte.to_u64()
+                }
+            },
+            "let_statement" | "match_arm" | "catch_arm" | "for_expr" => {
+                if tree.field(node, "pattern") is .Some(pattern) {
+                    let span = tree.range(pattern)
+                    let start = span.end_byte.to_u64()
+                    let until = tree.range(node).end_byte.to_u64()
+                    if kind == "let_statement" {
+                        start = until
+                        until = end
+                        // A newline after ?? break can be parsed as part of the initializer.
+                        if tree.field(node, "value") is .Some(init) && tree.field(init, "right") is .Some(exit_node) &&
+                            tree.kind(exit_node) == "break_expr" && tree.named_child(exit_node, 0) is .Some(next) &&
+                            tree.range(next).start_row > tree.range(exit_node).start_row {
+                            start = tree.range(next).start_byte.to_u64()
+                        }
+                    }
+                    if kind == "for_expr" && tree.field(node, "body") is .Some(loop_body) {
+                        let block = tree.range(loop_body)
+                        start = block.start_byte.to_u64()
+                        until = block.end_byte.to_u64()
+                    }
+                    blood_bind_pattern(tree, pattern, start, until, mut locals)
+                    skip = span.start_byte.to_u64()
+                }
+            },
+            "block_params" | "closure_parameter" | "loop_state" => {
+                for j in 0..tree.named_child_count(node) {
+                    let name = tree.named_child(node, j) ?? continue
+                    if tree.kind(name) == "identifier" || tree.kind(name) == "raw_identifier" {
+                        locals.push(BloodBinding { name: tree.text(name), start: tree.range(node).end_byte.to_u64(), end })
+                    }
+                }
+            },
+            "call_expr" | "generic_call_expr" | "call_block_expr" | "assignment_expr" => {
+                let field = if kind == "assignment_expr" { "left" } else { "function" }
+                if tree.field(node, field) is .Some(head) && tree.kind(head) == "primary" {
+                    if field == "left" || (tree.named_child(head, 0) is .Some(part) && tree.kind(part) == "path") {
+                        skip = tree.range(head).start_byte.to_u64()
+                    }
+                }
+            },
+            "member_expr" | "applied_member_expr" | "path" | "interpolation_name" => {
+                // In a call only the object can be a constant. In a condition
+                // or subscript the grammar may encode the entire value as a member.
+                let site = node
+                let receiver = false
+                if kind == "member_expr" || kind == "applied_member_expr" {
+                    let obj = tree.field(node, "object") ?? continue
+                    if !blood_plain_path(tree, obj) { stack.push((obj, end, 0)); continue }
+                    let parent = tree.parent(node) ?? continue
+                    match tree.kind(parent) {
+                        "call_expr" | "generic_call_expr" | "call_block_expr" => { receiver = true; site = obj },
+                        "construct_expr" => continue,
+                        _ => {}
+                    }
+                }
+                if kind == "path" {
+                    let parent = tree.parent(node) ?? continue
+                    if tree.kind(parent) != "primary" { continue }
+                }
+                let raw = tree.text(site)
+                if kind == "interpolation_name" { raw = raw[1..raw.len()].clone() }
+                let parts = raw.split(".")
+                let base = parts[0]
+                let pos = tree.range(site).start_byte.to_u64()
+                if base == "_" { continue }
+                if blood_bound(locals, base, pos) { continue }
+                // A parameter field can share a spelling with a method.
+                if params.contains(base) { continue }
+                if receiver {
+                    if !receivers.insert(raw.clone()) { continue }
+                } else if !seen.insert(raw.clone()) { continue }
+                ctx.pending(tree, site, raw, .References)
+                let last = ctx.result.unresolved_references.len() - 1
+                ctx.result.unresolved_references[last].language = .Some(.Blood)
+                if receiver { ctx.result.unresolved_references[last].candidates = .Some([]) }
+                if kind == "interpolation_name" { ctx.result.unresolved_references[last].column += 1 }
+                continue
+            },
+            _ => {}
+        }
+        let i = tree.named_child_count(node)
+        while i > 0 {
+            i -= 1
+            let child = tree.named_child(node, i) ?? continue
+            if skip != std.u64.MAX && tree.range(child).start_byte.to_u64() == skip { continue }
+            let guard: u64 = if positive_end == 0 { 0 } else {
+                match tree.kind(child) { "binary_expr" | "if_expr" | "block" => positive_end, _ => 0 }
+            }
+            stack.push((child, end, guard))
+        }
+    }
+}

@@ -229,3 +229,152 @@ test "Blood keeps ambiguous calls and callback parameters out of the graph" {
         assert g.connection()?.graph_strings("SELECT target FROM edges WHERE kind='calls'")?.is_empty()
     }
 }
+
+test "Blood non-call references respect bindings, paths and lexical scope" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.write_text("$root/app.blood", r##"namespace app
+const K: u64 = 2
+const LONG_LIMIT: u64 = 8
+const COMBINED: u64 = K + util.LIMIT
+fn callback() {}
+fn direct<T>() {}
+fn run(input: util.Box) {
+    let f = callback
+    register(util.Box.handle, util.Box.save, util.worker)
+    direct<u64>()
+    let a = K + LONG_LIMIT + util.LIMIT
+    let x = "callback LONG_LIMIT util.worker"
+    // util.Box.handle ignored
+}
+fn hidden(callback: str, input: util.Box) {
+    let LONG_LIMIT = 3
+    let value = callback
+    consume(LONG_LIMIT)
+    direct<str>()
+    let text = "util.worker"
+    other.handle()
+    consume(input.save)
+}
+fn nested() {
+    if true { let LONG_LIMIT = 1
+        consume(LONG_LIMIT) }
+    consume(LONG_LIMIT)
+}
+fn receiver() { K.to_u64() }
+fn remote() { util.LIMIT.to_u64() }
+fn util() {}
+fn condition() { if true && 1 < util.LIMIT { return } }
+fn indexed() { consume(util.TABLE[0]) }
+fn default_arg(n: u64 = K) requires (n < LONG_LIMIT) {}
+fn read_field() { take(util.CONFIG.field) }
+"##)?
+        std.sys.write_text("$root/lib.blood", r##"namespace util
+pub const LIMIT: u64 = 5
+pub const TABLE: [u64] = [1]
+pub const CONFIG: Foo = Foo { field: 1 }
+pub struct Box { save: u64 }
+pub fn Box.handle() {}
+pub fn Box.save(b: Box) {}
+pub fn worker() {}
+"##)?
+        std.sys.write_text("$root/other.blood", r##"namespace other
+pub const LIMIT: u64 = 9
+pub fn worker() {}
+pub fn Wrong.handle() {}"##)?
+
+        let g = bloodcodegraph.api.CodeGraph.init_sync(root, "")?
+        defer g.destroy()
+        assert g.index_all()?.success
+        let refs = g.connection()?.graph_strings("SELECT s.name || '>' || t.qualified_name || '@' || e.line || ':' || e.col FROM edges e JOIN nodes s ON s.id=e.source JOIN nodes t ON t.id=e.target WHERE s.file_path='app.blood' AND e.kind='references' ORDER BY 1")?
+        assert refs == [
+            "COMBINED>app::K@4:22",
+            "COMBINED>util::LIMIT@4:26",
+            "condition>util::LIMIT@32:32",
+            "default_arg>app::K@34:24",
+            "default_arg>app::LONG_LIMIT@34:41",
+            "indexed>util::TABLE@33:23",
+            "nested>app::LONG_LIMIT@27:12",
+            "read_field>util::CONFIG@35:23",
+            "receiver>app::K@29:16",
+            "remote>util::LIMIT@30:14",
+            "run>app::K@11:12",
+            "run>app::LONG_LIMIT@11:16",
+            "run>app::callback@8:12",
+            "run>util::Box::handle@9:13",
+            "run>util::Box::save@9:30",
+            "run>util::LIMIT@11:29",
+            "run>util::worker@9:45"
+        ]
+    }
+}
+
+test "Blood pattern bindings mask only their body, not the initializer" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.write_text("$root/scope.blood", r#"namespace demo
+const K: u64 = 7
+fn callback() {}
+fn local(x: Option<u64>) {
+    if x is .Some(K) { take(K) }
+    for K in [1, 2] { take(K) }
+    let values = [K for K in [1, 2]]
+    run { callback => save(callback) }
+    match x { .Some(K) => take(K), _ => none() }
+    let f = |callback: u64| callback
+}
+fn read() {
+    let K = K + 1
+    take(K)
+}
+fn site() {}
+fn b() {}
+fn extra(x: Root) {
+    assert x is blood.cfg.Root.Local { site } && blood.Ordinal.index(site) == 1
+    let items = [site for arg in args if arg is blood.cfg.Arg.Site { site }]
+    while true {
+        let b = work.pop() ?? break
+        if b >= 3 { continue }
+    }
+}
+fn matched(x: Root) {
+    match x { Root.Local { site } => take(site) }
+    if x is Root.Local { site } && valid(site) { take(site) }
+    let assert Root.Local { site } = x
+    take(site)
+}
+"#)?
+        let g = bloodcodegraph.api.CodeGraph.init_sync(root, "")?
+        defer g.destroy()
+        assert g.index_all()?.success
+        let sites = g.connection()?.graph_strings("SELECT s.name || '>' || t.name || '@' || e.line FROM edges e JOIN nodes s ON s.id=e.source JOIN nodes t ON t.id=e.target WHERE e.kind='references'")?
+        assert sites == ["read>K@13"]
+    }
+}
+
+test "Blood incremental references keep real interpolation positions and drop stale reads" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.write_text("$root/lib.blood", "namespace shared\npub const CODE: u64 = 1\npub fn handler() {}")?
+        std.sys.write_text("$root/app.blood", r#"namespace shared
+fn render() {
+    "你好 $CODE"
+    register(handler)
+}"#)?
+        let g = bloodcodegraph.api.CodeGraph.init_sync(root, "")?
+        defer g.destroy()
+        assert g.index_all()?.success
+        let sql = "SELECT t.name || '@' || e.line || ':' || e.col FROM edges e JOIN nodes t ON t.id=e.target WHERE e.kind='references' ORDER BY 1"
+        assert g.connection()?.graph_strings(sql)? == ["CODE@3:13", "handler@4:13"]
+        std.sys.write_text("$root/app.blood", "namespace shared\nfn render() { handler() }")?
+        let _ = g.try_sync()?
+        assert g.connection()?.graph_strings(sql)?.is_empty()
+        assert g.connection()?.graph_strings("SELECT kind FROM edges WHERE kind='calls'")? == ["calls"]
+    }
+}

@@ -91,6 +91,9 @@ pub fn enrich_facade(mut graph: bloodcodegraph.model.ExtractionResult, sources: 
         let source = sources.get(path) ?? continue
         let file = ix.files.get(path) ?? continue
         let lang = graph.nodes[file[0]].language
+        // The native Blood walker records both calls and value paths. Replaying
+        // masked source would discard lexical scopes and reclassify callees.
+        if lang == .Blood { continue }
         if lang == .Php {
             for c in bloodcodegraph.extract.scan_function_refs(source, lang) {
                 ix.php_callbacks.insert("$path:${c.line}:${c.column}:${c.name}")

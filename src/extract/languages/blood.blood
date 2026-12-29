@@ -104,7 +104,11 @@ priv fn blood_items(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
             let body = tree.field(item, "body") ?? continue
             ctx.push_scope(index)
             blood_calls(mut ctx, tree, item, body)
-        } else if kind != .Constant {
+        } else if kind == .Constant {
+            let value = tree.field(item, "value") ?? continue
+            ctx.push_scope(index)
+            blood_values(mut ctx, tree, value, Map.new<str, str>())
+        } else {
             types.insert(name.clone(), index)
             if kind == .Trait || kind == .Interface {
                 blood_items(mut ctx, tree, item, prefix, name, mut types)
@@ -140,6 +144,20 @@ priv fn blood_calls(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
             params.insert(tree.text(name), blood_type_path(ctx, tree, ty))
         }
     }
+    if tree.field(item, "parameters") is .Some(list) {
+        for i in 0..tree.named_child_count(list) {
+            let param = tree.named_child(list, i) ?? continue
+            if tree.field(param, "default") is .Some(value) { blood_values(mut ctx, tree, value, params) }
+        }
+    }
+    for i in 0..tree.named_child_count(item) {
+        let clause = tree.named_child(item, i) ?? continue
+        let kind = tree.kind(clause)
+        if kind == "requires_clause" || kind == "ensures_clause" {
+            blood_values(mut ctx, tree, clause, params)
+        }
+    }
+    blood_values(mut ctx, tree, body, params)
     let stack: Vec<bloodcodegraph.syntax.Node> = [body]
     while !stack.is_empty() {
         let node = stack.pop() ?? break
