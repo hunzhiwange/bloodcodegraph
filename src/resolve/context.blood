@@ -7,6 +7,8 @@ pub linear struct ResolutionContext {
     priv root: str
     priv db: bloodcodegraph.db.Connection
     priv rust_impls: LruCache<Vec<RustImpl>>
+    priv blood_caller: str = ""
+    priv blood_namespace: str = ""
     priv rust_calls: RustCalls = RustCalls {}
     priv system_bindings: LruCache<Vec<ImportMapping>>
     priv contents: LruCache<Option<str>>
@@ -46,6 +48,8 @@ pub fn ResolutionContext.close(move ctx: ResolutionContext) needs { bloodcodegra
 }
 
 pub fn ResolutionContext.clear_caches(mut ctx: ResolutionContext) {
+    ctx.blood_caller = ""
+    ctx.blood_namespace = ""
     ctx.rust_impls.clear()
     ctx.rust_calls = RustCalls {}
     ctx.system_bindings.clear()

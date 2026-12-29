@@ -170,6 +170,8 @@ priv fn facade_pending_edge(mut graph: bloodcodegraph.model.ExtractionResult, mu
     from: u64, r: bloodcodegraph.model.UnresolvedReference, code: Vec<str>) {
     let n = graph.nodes[from].clone()
     let k = r.reference_kind
+    // Only the queued resolver has the original typed Blood call and complete namespace.
+    if n.language == .Blood && k == .Calls { return }
     match n.language {
         .Arkts | .Terraform | .Solidity | .Vbnet | .Cobol | .Cfml => return,
         _ => {},

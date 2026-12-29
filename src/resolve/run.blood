@@ -92,6 +92,9 @@ priv enum Outcome {
 priv fn primary(mut resolver: Resolver, r: UnresolvedRef, mut ctx: ResolutionContext) -> Outcome
     needs { std.sys.Fs, std.sys.Clock, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter }
     fails { bloodcodegraph.db.SqlError } {
+    if r.language == .Blood && r.reference_kind == .Calls {
+        return .Terminal(match_blood_call(r, mut ctx, .Open)?)
+    }
     let imp = resolver.imports.resolve_import(mut ctx, r)?
     // A missing export or shadowed binding cannot be repaired by a global name.
     // Rust uses :: for both module paths and associated functions.

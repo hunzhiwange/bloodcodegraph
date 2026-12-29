@@ -298,6 +298,7 @@ pub fn is_built_in_or_external(r: UnresolvedRef, mut ctx: ResolutionContext) -> 
 pub fn match_names(r: UnresolvedRef, mut ctx: ResolutionContext, scope: NameSearch)
     -> Option<ResolvedRef> needs { bloodcodegraph.db.Sqlite } fails { bloodcodegraph.db.SqlError } {
     if scope is .Blocked { return .None }
+    if r.language == .Blood && r.reference_kind == .Calls { return match_blood_call(r, mut ctx, scope)? }
     if scope is .Open && is_built_in_or_external(r, mut ctx)? { return .None }
     if r.reference_kind == .FunctionRef { return match_function_ref(r, mut ctx, scope)? }
     if move match_by_file_path(r, mut ctx, scope)? is .Some(hit) { return .Some(move hit) }

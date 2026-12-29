@@ -77,7 +77,7 @@ pub fn ExtractorContext.create_node(mut ctx: ExtractorContext, tree: bloodcodegr
     let source = ctx.result.nodes[ctx.owner()].id.clone()
     let qualified_name = extra.qualified_name.clone() ?? ctx.qualified(name)
     let docstring = extra.docstring.clone()
-    if docstring is .None { docstring = preceding_doc(tree, node, ctx.source) }
+    if docstring is .None && language != .Blood { docstring = preceding_doc(tree, node, ctx.source) }
     ctx.result.nodes.push(bloodcodegraph.model.Node {
         id: id.clone(), name: name.clone(), kind, qualified_name, language, file_path: path,
         start_line: line, start_column: span.start_column.to_u64(),

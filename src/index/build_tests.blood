@@ -181,3 +181,51 @@ test "selected replacement counts inserted edges even at constant graph size and
         assert db.get_outgoing_edges(src, .Some([.Calls]), .Some("heuristic"))?.is_empty()
     }
 }
+
+test "Blood calls require matching namespaces and receivers, including recursive self" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.write_text("$root/app.blood", r#"namespace app
+struct Box {}
+fn Box.read(b: Box) {}
+fn run(b: Box, other: Other) {
+    b.read()
+    other.read()
+    helper()
+    std.path.join()
+    std.r#test.TempDir.close_quiet()
+    other.clone()
+    foreign()
+    self(b, other)
+}"#)?
+        std.sys.write_text("$root/local.blood", "namespace app\nfn helper() {}")?
+        std.sys.write_text("$root/lib.blood", "namespace std.path\npub fn join() {}")?
+        std.sys.write_text("$root/test.blood", "namespace std.r#test\npub fn TempDir.close_quiet() {}")?
+        std.sys.write_text("$root/other.blood", "namespace unrelated\nfn helper() {}\nfn Api.clone() {}\nfn Kv.close_quiet() {}\nfn Awk.join() {}")?
+        std.sys.write_text("$root/other.c", "void foreign(void) {}\nvoid self(void) {}")?
+        let g = bloodcodegraph.api.CodeGraph.init_sync(root, "")?
+        defer g.destroy()
+        assert g.index_all()?.success
+        let targets = g.connection()?.graph_strings("SELECT n.qualified_name FROM edges e JOIN nodes n ON n.id=e.target WHERE e.kind='calls' ORDER BY 1")?
+        assert targets == ["app::Box::read", "app::helper", "app::run", "std.path::join", "std.r#test::TempDir::close_quiet"]
+    }
+}
+
+test "Blood keeps ambiguous calls and callback parameters out of the graph" {
+    provide { std.sys.Host, bloodcodegraph.db.Sqlite, bloodcodegraph.syntax.TreeSitter } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.write_text("$root/run.blood", "namespace demo\nfn run(f: fn() -> str) { f()\n ambiguous()\n other.hidden() }")?
+        std.sys.write_text("$root/a.blood", "namespace demo\nfn f() {}\nfn ambiguous() {}")?
+        std.sys.write_text("$root/b.blood", "namespace demo\nfn ambiguous() {}")?
+        std.sys.write_text("$root/other.blood", "namespace other\npriv fn hidden() {}")?
+        let g = bloodcodegraph.api.CodeGraph.init_sync(root, "")?
+        defer g.destroy()
+        assert g.index_all()?.success
+        assert g.get_nodes_by_name("run").len() == 1
+        assert g.connection()?.graph_strings("SELECT target FROM edges WHERE kind='calls'")?.is_empty()
+    }
+}

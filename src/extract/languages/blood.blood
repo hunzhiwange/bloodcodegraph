@@ -11,6 +11,28 @@ pub fn extract_blood(path: str, source: str) -> bloodcodegraph.model.ExtractionR
     }
 }
 
+// Blood exposes every comment as a sibling. Scanning raw lines would also
+// treat the end of a multiline string beginning with "--" as documentation.
+priv fn blood_doc(tree: bloodcodegraph.syntax.Tree, item: bloodcodegraph.syntax.Node)
+    -> Option<str> needs { bloodcodegraph.syntax.TreeSitter } {
+    let cursor = item
+    let lines: Vec<str> = []
+    while tree.prev_named_sibling(cursor) is .Some(prev) {
+        let kind = tree.kind(prev)
+        if kind != "line_comment" && kind != "doc_comment" { break }
+        let raw = tree.text(prev)
+        let start: u64 = if raw.starts_with("///") || raw.starts_with("//!") { 3 } else { 2 }
+        lines.push(raw[start..raw.len()].trim())
+        cursor = prev
+    }
+    let doc = ""
+    while !lines.is_empty() {
+        doc.push(lines.pop() ?? break)
+        doc.push("\n")
+    }
+    if doc.trim().is_empty() { .None } else { .Some(doc.trim()) }
+}
+
 priv fn blood_items(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
     root: bloodcodegraph.syntax.Node, scope: str, receiver: str, mut types: Map<str, u64>)
     needs { bloodcodegraph.syntax.TreeSitter } {
@@ -33,15 +55,7 @@ priv fn blood_items(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
             },
             "impl_item" => {
                 let target = tree.field(item, "type") ?? continue
-                let name = tree.text(target)
-                if tree.kind(target) == "type_path" {
-                    for j in 0..tree.named_child_count(target) {
-                        let segment = tree.named_child(target, j) ?? continue
-                        if tree.kind(segment) != "type_segment" { continue }
-                        let ident = tree.named_child(segment, 0) ?? continue
-                        name = ctx.source[tree.range(target).start_byte.to_u64()..tree.range(ident).end_byte.to_u64()].clone()
-                    }
-                }
+                let name = blood_type_path(ctx, tree, target)
                 blood_items(mut ctx, tree, item, prefix, name, mut types)
                 continue
             },
@@ -80,6 +94,7 @@ priv fn blood_items(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
         }
         let full = bloodcodegraph.model.build_qualified_name([prefix.clone(), container.clone()], name)
         let extra = NodeExtra {
+            docstring: blood_doc(tree, item),
             qualified_name: .Some(full), signature: .Some(ctx.source[span.start_byte.to_u64()..header].trim()),
             exported: visibility == "pub",
             visibility: .Some(match visibility { "pub" => .Public, "priv" => .Private, _ => .Internal })
@@ -88,7 +103,7 @@ priv fn blood_items(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
         if kind == .Function || kind == .Method {
             let body = tree.field(item, "body") ?? continue
             ctx.push_scope(index)
-            blood_calls(mut ctx, tree, body)
+            blood_calls(mut ctx, tree, item, body)
         } else if kind != .Constant {
             types.insert(name.clone(), index)
             if kind == .Trait || kind == .Interface {
@@ -99,8 +114,32 @@ priv fn blood_items(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
     ctx.scopes.truncate(depth)
 }
 
-priv fn blood_calls(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree, body: bloodcodegraph.syntax.Node)
-    needs { bloodcodegraph.syntax.TreeSitter } {
+// Ignore generic arguments when comparing an impl or a parameter to a receiver.
+priv fn blood_type_path(ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    target: bloodcodegraph.syntax.Node) -> str needs { bloodcodegraph.syntax.TreeSitter } {
+    let name = tree.text(target)
+    if tree.kind(target) == "type_path" {
+        for j in 0..tree.named_child_count(target) {
+            let segment = tree.named_child(target, j) ?? continue
+            if tree.kind(segment) != "type_segment" { continue }
+            let ident = tree.named_child(segment, 0) ?? continue
+            name = ctx.source[tree.range(target).start_byte.to_u64()..tree.range(ident).end_byte.to_u64()].clone()
+        }
+    }
+    name
+}
+
+priv fn blood_calls(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
+    item: bloodcodegraph.syntax.Node, body: bloodcodegraph.syntax.Node) needs { bloodcodegraph.syntax.TreeSitter } {
+    let params = Map.new<str, str>()
+    if tree.field(item, "parameters") is .Some(list) {
+        for i in 0..tree.named_child_count(list) {
+            let param = tree.named_child(list, i) ?? continue
+            let name = tree.field(param, "name") ?? continue
+            let ty = tree.field(param, "type") ?? continue
+            params.insert(tree.text(name), blood_type_path(ctx, tree, ty))
+        }
+    }
     let stack: Vec<bloodcodegraph.syntax.Node> = [body]
     while !stack.is_empty() {
         let node = stack.pop() ?? break
@@ -110,9 +149,18 @@ priv fn blood_calls(mut ctx: ExtractorContext, tree: bloodcodegraph.syntax.Tree,
                 // A trailing closure can wrap an existing call. Visit that call once below.
                 let tag = tree.kind(callee)
                 if tag != "call_expr" && tag != "generic_call_expr" {
-                    ctx.pending(tree, callee, tree.text(callee), .Calls)
+                    let raw = tree.text(callee)
+                    ctx.pending(tree, callee, raw, .Calls)
                     let last = ctx.result.unresolved_references.len() - 1
                     ctx.result.unresolved_references[last].language = .Some(.Blood)
+                    // A parameter shadows global paths. Empty candidates prohibit a
+                    // fallback when the bound value or a nested field is untyped.
+                    let parts = raw.split(".")
+                    if params.get_cloned(parts[0]) is .Some(ty) {
+                        let candidates: Vec<str> = []
+                        if parts.len() == 2 && !parts[1].is_empty() { candidates.push("${ty}.${parts[1]}") }
+                        ctx.result.unresolved_references[last].candidates = .Some(move candidates)
+                    }
                 }
             }
         }

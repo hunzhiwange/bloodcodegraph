@@ -41,9 +41,14 @@ priv fn LruCache.touch<T>(mut c: LruCache<T>, i: u64) {
     c.newest = i
 }
 
-pub fn LruCache.get<T: std.Clone>(mut c: LruCache<T>, key: str) -> Option<T> {
+priv fn cache_lookup_slot<T>(mut c: LruCache<T>, key: str) -> Option<u64> {
     let .Some(i) = c.index.get_cloned(key) else { return .None }
     c.touch(i)
+    .Some(i)
+}
+
+pub fn LruCache.get<T: std.Clone>(mut c: LruCache<T>, key: str) -> Option<T> {
+    let i = cache_lookup_slot(mut c, key) ?? return .None
     .Some(c.slots[i].value.clone())
 }
 

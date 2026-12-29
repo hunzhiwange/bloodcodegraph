@@ -70,3 +70,12 @@ test "Blood generic impl methods belong to the declared type" {
     assert r.edges[1].source == r.nodes[1].id
     assert r.unresolved_references[0].from_node_id == r.nodes[2].id
 }
+
+test "Blood documentation uses comment siblings only" {
+    let source = "const TEXT: str = r#\"start\n-----END-----\"#\nfn plain() {}\n// first\n/// second\nfn documented() {}"
+    let graph = provide { bloodcodegraph.syntax.TreeSitter, std.sys.Clock.Live } {
+        extract_blood("docs.blood", source)
+    }
+    assert graph.nodes[2].name == "plain" && graph.nodes[2].docstring.is_none()
+    assert graph.nodes[3].docstring == .Some("first\nsecond")
+}
