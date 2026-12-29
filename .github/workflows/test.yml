@@ -1,5 +1,10 @@
 name: Native delivery
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+  workflow_call:
+  pull_request:
+  push:
+    branches: [main]
 permissions:
   contents: read
 jobs:
@@ -7,17 +12,26 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [Linux, macOS, Windows]
-    runs-on: [self-hosted, blood-0.0.23, "${{ matrix.os }}"]
+        include:
+          - { runner: ubuntu-24.04, platform: linux-x64 }
+          - { runner: ubuntu-24.04-arm, platform: linux-arm64 }
+          - { runner: macos-15, platform: darwin-arm64 }
+          - { runner: windows-2022, platform: win32-x64 }
+    runs-on: ${{ matrix.runner }}
+    continue-on-error: ${{ matrix.platform == 'win32-x64' }}
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash
     env:
       BLOOD_NO_VERDICT_CACHE: '1'
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
+      PLATFORM: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: true
+          persist-credentials: false
         env:
           GIT_CONFIG_COUNT: '1'
           GIT_CONFIG_KEY_0: core.autocrlf
@@ -31,22 +45,31 @@ jobs:
             test "$(git -C "vendor/$name" rev-parse HEAD)" = "$rev"
             test "$(git config -f .gitmodules --get "submodule.vendor/$name.url")" = "$url"
           done < tools/grammars.lock
-      - name: Restore locked local inputs
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install pinned toolchain and locked inputs
+        run: |
+          python .github/scripts/bootstrap.py
+          npx --yes --package=tree-sitter-cli@0.25.10 tree-sitter --version
+      - name: Prepare native inputs
         run: |
           set -eu
           unset BLOODCODEGRAPH_GRAMMAR_CACHE BLOODCODEGRAPH_GRAMMAR_VENDOR
           blood --version | grep -F '0.0.23'
-          mkdir -p target
-          cp "$BCG_INPUTS/blood-6397dbfa7800c6ea624bf0cdf3f4ba4e861b9e18.tar" "$BCG_INPUTS/libsqlite3-sys-0.35.0.crate" target/
           boot=$(mktemp -d)
           trap 'rm -rf "$boot"' EXIT
           cp -R tools "$boot/"
           echo 'Workspace { toolchain: "0.0.23", members: ["tools"] }' > "$boot/workspace.blood"
-          (cd "$boot" && blood build --dev bcgprep.main -o prep)
-          "$boot/prep" packages
+          prep=prep
+          if [ "$RUNNER_OS" = Windows ]; then prep=prep.exe; fi
+          (cd "$boot" && blood build --dev bcgprep.main -o "$prep")
+          "$boot/$prep" packages
           blood run bcgprep.main -- packages
           blood run bcgprep.main -- sqlite
-          if [ "$RUNNER_OS" = macOS ]; then export MACOSX_DEPLOYMENT_TARGET=15.0; fi
           blood run bcgprep.main -- grammars
           blood check src tools
           blood test --engine native tools/grammars_tests.blood tools/parsers_tests.blood
@@ -56,22 +79,16 @@ jobs:
           exe=bloodcodegraph
           if [ "$RUNNER_OS" = Windows ]; then exe=bloodcodegraph.exe; fi
           blood build --release bloodcodegraph.main -o "target/$exe"
-          "target/$exe" --version
           blood run bcgprep.main -- dist
           blood test --engine native tools/distribution_tests.blood
           blood test --engine native src/daemon/transport_tests.blood
-          home=$(mktemp -d)
-          trap 'rm -rf "$home"' EXIT
-          cp -R target/dist "$home/local"
-          cd "$home"
-          export HOME="$home" USERPROFILE="$home" BLOODCODEGRAPH_NO_DAEMON=1
-          mkdir example
-          echo 'def delivery_probe(): return 42' > example/main.py
-          bin="$home/local/bin/$exe"
-          "$bin" init -i -q example
-          "$bin" query delivery_probe -j -p example | grep -F delivery_probe
-          printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
-            '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bloodcodegraph_search","arguments":{"query":"delivery_probe"}}}' |
-            "$bin" serve --mcp --no-watch -p example | grep -F delivery_probe
       - name: Lint both packages
         run: blood lint src tools
+      - name: Pack and test extracted CLI and MCP server
+        run: bash .github/scripts/package.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.platform }}
+          path: target/release/*
+          if-no-files-found: error
+          compression-level: 0

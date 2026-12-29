@@ -6,6 +6,8 @@
 
 ## 安装本机制品
 
+从 [GitHub Releases](https://github.com/hunzhiwange/bloodcodegraph/releases) 下载对应平台压缩包和同名 `.sha256` 文件，用 `shasum -a 256 -c <压缩包名>.sha256` 校验后解压到空目录。也可用 `npm install -g bloodcodegraph`。npm 首版 0.1.0 仅支持 macOS 15+ 的 Apple Silicon。
+
 从源码构建后，在仓库根执行下列命令。已有制品时直接从包含 bin 和 licenses 的目录复制。选择全新的专用前缀，保留随附文档。无需管理员权限、Rust、Node、Blood 或系统 sqlite3。
 
 ```sh
@@ -44,7 +46,7 @@ bloodcodegraph serve --mcp --no-watch -p "$project"
 
 ## 卸载
 
-先停止客户端及相关服务，移除自己添加的 MCP 条目和 PATH 设置。若需要删除示例索引，核对项目路径后执行 `bloodcodegraph uninit -f -p "$project"`。卸载程序本身只需删除上面创建的专用目录，其他项目的索引独立保留。没有在线发布或升级源。
+先停止客户端及相关服务，移除自己添加的 MCP 条目和 PATH 设置。若需要删除示例索引，核对项目路径后执行 `bloodcodegraph uninit -f -p "$project"`。卸载程序时删除上面创建的专用目录，或用 `npm uninstall -g bloodcodegraph` 卸载 npm 版本。其他项目的索引独立保留。
 
 ## 从源码离线构建
 
@@ -82,4 +84,8 @@ dist 只打包本机可执行文件、文档和许可证，拒绝覆盖 target/d
 | Linux | 尚无本次原生运行记录 |
 | Windows | 尚未实测。Blood 支持为实验状态，SQLite 探测与目录交换仍有限制。程序名使用 bloodcodegraph.exe，端口占用需在 Windows 验证 |
 
-手动 CI 使用带 blood-0.0.23 标签的自托管原生运行器。仅运行可信分支，预装 Bash、Blood 和上述工具，设置 `BCG_INPUTS`（含两个归档的绝对目录）。运行器需提供 CLI 及注册表和 Nix 输入。CI 直接检出子模块并从源码重建，忽略外部 vendor 和语法缓存路径。检查不上传制品。差分范围见 [对照记录](docs/parity.md)。
+## CI 与发布
+
+推送到 `main` 或提交 PR 时，GitHub 托管运行器会从源码构建原生包。在 **Actions → Release → Run workflow** 手动试跑只构建，不发布。下载 `release` 制品可取得 Linux x64/arm64、macOS arm64 压缩包、npm 包及 `SHA256SUMS`。Windows x64 为实验性构建，仅成功时附带 ZIP。差分范围见 [对照记录](docs/parity.md)。
+
+推送与 `src/main.blood` 中 `VERSION` 一致的新标签 `vX.Y.Z` 会创建 GitHub Release。若需同步发布 npm，在 npm 包设置中添加 GitHub Actions 可信发布者，指定仓库 `hunzhiwange/bloodcodegraph`、工作流 `release.yml`，再设置 Actions 仓库变量 `PUBLISH_NPM=true`。已发布的 npm 0.1.0 会跳过。

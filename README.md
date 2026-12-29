@@ -6,6 +6,8 @@ BloodCodeGraph builds a local graph of your codebase. Written in Blood, it provi
 
 ## Install the native bundle
 
+Download the archive for your platform and its `.sha256` file from [GitHub Releases](https://github.com/hunzhiwange/bloodcodegraph/releases). Check it with `shasum -a 256 -c <archive>.sha256` before extracting into an empty directory. Alternatively, use `npm install -g bloodcodegraph`. The original npm 0.1.0 supports only Apple Silicon on macOS 15+.
+
 After [building from source](#build-from-source-offline), run the following commands from the repository root. If you already have a bundle, replace `target/dist/.` with the path to the directory containing `bin/` and `licenses/`, ending in `/.`. Use a new, dedicated installation directory and keep the bundled documentation.
 
 Running the binary requires no administrator privileges, Rust, Node.js, Blood, or system installation of SQLite.
@@ -52,7 +54,7 @@ The CLI’s `install` and `uninstall` commands manage MCP configuration for Code
 
 Stop the clients and related services, then remove the MCP entries and `PATH` changes you added. To delete the example index, verify the project path before running `bloodcodegraph uninit -f -p "$project"`.
 
-To remove the program, delete the dedicated installation directory you created above. Other projects retain their indexes. There is no online distribution or update channel.
+To remove the program, delete the dedicated installation directory you created above or run `npm uninstall -g bloodcodegraph` for npm installs. Other projects retain their indexes.
 
 ## Build from source offline
 
@@ -92,6 +94,8 @@ The `dist` command packages only the native executable, documentation, and licen
 | Linux | No native run recorded for this version |
 | Windows | Untested. Blood support is experimental. SQLite probing and directory swaps still have limitations. Use `bloodcodegraph.exe`. Port conflicts still need testing on Windows. |
 
-Manual CI uses self-hosted native runners labeled `blood-0.0.23`. Run it only on trusted branches. Preinstall Bash, Blood, and the tools listed above. Set `BCG_INPUTS` to the absolute path of the directory containing both archives. The runner must also provide the Tree-sitter CLI, registry packages, and Nix inputs.
+## CI and releases
 
-CI checks out the submodules and rebuilds from source, ignoring external vendor and grammar cache paths. It does not upload artifacts. See the [parity report](docs/parity.md) for the scope of differential testing.
+Pushes to `main` and pull requests build native archives on GitHub-hosted runners. Run **Actions → Release → Run workflow** to test packaging without publishing. Download the `release` artifact for Linux x64/arm64 and macOS arm64 archives, an npm tarball and `SHA256SUMS`. Windows x64 ZIP is experimental and included only if successful. See the [parity report](docs/parity.md).
+
+Push a new `vX.Y.Z` tag matching `VERSION` in `src/main.blood` to create a GitHub Release. To enable npm publication, configure a GitHub Actions trusted publisher on npm for `hunzhiwange/bloodcodegraph`, workflow `release.yml`, then set the Actions repository variable `PUBLISH_NPM=true`. The already published npm version 0.1.0 is skipped.

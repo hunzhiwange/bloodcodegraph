@@ -1,0 +1,86 @@
+name: Release
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    uses: ./.github/workflows/test.yml
+
+  assemble:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          path: target/release
+          merge-multiple: true
+      - name: Verify native archives and test combined npm tarball
+        run: |
+          version=$(sed -n 's/^pub const VERSION: str = "\([0-9.]*\)"$/\1/p' src/main.blood)
+          bash .github/scripts/npm.sh "$version"
+          cd target/release
+          cat ./*.sha256 > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: target/release/*
+          compression-level: 0
+          if-no-files-found: error
+
+  github:
+    if: github.event_name == 'push'
+    needs: assemble
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: assets
+      - name: Publish verified assets for the existing tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd assets
+          sha256sum -c SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "$GITHUB_REF_NAME" --generate-notes ./*
+
+  npm:
+    if: vars.PUBLISH_NPM == 'true' && github.ref != 'refs/tags/v0.1.0'
+    needs: github
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+      - name: Publish via npm trusted publishing
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          sha256sum -c "bloodcodegraph-$version.tgz.sha256"
+          npm publish "./bloodcodegraph-$version.tgz" --access public --provenance
